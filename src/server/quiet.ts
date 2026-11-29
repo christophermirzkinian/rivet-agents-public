@@ -66,6 +66,20 @@ export function breaksThrough(category: PushCategory, level: PushLevel = "needs-
   return level !== "fyi" && category === "test";
 }
 
+/**
+ * When quiet hours next begin after `now`, in epoch ms to the minute; null when they are off or never start. The phone
+ * keeps it on a held-back card push, so the push it rings later never lands in quiet hours (web/public/sw-logic.js heldPlan).
+ */
+export function nextQuietStart(settings: QuietSettings, now: Date): number | null {
+  if (!settings.enabled) return null;
+  const start = parseHhMm(settings.start);
+  const end = parseHhMm(settings.end);
+  if (start === null || end === null || start === end) return null;
+  if (inQuiet(settings, now)) return now.getTime();
+  const ahead = (start - minuteOfDay(now) + 1440) % 1440;
+  return Math.floor(now.getTime() / 60_000) * 60_000 + ahead * 60_000;
+}
+
 function clip(value: string, max: number): string {
   const flat = value.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
@@ -142,6 +156,11 @@ export class QuietStore implements PushGate {
   holds(category: PushCategory, now: Date, level: PushLevel = "needs-you"): boolean {
     const settings = this.settings();
     return inQuiet(settings, now) && !breaksThrough(category, level);
+  }
+
+  quietFrom(category: PushCategory, now: Date, level: PushLevel = "needs-you"): number | null {
+    const settings = this.settings();
+    return breaksThrough(category, level) ? null : nextQuietStart(settings, now);
   }
 
   /**
@@ -283,6 +302,7 @@ export class QuietStore implements PushGate {
       upTo: rows[rows.length - 1]!.id,
       ids: rows.map((row) => row.id),
       payloads: rows.map((row) => row.payload),
+      categories: rows.map((row) => row.retry_category),
       keys: rows.flatMap((row) => (row.key === null ? [] : [row.key])),
       bodies: rows.flatMap((row) => (row.key === null ? [] : [{ key: row.key, body: row.payload.body }])),
       dropped: quiet ? 0 : dropped,

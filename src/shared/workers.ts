@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { CHAT_PATTERN, MAX_ETA_MINUTES, type ComingStage, type Progress } from "./board.js";
 import { REPO_RE } from "./repos.js";
+import { WORKSHOPS, type Workshop } from "./workshops.js";
 
 // The bridge's worker snapshot: metadata about agent terminals only. Strict
 // objects, so a field the bridge must never send (terminal output, a preview,
@@ -106,7 +107,16 @@ export type PushQueueRow = z.infer<typeof pushQueueRowSchema>;
 export type ReviewRow = z.infer<typeof reviewRowSchema>;
 
 export type WorkerState = "working" | "waiting" | "blocked" | "idle";
-export type BoxFrom = "set" | "pr" | "folder";
+export type BoxFrom = "set" | "pr" | "folder" | "pin";
+
+/** PUT /api/workers/pin: the box the owner dragged a chat into, or null to let its box be worked out again. */
+export const boxPinSchema = z
+  .object({
+    repo: z.string().regex(REPO_RE),
+    chat: z.string().regex(CHAT_PATTERN),
+    place: z.enum(WORKSHOPS as unknown as [Workshop, ...Workshop[]]).nullable(),
+  })
+  .strict();
 
 /** A board chat whose state reads like this is stuck; the Chats list shows it red while its terminal is quiet. */
 export const BLOCKED_PATTERN = /\b(block(ed|ing)?|stuck|fail(ed|ing|s)?|red|error|broken)\b/i;
@@ -118,8 +128,10 @@ export interface Worker extends Progress {
   chat: string;
   /** The repo whose box it sits in, when that is not `repo`: PR links, asks and logs stay on `repo`. */
   project?: string;
-  /** Where its box came from: its board chat's project, the repo of its ask's PRs, or the folder the bridge read. */
+  /** Where its box came from: the owner's pin, its board chat's project, the repo of its ask's PRs, or the folder the bridge read. */
   boxFrom?: BoxFrom;
+  /** The box the owner dragged it into: it sits there whatever else says (display only; its worktree stays put). */
+  pin?: Workshop;
   /** None of those said: its box is its worktree's repo, a guess. */
   boxGuess?: true;
   state: WorkerState;

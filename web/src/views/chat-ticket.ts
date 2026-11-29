@@ -1,9 +1,9 @@
-import type { AnsweredCard } from "../../../src/shared/answered.js";
 import { isUpdate, PLAN } from "../../../src/shared/answers.js";
-import { askPrRepo, asksOfChat, sameRepo, workerOfAsk, type StageReadings } from "../../../src/shared/ask-stages.js";
-import { isFinished, type Ask } from "../../../src/shared/asks.js";
+import { askPrRepo, sameRepo, workerOfAsk } from "../../../src/shared/ask-stages.js";
+import type { Ask } from "../../../src/shared/asks.js";
 import type { MediaRef, Reply, ServedNeed } from "../../../src/shared/board.js";
 import { chatName } from "../../../src/shared/names.js";
+import { cardImages } from "../../../src/shared/ticket.js";
 import { underWay } from "../../../src/shared/ops-owned.js";
 import type { OpsStatus } from "../../../src/shared/ops-status.js";
 import { when } from "../../../src/shared/when.js";
@@ -81,50 +81,7 @@ export interface TicketSolution {
 
 const time = (at: string | null | undefined) => (at && Number.isFinite(Date.parse(at)) ? Date.parse(at) : Number.POSITIVE_INFINITY);
 
-const ASK_ID = /(?<![A-Za-z0-9])a-(\d{1,5})(?![A-Za-z0-9])/g;
-const BRANCH_ASK = /^a(\d{1,5})-/;
-
-/**
- * The ask ids a title or branch names: `(a-12)` or `a-12` in either, and a branch that starts `a12-`. A bare `a12` in a
- * title is a word, not an ask.
- */
-export function askIdsIn(title: string | undefined, branch?: string): string[] {
-  const named = [title, branch].flatMap((text) => [...(text ?? "").matchAll(ASK_ID)].map((match) => match[1]!));
-  const lead = BRANCH_ASK.exec(branch ?? "")?.[1];
-  return [...new Set([...named, ...(lead ? [lead] : [])])].map((n) => `a-${n}`);
-}
-
 type Chat = Pick<Worker, "chat" | "repo" | "project">;
-
-/**
- * The row's PRs an ask names, in the ask's repo as its chat's worktree reads it, bar one merged before the ask was made:
- * that one it names only for context (desks.ts claims).
- */
-export function linkedPrs(ask: Ask, w: Pick<Worker, "repo" | "prs">, chats: readonly Chat[], merged: StageReadings["merged"]): { number: number; repo: string }[] {
-  const repo = askPrRepo(ask, workerOfAsk(ask, chats));
-  if (!sameRepo(repo, w.repo)) return [];
-  const before = (pr: number) => merged.some((one) => one.number === pr && sameRepo(one.repo, repo) && Date.parse(one.at) < Date.parse(ask.createdAt));
-  return ask.prs.filter((pr) => (w.prs ?? []).includes(pr) && !before(pr)).map((number) => ({ number, repo }));
-}
-
-/**
- * Every open ask a row is about, newest first: its chat's own and one naming a PR of the row's (linkedPrs). A row the
- * map builds from GitHub or the push queue has no chat to hold an ask, so with neither its title or branch may name one;
- * a chat's doing text can mention an ask it only follows, so a chat's row never links by it.
- */
-export function linkedAsks(w: Pick<Worker, "id" | "chat" | "repo" | "project" | "prs" | "what" | "branch">, asks: readonly Ask[], chats: readonly Chat[] = [], merged: StageReadings["merged"] = []): Ask[] {
-  const own = new Set(asksOfChat(w, asks).map((ask) => ask.id));
-  const open = asks.filter((ask) => !isFinished(ask.stage));
-  // A map row may carry the chat name of the ask it was built from; that chat's other asks naming only other PRs are not its.
-  const mapRow = w.id.includes(":");
-  const direct = open.filter((ask) => {
-    const viaPr = linkedPrs(ask, w, chats, merged).length > 0;
-    return viaPr || (own.has(ask.id) && !(mapRow && ask.prs.length));
-  });
-  const named = !direct.length && w.id.includes(":") ? askIdsIn(w.what, w.branch) : [];
-  const inRepo = (ask: Ask) => sameRepo(askPrRepo(ask, workerOfAsk(ask, chats)), w.repo);
-  return (direct.length ? direct : open.filter((ask) => named.includes(ask.id) && inRepo(ask))).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-}
 
 /**
  * The ops record of a chat `rivet fix` opened, newest first: its chat's name, in its repo when the record says, and set
@@ -145,52 +102,6 @@ export function askSourceLink(ask: Ask, line: string | null, chats: readonly Cha
   const repo = backlog ? backlog[1]! : askPrRepo(ask, workerOfAsk(ask, chats));
   const issue = backlog ? Number(backlog[2]) : ask.issue;
   return issue === undefined ? null : { issue, href: `https://github.com/${repo}/issues/${issue}` };
-}
-
-/**
- * The cards for an ask, or for a chat with no ask, open and answered, one each (the answered one, which has his answer),
- * oldest first. A card names its ask (`askId`, or the ask's own `cardId`); one that names none counts when it came from
- * the same chat and, with an ask, after the ask was made. A card's `repo` is its PR's, set only with a PR, so one with a
- * repo counts only when it is one of the chat's (`repos`: the ask's, the chat's project and its worktree's, as
- * askPrRepo reads them). A card naming another ask never counts: a chat takes ask after ask, and theirs stay with them.
- * With no ask, a card counts from when the chat started (`startedAt`, epoch ms), when that is known: a name used again
- * by a later chat never takes on the earlier one's cards.
- */
-export function ticketCards(
-  ask: Ask | undefined,
-  chat: string,
-  repos: readonly (string | undefined)[],
-  open: readonly ServedNeed[],
-  answered: readonly AnsweredCard[],
-  startedAt?: number,
-): TicketCard[] {
-  const after = ask ? time(ask.createdAt) : (startedAt ?? Number.NEGATIVE_INFINITY);
-  const ours = (card: ServedNeed) => {
-    if (ask && (card.askId === ask.id || card.id === ask.cardId)) return true;
-    if (card.askId !== undefined || chat === "" || card.chat !== chat || (card.repo !== undefined && !repos.includes(card.repo))) return false;
-    return after === Number.NEGATIVE_INFINITY || (card.since !== undefined && time(card.since) >= after);
-  };
-  const byId = new Map<string, TicketCard>();
-  for (const one of answered) if (ours(one.card)) byId.set(one.card.id, { card: one.card, reply: one.reply });
-  for (const card of open) if (ours(card) && !byId.has(card.id)) byId.set(card.id, { card });
-  return [...byId.values()].sort((a, b) => time(a.card.since ?? a.reply?.at) - time(b.card.since ?? b.reply?.at));
-}
-
-/** Several asks' cards as one list, one each (the first list's copy), oldest first. */
-export function mergedCards(lists: readonly (readonly TicketCard[])[]): TicketCard[] {
-  const byId = new Map<string, TicketCard>();
-  for (const one of lists.flat()) if (!byId.has(one.card.id)) byId.set(one.card.id, one);
-  return [...byId.values()].sort((a, b) => time(a.card.since ?? a.reply?.at) - time(b.card.since ?? b.reply?.at));
-}
-
-const isImage = (ref: MediaRef | undefined): ref is MediaRef => !!ref && ref.type.startsWith("image/");
-
-/** A card's pictures: its stills, and its before, after and poster when they are images. */
-function cardImages(card: ServedNeed): MediaRef[] {
-  const media = card.media;
-  if (!media) return [];
-  const all = [...(media.stills ?? []), media.before, media.after, media.poster].filter(isImage);
-  return all.filter((ref, i) => all.findIndex((one) => one.sha256 === ref.sha256) === i);
 }
 
 /** Every picture on the cards, oldest card first, each captioned with its card's title. */

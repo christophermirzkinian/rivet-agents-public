@@ -397,6 +397,15 @@ describe("run reports", () => {
     expect((await board()).needs.find((need) => need.id === `jobnote-${id}-run-00000001`)).toMatchObject({ title: "Issues: green", ask: expect.stringContaining("3 issues, none new") });
   });
 
+  it("refuses a run reported in the server's missed-run id form, and writes no row for it", async () => {
+    const id = await madeJob({ name: "Notes", words: "tidy the open notes", kind: "task", when: { every: "week", day: "mon", at: "09:00" }, cards: "every" });
+    const missed = "missed-1761249600000";
+    expect((await report(id, { run: missed, state: "start", usage: 10 })).status).toBe(400);
+    expect((await report(id, { run: missed, state: "skipped" })).status).toBe(400);
+    expect((await send("PUT", `/api/bridge/jobs/${id}/report`, { run: missed, state: "green", line: "done" }, bearer(BRIDGE_TOKEN))).status).toBe(400);
+    expect((await list()).jobs[0]!.runs).toEqual([]);
+  });
+
   it("cards a missed run when GET /api/jobs sweeps", async () => {
     await madeJob();
     clock.advance(49 * HOUR);

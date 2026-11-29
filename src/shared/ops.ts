@@ -4,6 +4,7 @@
 
 import type { NextRow } from "./ops-next.js";
 import type { OwnedItem } from "./ops-owned.js";
+import type { PrTicket } from "./ticket.js";
 import { dayClock, localDay, minuteOfDay, when } from "./when.js";
 
 /** Below these fractions of a volume free, the disk shows amber, then red. */
@@ -43,6 +44,8 @@ export interface PullRequest {
   holds?: string[];
   /** When the CI run still going on the head started. */
   ciStartedAt?: string;
+  /** Its body's problem, plan, outcome and stills, and its review rounds (bridge/lib/ops/pr-ticket.mjs). */
+  ticket?: PrTicket;
 }
 
 export interface WorkflowRun {
@@ -102,6 +105,8 @@ export interface MergedPr {
   author: string;
   /** The head branch, for a PR from this repo: the chat with it checked out made the PR. */
   branch?: string;
+  /** Its body's ticket, kept from its open reading or read once after it merged. */
+  ticket?: PrTicket;
 }
 
 /** A PR closed without a merge. */
@@ -116,6 +121,8 @@ export interface GithubSnapshot {
   prs: PullRequest[];
   /** All allowlisted repos and the combined list fit the fetch budget; absent means unknown. */
   prsComplete?: boolean;
+  /** Open PRs the bridge left out to fit the size (never a held one); absent when none were. */
+  prsNotShown?: number;
   runs: WorkflowRun[];
   runners: RunnerLoad | null;
   queue: { queuedRuns: number; runningRuns: number; queuedJobs: number; runsComplete?: boolean; jobsComplete?: boolean; sampledRuns?: number } | null;
@@ -474,6 +481,8 @@ export interface TimelineEvent {
   branch?: string;
   /** A recent merge or ship's short title (src/shared/short-titles.ts), from GET /api/ops/timeline. */
   short?: string;
+  /** A merged PR's body ticket, for the chat sheet after the merge. */
+  ticket?: PrTicket;
 }
 
 export interface TimelineDay {

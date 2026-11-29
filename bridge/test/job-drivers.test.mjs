@@ -83,6 +83,41 @@ test("job drivers: a usage limit is read only from a failed run's end, with the 
   assert.equal(connected("claude", { code: null, lines: [] }), null);
 });
 
+for (const wording of ["hit", "reached"]) {
+  for (const name of ["", "Opus 5.5 ", "Sonnet 4.6 "]) {
+    test(`job drivers: Claude has ${wording} its ${name || "bare "}limit`, () => {
+      for (const apostrophe of ["'", "’"]) {
+        const line = `You${apostrophe}ve ${wording} your ${name}limit · resets 3:30pm (Pacific/Auckland)`;
+        assert.deepEqual(limitOf("claude", { code: 1, lines: [line] }), { until: "3:30 pm" });
+      }
+    });
+
+    test(`chat plans: Claude's screen has ${wording} its ${name || "bare "}limit`, () => {
+      for (const apostrophe of ["'", "’"]) {
+        const line = `  ⎿  You${apostrophe}ve ${wording} your ${name}limit · resets 3:30pm (Pacific/Auckland)`;
+        assert.deepEqual(screenLimit("claude", ["❯ continue", line, "❯"]), { until: "3:30 pm" });
+        assert.equal(screenLimit("claude", [line, "⏺ Back to work."]), null);
+        assert.equal(screenLimit("claude", [`⏺ The CLI printed: ${line}`]), null);
+      }
+    });
+  }
+}
+
+test("job drivers: ordinary limit text and invalid window names are no Claude refusal", () => {
+  for (const line of [
+    "The Opus 5.5 limit is documented here.",
+    "You have reached your Opus 5.5 limit for this operation.",
+    "You've reached your Opus: 5.5 limit",
+    "You've hit your Opus. 5.5 limit",
+    "You've reached your one two three four limit",
+    "You've hit your Opus 5.5\nlimit",
+    "You've hit your Opus limitless potential",
+  ]) {
+    assert.equal(limitOf("claude", { code: 1, lines: [line] }), null, line);
+    assert.equal(screenLimit("claude", [`  ⎿  ${line}`]), null, line);
+  }
+});
+
 test("job drivers: the first plan comes from the agent file only: Claude without one or without a pick, and unread when it cannot be read", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "job-drivers-"));
   try {

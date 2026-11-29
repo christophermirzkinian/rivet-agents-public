@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { watchViewing, workerRefresh, type Viewing } from "../web/src/push.js";
+import { closeAnswered, HELD_WAIT_MS, heldWaiting, ringHeldNow, syncHeld, watchViewing, workerRefresh, type Viewing } from "../web/src/push.js";
 import { closeSheet, openSheet } from "../web/src/views/sheet.js";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -125,5 +125,188 @@ describe("a refresh from the service worker", () => {
     await workerRefresh({ type: "refresh", id: "2", card: "c1" } as { chat?: unknown }, async () => true, async () => true, () => "k1");
     backdrop.remove();
     expect(posted).toEqual([]);
+  });
+});
+
+describe("a card push held back to ring later (sweep 29 Nov)", () => {
+  let posted: Record<string, unknown>[];
+  const held = () => posted.filter((message) => message.type === "held");
+  let deck: { id: string; rev: string; title: string }[];
+  /** The server's board as the next read finds it; null: the read fails. */
+  let server: { id: string; rev: string; title: string }[] | null;
+  let reads: number;
+  /** While set, the board read waits on it. */
+  let slow: Promise<void> | null;
+  const board = async () => {
+    reads++;
+    if (slow) await slow;
+    if (!server) return false;
+    deck = server;
+    return true;
+  };
+  const refreshCard = (id: string, card = "c1") => workerRefresh({ type: "refresh", id, card } as { card?: unknown }, async () => true, async () => true, () => null);
+  let shown: DocumentVisibilityState;
+  const hide = () => {
+    shown = "hidden";
+    ringHeldNow();
+  };
+  /** A board read that waits until `release()`. */
+  const slowRead = () => {
+    let release!: () => void;
+    slow = new Promise<void>((resolve) => { release = resolve; });
+    return () => { slow = null; release(); };
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    posted = [];
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: { controller: { postMessage: (message: Record<string, unknown>) => posted.push(message) }, addEventListener: () => {}, removeEventListener: () => {} },
+    });
+    vi.stubGlobal("Notification", { permission: "granted" });
+    localStorage.clear();
+    deck = [{ id: "c1", rev: "r1", title: "Card c1" }];
+    server = deck;
+    reads = 0;
+    slow = null;
+    shown = "visible";
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => shown);
+    heldWaiting(() => deck, board);
+  });
+  afterEach(() => {
+    syncHeld("all");
+    heldWaiting(() => []);
+    localStorage.clear();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("acks a card push, then after five minutes asks the worker to ring it if the deck still holds it", async () => {
+    await refreshCard("1");
+    expect(posted).toEqual([{ type: "refresh-ack", id: "1" }]);
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS - 1);
+    expect(held()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(held()).toEqual([{ type: "held", waiting: [{ id: "c1", rev: "r1" }], ring: ["c1"], muted: false }]);
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS);
+    expect(held()).toHaveLength(1);
+  });
+
+  it("a second push for the card restarts its timer", async () => {
+    await refreshCard("1");
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS - 1000);
+    await refreshCard("2");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(held()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS);
+    expect(held()).toHaveLength(1);
+  });
+
+  it("going hidden reads the board, rings every held card still waiting at once, and clears the timers", async () => {
+    await refreshCard("1");
+    hide();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(1);
+    expect(held()).toEqual([{ type: "held", waiting: [{ id: "c1", rev: "r1" }], ring: "all", muted: false }]);
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS);
+    expect(held()).toHaveLength(1);
+  });
+
+  it("a card answered on another device since the last poll never rings: the timer reads the board first", async () => {
+    await refreshCard("1");
+    server = [];
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS);
+    expect(held()).toEqual([{ type: "held", waiting: [], ring: ["c1"], muted: false }]);
+  });
+
+  it("going hidden after an answer on another device tells the worker it no longer waits", async () => {
+    await refreshCard("1");
+    server = [];
+    hide();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held()).toEqual([{ type: "held", waiting: [], ring: "all", muted: false }]);
+  });
+
+  it("with the board unreadable rings nothing, and tries again a round later", async () => {
+    await refreshCard("1");
+    server = null;
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS);
+    expect(held()).toEqual([]);
+    server = deck;
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS);
+    expect(held()).toEqual([{ type: "held", waiting: [{ id: "c1", rev: "r1" }], ring: ["c1"], muted: false }]);
+  });
+
+  it("an unreadable board as the page goes hidden starts the card's 5 minutes again", async () => {
+    await refreshCard("1");
+    server = null;
+    hide();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held()).toEqual([]);
+    shown = "visible";
+    server = deck;
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS - 1);
+    expect(held()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(held()).toEqual([{ type: "held", waiting: [{ id: "c1", rev: "r1" }], ring: ["c1"], muted: false }]);
+  });
+
+  it("a hidden read landing back on screen rings only the cards held before the hide", async () => {
+    await refreshCard("1");
+    const release = slowRead();
+    hide();
+    shown = "visible";
+    await refreshCard("2", "c2");
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held()).toEqual([{ type: "held", waiting: [{ id: "c1", rev: "r1" }], ring: ["c1"], muted: false }]);
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS);
+    expect(held().at(-1)).toMatchObject({ ring: ["c2"] });
+    expect(held()).toHaveLength(2);
+  });
+
+  it("a page with no timers of its own (loaded since the hold) still rings every held card when the hidden read lands back on screen", async () => {
+    const release = slowRead();
+    hide();
+    shown = "visible";
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held()).toEqual([{ type: "held", waiting: [{ id: "c1", rev: "r1" }], ring: "all", muted: false }]);
+  });
+
+  it("a card pushed again after the page came back keeps its new 5 minutes when the hidden read lands", async () => {
+    await refreshCard("1");
+    const release = slowRead();
+    hide();
+    shown = "visible";
+    await refreshCard("2");
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held()).toEqual([{ type: "held", waiting: [{ id: "c1", rev: "r1" }], ring: [], muted: false }]);
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS);
+    expect(held().at(-1)).toMatchObject({ ring: ["c1"] });
+  });
+
+  it("closeAnswered tells the worker what still waits, ringing nothing", async () => {
+    await closeAnswered(new Set(["c1"]), { getNotifications: async () => [] });
+    expect(held()).toEqual([{ type: "held", waiting: [{ id: "c1", rev: "r1" }], ring: [], muted: false }]);
+  });
+
+  it("is muted with pushes turned off on the device, or notifications not allowed", () => {
+    localStorage.setItem("rivet.push.off", "1");
+    syncHeld("all");
+    expect(held().at(-1)).toMatchObject({ muted: true });
+    localStorage.clear();
+    vi.stubGlobal("Notification", { permission: "denied" });
+    syncHeld("all");
+    expect(held().at(-1)).toMatchObject({ muted: true });
+  });
+
+  it("a chat push sets no timer", async () => {
+    await workerRefresh({ type: "refresh", id: "1", chat: "k1" } as { chat?: unknown }, async () => true, async () => true, () => "k1");
+    await vi.advanceTimersByTimeAsync(HELD_WAIT_MS);
+    expect(held()).toEqual([]);
   });
 });

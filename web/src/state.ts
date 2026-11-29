@@ -467,6 +467,8 @@ let readApplied = 0;
  * answer to its card.
  */
 const landedSince = new Map<string, Reply>();
+/** The newest read whose board loaded and was applied. */
+let boardApplied = 0;
 
 /** An answer the server holds: the card counts as answered by it until a read lists it or a newer one. */
 export function replyLanded(reply: Reply): void {
@@ -501,6 +503,16 @@ export function readAgain(): Promise<boolean> {
     changed();
   }
   return refresh();
+}
+
+/**
+ * Reads the board again, true only once the deck shows a board read that started after this call: refresh's own
+ * true can be an older read's, dropped under a newer one that failed.
+ */
+export async function readFreshBoard(): Promise<boolean> {
+  const since = reads;
+  await refresh();
+  return boardApplied > since;
 }
 
 /** True when the board, status and replies all loaded. */
@@ -588,6 +600,7 @@ export async function refresh(): Promise<boolean> {
     }
     app.loadedAt = Date.now();
     app.offline = navigator.onLine === false ? "offline" : null;
+    boardApplied = read;
     loaded = true;
   } catch (error) {
     if (!current()) return false;

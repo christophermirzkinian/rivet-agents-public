@@ -10,7 +10,7 @@ import { answeredTab, NOTHING_NEEDS_YOU, openTab } from "../src/shared/words.js"
 import type { CardThread } from "../src/shared/threads.js";
 import type { Worker } from "../src/shared/workers.js";
 import { readOutbox, remember } from "../web/src/outbox.js";
-import { app, cardState, changed, navStamp, openingTab, refresh, resetSession, settleOpening, subscribe, whenSignedOut } from "../web/src/state.js";
+import { app, cardState, changed, navStamp, openingTab, readFreshBoard, refresh, resetSession, settleOpening, subscribe, whenSignedOut } from "../web/src/state.js";
 import { cardMenu, closeAnswerSheet, flushHeld, recoverOutbox, resetFeed, showCard, showList, TAP_LOCK_MS } from "../web/src/views/feed.js";
 import { workerRefresh } from "../web/src/push.js";
 import { DESK_QUERY } from "../web/src/desk.js";
@@ -3639,7 +3639,8 @@ describe("a refresh the service worker holds a card push for", () => {
   let acks: unknown[];
   beforeEach(() => {
     acks = [];
-    Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { controller: { postMessage: (message: unknown) => acks.push(message) } } });
+    // Only the acks: a redraw's closeAnswered also tells the worker which held cards still wait.
+    Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { controller: { postMessage: (message: { type?: unknown }) => message.type === "refresh-ack" && acks.push(message) } } });
   });
 
   /** What main.ts does with a card push's refresh. */
@@ -4480,6 +4481,25 @@ describe("no jump, freshness and offline", () => {
     await settle(0);
     expect([app.notice, app.loadedAt]).toEqual([notice, loadedAt]);
     expect(root.querySelector(".feed-offline")).not.toBeNull();
+  });
+
+  it("a fresh board read is false when its board was dropped under a newer read that failed", async () => {
+    needs = [need("a", "a1")];
+    await signIn();
+    expect(await readFreshBoard()).toBe(true);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const answer = fakeFetch(input, init);
+      return String(input) === "/api/board" ? gate.then(() => answer) : answer;
+    }));
+    const older = readFreshBoard();
+    vi.stubGlobal("fetch", vi.fn(fakeFetch));
+    failing.add("/api/board");
+    await poll();
+    failing.clear();
+    release();
+    expect(await older).toBe(false);
   });
 
   it("a cold open whose first read fails leaves the home-screen count as it was", async () => {

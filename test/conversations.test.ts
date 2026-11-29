@@ -1015,6 +1015,31 @@ describe("conversation routes", () => {
     expect(await line("cards-bigger-look")).toBe("You asked: Make the cards bigger");
   });
 
+  it("a second card naming an ask by askId joins the ask's conversation, though the ask keeps the first card", async () => {
+    await list();
+    const ask = await owner("Make the dice louder", { conversation: null });
+    clock.advance(BATCH_QUIET_MS);
+    expect((await send("POST", "/api/asks", { id: "a-loud", words: "Make the dice louder", replyId: ask, stage: "building" })).status).toBe(201);
+    const card = (id: string, extra: Record<string, unknown> = {}) => send("PUT", `/api/board/needs/${id}`, { kind: "decision", title: `Card ${id}`, ask: "Pick one", options: [{ label: "A" }, { label: "B" }], ...extra });
+    const filed = async (id: string) => ((await (await send("GET", `/api/card-conversations/${id}`)).json()) as { conversation: { id: string; via: string } | null }).conversation;
+    const answer = async (id: string, text: string) => {
+      const rev = await revOf(server.base, cookie, id);
+      const sent = await send("POST", "/api/replies", { clientId: `reply-${id}`, itemId: id, decision: "comment", rev, text }, browser(cookie));
+      expect(sent.status).toBe(201);
+      return ((await sent.json()) as { id: string }).id;
+    };
+    expect((await card("dice-louder-first", { askId: "a-loud" })).status).toBe(200);
+    expect(await filed("dice-louder-first")).toMatchObject({ id: ask, via: "ask" });
+    await answer("dice-louder-first", "louder still");
+    // The ask keeps the first card it was answered on.
+    expect(((await (await send("GET", "/api/asks/a-loud")).json()) as { cardId?: string }).cardId).toBe("dice-louder-first");
+    // Another stem, no PR, no chat: only its askId ties it to the ask, and its answer lands there too.
+    expect((await card("roll-sound-second", { askId: "a-loud" })).status).toBe(200);
+    expect(await filed("roll-sound-second")).toMatchObject({ id: ask, via: "ask" });
+    const second = await answer("roll-sound-second", "the second sound");
+    expect((await open(ask)).messages.map((message) => message.id)).toContain(second);
+  });
+
   it("one conversation per thing: a card carries its ask's conversation, a follow-up card joins by stem or PR, and a merge moves the rest", async () => {
     await list();
     const ask = await owner("Lobby packages, the Apple way", { conversation: null });
@@ -1169,7 +1194,8 @@ describe("conversation routes", () => {
     const b = await owner("Weekly deploy check", { conversation: null });
     expect((await send("POST", "/api/asks", { id: "a-41", words: "Weekly deploy check", replyId: b, stage: "building", cardId: "deploy-weekly" })).status).toBe(201);
     clock.advance(BATCH_QUIET_MS);
-    expect((await card("deploy-weekly", { replyTo: a })).status).toBe(200);
+    // Its askId naming b's ask is no claim either.
+    expect((await card("deploy-weekly", { replyTo: a, askId: "a-41" })).status).toBe(200);
     expect(await filed("deploy-weekly")).toBe(a);
     await owner("Any news?", { conversation: b });
     clock.advance(BATCH_QUIET_MS);

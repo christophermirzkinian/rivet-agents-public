@@ -12,6 +12,7 @@ import { onSessionReset, sameSession } from "../session.js";
 import { readingFrame, readingNotes, type Reading } from "./reading.js";
 import { loadMindSetup, mindSetupReading, openMindSetup, paintMindSetup } from "./mind-setup.js";
 import { textScale } from "./chat-text-size.js";
+import { layoutMind, type GroupMark } from "./mind-layout.js";
 
 // Rivet's mind, a menu page: every memory, topic, note and decision in the folders you name as one graph to pinch, drag
 // and search. force-graph is imported only when this page opens. Labels are drawn after every dot, the biggest first, and
@@ -19,7 +20,7 @@ import { textScale } from "./chat-text-size.js";
 // list: what is always loaded, then a section per topic A to Z, then what no topic holds. The same search and chips narrow
 // it, a row opens the same sheet, and the page opens on whichever view was last picked.
 
-type Dot = MindDot & { r: number; big: boolean; today: boolean; hay: string; x?: number; y?: number; vx?: number; vy?: number };
+type Dot = MindDot & { r: number; big: boolean; today: boolean; hay: string; x?: number; y?: number; vx?: number; vy?: number; fx?: number; fy?: number };
 type Link = { source: string | Dot; target: string | Dot; kind: MindLink["kind"] };
 type Graph = ForceGraph<Dot, Link>;
 type Mode = "" | "today" | "loaded";
@@ -179,6 +180,7 @@ class Page {
   private sel: string | null = null;
   private matches = new Set<string>();
   private queue: { n: Dot; pri: number }[] = [];
+  private groups: GroupMark[] = [];
   private fg: Graph | null = null;
   private colors: Record<string, string> = {};
   private searchTimer = 0;
@@ -367,6 +369,14 @@ class Page {
     if (this.dead) return;
     const { stage, canvas } = this.parts;
     const lit = (n: Dot) => this.lit(n);
+    // Every dot is pinned where the layout puts it, so the map is the same on every load; a dragged dot stays put.
+    const { at, groups } = layoutMind(nodes, this.graph.links, stage.clientHeight / Math.max(1, stage.clientWidth));
+    for (const n of nodes) {
+      const p = at.get(n.id)!;
+      n.x = n.fx = p.x;
+      n.y = n.fy = p.y;
+    }
+    this.groups = groups;
     const fg: Graph = new ForceGraphClass<Dot, Link>(canvas)
       .width(stage.clientWidth)
       .height(stage.clientHeight)
@@ -379,10 +389,13 @@ class Page {
       .linkVisibility((l) => !this.off.has(end(l.source).type as MindType) && !this.off.has(end(l.target).type as MindType))
       .linkColor((l) => (lit(end(l.source)) && lit(end(l.target)) && (this.sel || this.q || this.mode) ? "rgba(255,194,61,0.55)" : "rgba(214,205,255,0.10)"))
       .linkWidth((l) => (this.sel && (end(l.source).id === this.sel || end(l.target).id === this.sel) ? 2 : 0.6))
-      .d3VelocityDecay(0.3)
-      .warmupTicks(260)
-      .cooldownTicks(60)
+      .warmupTicks(0)
+      .cooldownTicks(1)
       .enableNodeDrag(true)
+      .onNodeDragEnd((n) => {
+        n.fx = n.x;
+        n.fy = n.y;
+      })
       .nodeCanvasObject((n, ctx, k) => this.drawNode(n, ctx, k))
       .nodePointerAreaPaint((n, color, ctx) => {
         ctx.fillStyle = color;
@@ -397,24 +410,6 @@ class Page {
       })
       .onRenderFramePost((ctx, k) => this.drawLabels(ctx, k));
     this.fg = fg;
-    fg.d3Force("charge")!.strength!((n: Dot) => (n.big ? -320 : -22));
-    (fg.d3Force("charge") as unknown as { distanceMax(d: number): void }).distanceMax(380);
-    // A gentle pull to the middle so loose clusters (decisions) stay on screen, weaker across a tall phone.
-    let simNodes: Dot[] = [];
-    const aspect = Math.min(1, stage.clientWidth / Math.max(1, stage.clientHeight));
-    const gravity = Object.assign(
-      (alpha: number) => {
-        for (const n of simNodes) {
-          const g = n.big ? 0.03 : 0.07;
-          n.vx! -= n.x! * g * alpha;
-          n.vy! -= n.y! * g * aspect * alpha;
-        }
-      },
-      { initialize: (ns: Dot[]) => (simNodes = ns) },
-    );
-    fg.d3Force("gravity", gravity);
-    const link = fg.d3Force("link") as unknown as { distance(f: (l: Link) => number): typeof link; strength(f: (l: Link) => number): typeof link };
-    link.distance((l) => (l.kind === "hub" ? 46 : l.kind === "loaded" ? 90 : 34)).strength((l) => (l.kind === "wikilink" ? 0.15 : 0.5));
     let first = true;
     fg.onEngineStop(() => {
       if (!first) return;
@@ -460,8 +455,54 @@ class Page {
     }
     // Hubs always; the rest once zoomed in or picked out.
     if (on && (n.big || k > 2.6 || focus || this.mode || this.sel))
-      this.queue.push({ n, pri: n.id === this.sel ? 9 : focus ? 3 : this.mode && n.kind !== "hub" ? 2.5 : isHub(n) ? 2 : n.big ? 1 : 0 });
+      this.queue.push({ n, pri: n.id === this.sel ? 9 : focus ? 3 : this.mode && n.kind !== "hub" ? 2.5 : n.kind === "context" ? 2.6 : isHub(n) ? 2 : n.big ? 1 : 0 });
     ctx.globalAlpha = 1;
+  }
+
+  /** Each topic group's name on its stretch of the circle, the same size on screen at any zoom; one that would overlap a
+   * drawn label is left out, and the topics' labels keep clear of the ones drawn. */
+  private drawGroups(ctx: CanvasRenderingContext2D, k: number, boxes: { x0: number; x1: number; y0: number; y1: number }[]): void {
+    if (this.sel || this.q || this.mode) return;
+    const px = 16 * textScale();
+    ctx.font = `800 ${px / k}px ui-rounded, system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const lh = (px + 10) / k;
+    // Kept whole inside the canvas, as the dots' labels are.
+    const { stage } = this.parts;
+    const tl = this.fg?.screen2GraphCoords(0, 0);
+    const br = this.fg?.screen2GraphCoords(stage.clientWidth, stage.clientHeight);
+    const pad = 4 / k;
+    for (const g of this.groups) {
+      const text = g.label.toUpperCase();
+      // On one line where it fits, else in two at the "&" (a 320-wide phone fits all five that way).
+      const amp = text.indexOf(" & ");
+      const shapes = [[text], ...(amp > 0 ? [[text.slice(0, amp + 2), text.slice(amp + 3)]] : [])];
+      for (const lines of shapes) {
+        const w = Math.max(...lines.map((line) => ctx.measureText(line).width)) + 16 / k;
+        const h = lh + (lines.length - 1) * (px + 2) / k;
+        if (tl && br && w > br.x - tl.x - 2 * pad) continue;
+        // The first of its spots where the name is on the canvas and clear of every name drawn.
+        const b = g.spots
+          .filter((s) => !tl || !br || (s.y - h / 2 > tl.y + pad && s.y + h / 2 < br.y - pad))
+          .map((s) => {
+            const x = tl && br ? Math.min(Math.max(s.x, tl.x + pad + w / 2), br.x - pad - w / 2) : s.x;
+            return { x0: x - w / 2, x1: x + w / 2, y0: s.y - h / 2, y1: s.y + h / 2 };
+          })
+          .find((one) => !boxes.some((o) => one.x0 < o.x1 && one.x1 > o.x0 && one.y0 < o.y1 && one.y1 > o.y0));
+        if (!b) continue;
+        boxes.push(b);
+        this.labels.push(lines.join(" "));
+        ctx.fillStyle = "rgba(43,36,72,0.92)";
+        ctx.beginPath();
+        ctx.roundRect(b.x0, b.y0, w, h, Math.min(lh / 2, 12 / k));
+        ctx.fill();
+        ctx.fillStyle = "#d6cdff";
+        const top = (b.y0 + b.y1) / 2 - ((lines.length - 1) * (px + 2)) / k / 2 + 1 / k;
+        lines.forEach((line, i) => ctx.fillText(line, (b.x0 + b.x1) / 2, top + (i * (px + 2)) / k));
+        break;
+      }
+    }
   }
 
   private drawLabels(ctx: CanvasRenderingContext2D, k: number): void {
@@ -485,7 +526,13 @@ class Page {
     this.queue.sort((a, b) => b.pri - a.pri);
     // Labels follow Text size like the rest of the app; ÷k below keeps them that size on screen at any zoom.
     const scale = textScale();
+    // The group names come after the picked dot and the desk, before the topics.
+    let named = false;
     for (const { n, pri } of this.queue) {
+      if (!named && pri < 2.5) {
+        named = true;
+        this.drawGroups(ctx, k, boxes);
+      }
       const px = (n.big ? 16 : 14) * scale;
       ctx.font = `${n.big ? 700 : 600} ${px / k}px ui-rounded, system-ui, sans-serif`;
       const text = n.label.length > 30 ? `${n.label.slice(0, 28)}…` : n.label;
@@ -511,6 +558,7 @@ class Page {
       ctx.fillStyle = n.big || pri > 2 ? "#ffffff" : "#e9e5fb";
       ctx.fillText(text, cx, y + 2 / k);
     }
+    if (!named) this.drawGroups(ctx, k, boxes);
   }
 
   /** The names and ids that hold the words at once, then the server's read of every text added to them. */

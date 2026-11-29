@@ -57,7 +57,9 @@ import { writeOpsStatus } from "./ops-status.js";
 import { registerBacklog } from "./backlog.js";
 import { registerJobs } from "./jobs.js";
 import { registerMedia } from "./media.js";
+import { registerTalk } from "./talk.js";
 import { registerTeamRoom } from "./team.js";
+import { auditInput, ticketMedia } from "./tickets.js";
 import { MediaStore, sameFiles, storedFiles } from "../media.js";
 import { rivetPayload } from "../push.js";
 import { deriveWorkers } from "../workers.js";
@@ -177,6 +179,11 @@ export function register(router: Router): void {
   function boardMedia(): Set<string> {
     const shas = new Set<string>();
     for (const need of store.getBoard()?.board.needs ?? []) for (const sha of mediaShas(need.media)) shas.add(sha);
+    // A PR ticket's stills too, open or merged, while the snapshot holding them is kept.
+    const prs = [...(router.deps.ops.get("github")?.prs ?? []), ...(router.deps.ops.get("merged") ?? [])];
+    for (const pr of prs) for (const image of pr.ticket?.images ?? []) shas.add(image.sha256);
+    // And an answered card's while a row on the map shows it on its ticket.
+    for (const sha of ticketMedia(auditInput(router.deps, router.deps.now(), []))) shas.add(sha);
     return shas;
   }
 
@@ -231,6 +238,7 @@ export function register(router: Router): void {
   registerTeamRoom(router, commands, broadcast);
   const toMonitor = (entry: AuditEntry) => void bridge.sendEvent(EVENT.chat, entry.id, bridgePayload(entry));
   registerBacklog(router, commands, { broadcast, toMonitor });
+  registerTalk(router, commands, { broadcast, toMonitor });
   const scheduled = registerJobs(router, commands, { dispatch, sentBody });
   function broadcastBatch(id: string): void {
     for (const member of commands.batchIds(id)) {

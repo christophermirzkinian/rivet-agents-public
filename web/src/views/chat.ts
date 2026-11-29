@@ -61,6 +61,7 @@ import {
 } from "../state.js";
 import { onSessionReset } from "../session.js";
 import { lostNotice, type Shared } from "../share-target.js";
+import { talkBeside } from "../talk/index.js";
 import { autoSpeak, canSpeak, say, setAutoSpeak, stopVoice, unlockOnTap, unlockVoice, AUTO_SPEAK_EVENT } from "../voice.js";
 import { SHARE_WAIT_MS } from "../within.js";
 import {
@@ -1454,6 +1455,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     hint,
   );
   el.replaceChildren(section);
+  const untalk = talkBeside(section);
   saved.load();
 
   // A draft startDraft began for this mount (Discuss this) opens with the keyboard up, the caret after it.
@@ -3339,6 +3341,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     alive = false;
     goLine = null;
     liveRefusal = null;
+    untalk();
     unfocus();
     unboard();
     closeMenu();

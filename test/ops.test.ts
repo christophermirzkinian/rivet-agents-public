@@ -152,6 +152,13 @@ describe("bridge payload bounds", () => {
     expect(githubSnapshotSchema.safeParse({ ...current, runners: { ...current.runners, detailsComplete: 1 } }).success).toBe(false);
   });
 
+  it("takes a count of open PRs left out only on a list marked incomplete", () => {
+    expect(githubSnapshotSchema.safeParse(github({ prsComplete: false, prsNotShown: 3 })).success).toBe(true);
+    expect(githubSnapshotSchema.safeParse(github({ prsComplete: true, prsNotShown: 3 })).success).toBe(false);
+    expect(githubSnapshotSchema.safeParse(github({ prsNotShown: 3 })).success).toBe(false);
+    expect(githubSnapshotSchema.safeParse(github({ prsComplete: false, prsNotShown: 0 })).success).toBe(false);
+  });
+
   it("accepts well-formed snapshots", () => {
     expect(githubSnapshotSchema.safeParse(github()).success).toBe(true);
     expect(macSnapshotSchema.safeParse(mac()).success).toBe(true);
@@ -2152,6 +2159,8 @@ it("validates SHA release evidence and carries it through the timeline without l
   const parsed = flySnapshotSchema.parse(fly);
   const events = buildTimeline({ now: new Date(FLY.at), merged, fly: { ...parsed, source: parsed.source ?? null }, board: null }).days.flatMap((day) => day.events);
   expect(events.find((event) => event.kind === "merged")?.mergeSha).toBe(mergeSha);
+  const ticketed = buildTimeline({ now: new Date(FLY.at), merged: [{ ...merged[0]!, ticket: { problem: "Why" } }], fly: null, board: null }).days.flatMap((day) => day.events);
+  expect(ticketed.find((event) => event.kind === "merged")).toMatchObject({ repo: MS, ticket: { problem: "Why" } });
   expect(events.find((event) => event.kind === "deploy")).toMatchObject({ sha, patchMerges: [mergeSha] });
   expect(events.find((event) => event.kind === "deploy-failed")?.patchMerges).toBeUndefined();
   for (const invalid of [{ sha: "not-sha" }, { patchMerges: ["bad"] }, { patchMerges: Array(601).fill(mergeSha) }, { proof: true }]) {

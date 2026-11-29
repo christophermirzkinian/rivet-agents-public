@@ -2,7 +2,9 @@ import "./sheets.css";
 
 import { stepsOf } from "../../../src/shared/answers.js";
 import { chatRepo } from "../../../src/shared/board.js";
+import { NO_REPO } from "../../../src/shared/repos.js";
 import { MIN_QUERY, rankSearch, type SearchItem, type SearchTarget } from "../../../src/shared/search.js";
+import { ticketOf } from "../../../src/shared/ticket.js";
 import type { Worker } from "../../../src/shared/workers.js";
 import * as api from "../api.js";
 import { h } from "../dom.js";
@@ -31,6 +33,9 @@ let workers: Worker[] = [];
 onSessionReset(() => {
   workers = [];
 });
+
+/** The title a chat set on its ticket, so search finds the chat by it. */
+const ticketTitleOf = (chat: string, repo: string | undefined) => ticketOf(opsData.tickets ?? [], { repo: repo ?? NO_REPO, chat })?.title ?? "";
 
 registerSearchSource("board", () => {
   const board = app.board?.board;
@@ -71,8 +76,8 @@ registerSearchSource("workers", () =>
   workers.map((worker) => ({
     kind: "worker" as const,
     key: `worker:${worker.id}`,
-    title: chatName(worker.chat),
-    detail: [worker.name, worker.state, worker.doing, worker.repo.split("/").pop()].filter(Boolean).join(" "),
+    title: ticketTitleOf(worker.chat, worker.repo) || chatName(worker.chat),
+    detail: [chatName(worker.chat), ticketTitleOf(worker.chat, worker.repo), worker.name, worker.state, worker.doing, worker.repo.split("/").pop()].filter(Boolean).join(" "),
     repo: worker.repo,
     open: { type: "worker", id: worker.id } as const,
   })),

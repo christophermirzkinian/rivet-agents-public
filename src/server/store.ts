@@ -11,7 +11,10 @@ import { NO_REPO } from "../shared/board.js";
 import type { OpsDismissal } from "../shared/ops-dismiss.js";
 import { upgradeOpsStatus, type OpsStatus } from "../shared/ops-status.js";
 import { MAX_USAGE_EVENTS_PER_DAY, USAGE_KEEP_MS, type UsageAsk, type UsageBatch, type UsageCount, type UsageDevice, type UsageEventKind } from "../shared/usage-ids.js";
+import type { Talk, TalkLine } from "../shared/talk.js";
 import type { WorkerSnapshot } from "../shared/workers.js";
+import { isWorkshop, type Workshop } from "../shared/workshops.js";
+import { toTalk, toTalkLine } from "./talk.js";
 import { mayActByCode } from "./answer-acts.js";
 import { stemOf, WAIT_PREFIX, yesKey } from "./asks/waits.js";
 
@@ -164,6 +167,27 @@ CREATE TABLE IF NOT EXISTS answered_cards (
   card        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS answered_cards_at ON answered_cards (answered_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS talks (
+  id         TEXT PRIMARY KEY,
+  client_id  TEXT NOT NULL UNIQUE,
+  started_at TEXT NOT NULL,
+  ended_at   TEXT,
+  build      TEXT NOT NULL,
+  wrap_at    TEXT,
+  card       TEXT
+);
+CREATE TABLE IF NOT EXISTS talk_lines (
+  id        TEXT PRIMARY KEY,
+  talk      TEXT NOT NULL,
+  who       TEXT NOT NULL,
+  text      TEXT NOT NULL,
+  at        TEXT NOT NULL,
+  state     TEXT NOT NULL,
+  client_id TEXT UNIQUE,
+  answers   TEXT UNIQUE,
+  sent      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS talk_lines_talk ON talk_lines (talk);
 -- Each Reopen, and the bridge's notice of it to Rivet's chat.
 CREATE TABLE IF NOT EXISTS reopens (
   id           TEXT PRIMARY KEY,
@@ -208,10 +232,21 @@ CREATE TABLE IF NOT EXISTS usage_asks (
   answer      TEXT,
   answered_at TEXT
 );
+-- The box the owner dragged each chat into on the desks (a-12): display only, its worktree stays where it is.
+CREATE TABLE IF NOT EXISTS box_pins (
+  repo  TEXT NOT NULL,
+  chat  TEXT NOT NULL,
+  place TEXT NOT NULL,
+  at    TEXT NOT NULL,
+  PRIMARY KEY (repo, chat)
+);
 `;
 
 /** More than the board and today's Done hold; the oldest drop first. */
 export const MAX_MINIMISED = 200;
+
+/** Far more chats than are ever at work at once; the oldest pins drop first. */
+export const MAX_BOX_PINS = 500;
 
 /** One user with a few devices; the oldest subscription goes past this. */
 export const MAX_PUSH_SUBSCRIPTIONS = 20;
@@ -1088,22 +1123,27 @@ export class Store {
     ).map(toReply);
   }
 
-  /** Your answers on cards a thread links: by card id, or for one of its PRs or chats (no repo is NO_REPO), newest first. */
+  /**
+   * Your answers on cards a thread links: by card id, by the ask the card named (`askId`), or for one of its PRs or
+   * chats (no repo is NO_REPO), newest first.
+   */
   repliesLinked(
-    links: { ids: readonly string[]; prs: readonly { repo: string; number: number }[]; chats: readonly { repo: string; chat: string }[] },
+    links: { ids: readonly string[]; asks?: readonly string[]; prs: readonly { repo: string; number: number }[]; chats: readonly { repo: string; chat: string }[] },
     limit: number,
   ): Reply[] {
-    if (!links.ids.length && !links.prs.length && !links.chats.length) return [];
+    const asks = [...new Set(links.asks ?? [])];
+    if (!links.ids.length && !asks.length && !links.prs.length && !links.chats.length) return [];
     const ids = [...new Set(links.ids)];
     const chats = [...new Map(links.chats.map((chat) => [`${chat.repo.toLowerCase()}#${chat.chat.toLowerCase()}`, { repo: chat.repo.toLowerCase(), chat: chat.chat.toLowerCase() }])).values()];
     return (
       this.db
         .prepare(
-          `SELECT * FROM replies WHERE item_id IN (SELECT value FROM json_each(?)) OR ${FOR_PRS}
+          `SELECT * FROM replies WHERE item_id IN (SELECT value FROM json_each(?))
+           OR json_extract(item, '$.askId') IN (SELECT value FROM json_each(?)) OR ${FOR_PRS}
            OR EXISTS (SELECT 1 FROM json_each(?) AS link WHERE LOWER(json_extract(item, '$.chat')) = json_extract(link.value, '$.chat') AND ${LINK_REPO})
            ORDER BY at DESC, rowid DESC LIMIT ?`,
         )
-        .all(JSON.stringify(ids), prsParam(links.prs), NO_REPO, JSON.stringify(chats), NO_REPO, limit) as Row[]
+        .all(JSON.stringify(ids), JSON.stringify(asks), prsParam(links.prs), NO_REPO, JSON.stringify(chats), NO_REPO, limit) as Row[]
     ).map(toReply);
   }
 
@@ -1470,10 +1510,95 @@ export class Store {
     return Number(this.db.prepare("UPDATE usage_asks SET answer = ?, answered_at = ? WHERE card = ? AND (answered_at IS NULL OR answered_at <= ?)").run(answer, at, card, at).changes) > 0;
   }
 
+  /** Pins `repo`'s `chat` to `place`, or lets its box be worked out again with null; past MAX_BOX_PINS the oldest go. */
+  setBoxPin(repo: string, chat: string, place: Workshop | null, at: string): void {
+    if (place === null) {
+      this.db.prepare("DELETE FROM box_pins WHERE repo = ? AND chat = ?").run(repo, chat);
+      return;
+    }
+    this.db.prepare("INSERT INTO box_pins (repo, chat, place, at) VALUES (?, ?, ?, ?) ON CONFLICT(repo, chat) DO UPDATE SET place = excluded.place, at = excluded.at").run(repo, chat, place, at);
+    this.db.prepare("DELETE FROM box_pins WHERE rowid NOT IN (SELECT rowid FROM box_pins ORDER BY at DESC, rowid DESC LIMIT ?)").run(MAX_BOX_PINS);
+  }
+
+  /** Each pinned chat's box, by `${repo}\n${chat}`. */
+  boxPins(): Map<string, Workshop> {
+    const rows = this.db.prepare("SELECT repo, chat, place FROM box_pins").all() as Row[];
+    return new Map(rows.filter((row) => isWorkshop(row.place)).map((row) => [`${row.repo as string}\n${row.chat as string}`, row.place as Workshop]));
+  }
+
   getWorkers(): StoredWorkers | null {
     const row = this.db.prepare("SELECT json, at FROM workers WHERE id = 1").get() as Row | undefined;
     if (!row) return null;
     const snapshot = JSON.parse(row.json as string) as WorkerSnapshot;
     return { snapshot, at: row.at as string };
+  }
+
+  // Talk (shared/talk.ts): read by routes/talk.ts alone.
+
+  /** False when the clientId already started one. */
+  addTalk(talk: Talk, clientId: string): boolean {
+    const result = this.db.prepare("INSERT OR IGNORE INTO talks (id, client_id, started_at, build) VALUES (?, ?, ?, ?)").run(talk.id, clientId, talk.startedAt, talk.build);
+    return Number(result.changes) === 1;
+  }
+
+  getTalk(id: string): Talk | null {
+    const row = this.db.prepare("SELECT * FROM talks WHERE id = ?").get(id) as Row | undefined;
+    return row ? toTalk(row) : null;
+  }
+
+  talkByClientId(clientId: string): Talk | null {
+    const row = this.db.prepare("SELECT * FROM talks WHERE client_id = ?").get(clientId) as Row | undefined;
+    return row ? toTalk(row) : null;
+  }
+
+  /** Talks not ended, newest first. */
+  openTalks(): Talk[] {
+    return (this.db.prepare("SELECT * FROM talks WHERE ended_at IS NULL ORDER BY started_at DESC, rowid DESC").all() as Row[]).map(toTalk);
+  }
+
+  /** Open talks begun before `before` with no line since. */
+  idleTalks(before: string): Talk[] {
+    return (this.db.prepare("SELECT * FROM talks WHERE ended_at IS NULL AND started_at < ? AND NOT EXISTS (SELECT 1 FROM talk_lines WHERE talk = talks.id AND at >= ?)").all(before, before) as Row[]).map(toTalk);
+  }
+
+  /** Drops the talks ended before `before`, and their lines. */
+  pruneTalks(before: string): void {
+    this.db.prepare("DELETE FROM talk_lines WHERE talk IN (SELECT id FROM talks WHERE ended_at < ?)").run(before);
+    this.db.prepare("DELETE FROM talks WHERE ended_at < ?").run(before);
+  }
+
+  /** A talk's ended time, wrap time and card as `talk` now has them. */
+  putTalk(talk: Talk): void {
+    this.db.prepare("UPDATE talks SET ended_at = ?, wrap_at = ?, card = ? WHERE id = ?").run(talk.endedAt, talk.wrapAt, talk.card ? JSON.stringify(talk.card) : null, talk.id);
+  }
+
+  /** A talk's lines in the order they began. */
+  talkLines(talk: string): TalkLine[] {
+    return (this.db.prepare("SELECT * FROM talk_lines WHERE talk = ? ORDER BY rowid").all(talk) as Row[]).map(toTalkLine);
+  }
+
+  getTalkLine(id: string): TalkLine | null {
+    const row = this.db.prepare("SELECT * FROM talk_lines WHERE id = ?").get(id) as Row | undefined;
+    return row ? toTalkLine(row) : null;
+  }
+
+  talkLineByClientId(clientId: string): TalkLine | null {
+    const row = this.db.prepare("SELECT * FROM talk_lines WHERE client_id = ?").get(clientId) as Row | undefined;
+    return row ? toTalkLine(row) : null;
+  }
+
+  /** How many lines of his a talk holds. */
+  countTalkLines(talk: string): number {
+    return Number((this.db.prepare("SELECT COUNT(*) AS n FROM talk_lines WHERE talk = ? AND who = 'you'").get(talk) as { n: number }).n);
+  }
+
+  /** A new line, or Rivet's line with more of its words. `clientId`: his line's, on its first write. */
+  putTalkLine(line: TalkLine, clientId?: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO talk_lines (id, talk, who, text, at, state, client_id, answers, sent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET text = excluded.text, state = excluded.state, sent = excluded.sent`,
+      )
+      .run(line.id, line.talk, line.who, line.text, line.at, line.state, clientId ?? null, line.answers ?? null, line.unsent ? 0 : 1);
   }
 }

@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { UNMARKED_ANSWERS_UNTIL } from "../lib/answer-acts.mjs";
-import { cardHoldPrs, definitiveRefusal, dropCardHold, holdForCard, isVideoCard, isYes, rekeyCardHold, releaseForYes } from "../lib/card-holds.mjs";
-import { readHolds } from "../lib/holds-file.mjs";
+import { cardHoldPrs, definitiveRefusal, dropCardHold, holdForCard, holdReopened, isVideoCard, isYes, rekeyCardHold, releaseForYes, sameVideo } from "../lib/card-holds.mjs";
+import { fileHolds, readHolds } from "../lib/holds-file.mjs";
 
 const VIDEO = { kind: "video", after: { sha256: "a".repeat(64), type: "video/mp4" } };
 const MAIN = "example-org/example-repo";
@@ -294,4 +294,405 @@ test("with no repo in RIVET_REPOS no card holds a PR, and the next call reads th
   assert.deepEqual(cardHoldPrs({ pr: 41, title: "PR #42", links: [{ label: "PR", url: "https://github.com/example-org/example-repo/pull/43" }] }), []);
   process.env.RIVET_REPOS = "example-org/second-repo";
   assert.deepEqual(cardHoldPrs({ pr: 41, title: "example-repo#42 and second-repo#44" }), [41, 44]);
+});
+
+// A write that brings a video holds under its own entry, and a yes the bridge took is recorded beside
+// the holds file, so a later re-hold or rekey never brings back a hold that yes already released.
+const SHA_A = "a".repeat(64);
+const SHA_B = "b".repeat(64);
+const clip = (/** @type {string} */ sha) => ({ kind: "video", after: { sha256: sha, type: "video/mp4" } });
+const yesTo = (/** @type {string} */ itemId, /** @type {string} */ sha, /** @type {string} */ at, /** @type {number} */ pr = 41) => ({ itemId, at, decision: "approve", item: { pr, videoSha: sha, passkey: true } });
+const T0 = new Date("2026-11-27T01:00:00.000Z");
+const T1 = new Date("2026-11-27T01:00:10.000Z");
+
+test("a refused duplicate add leaves the live card's hold on the video the board shows, and his yes releases it", (t) => {
+  const file = holdsFile(t, []);
+  holdForCard({ id: "vc-1", pr: 41, media: clip(SHA_A) }, { file, now: new Date("2026-11-27T00:00:00.000Z"), restamp: true, write: "w-a" });
+  holdForCard({ id: "vc-1", pr: 41, media: clip(SHA_A) }, { file, now: new Date("2026-11-27T00:00:01.000Z"), restamp: true, write: "w-a", version: 4, placed: new Date("2026-11-27T00:00:00.000Z") });
+  // The duplicate add holds for its own video B, is refused (409), and takes only its own entry back.
+  assert.deepEqual(holdForCard({ id: "vc-1", pr: 41, media: clip(SHA_B) }, { file, now: T0, restamp: true, write: "w-b" }), [{ pr: 41, added: true }]);
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.video, h.write]), [[SHA_A, "w-a"], [SHA_B, "w-b"]]);
+  assert.deepEqual(dropCardHold("vc-1", { file, prs: [41], write: "w-b" }), [41]);
+  assert.deepEqual(readHolds(file).holds.map((h) => h.video), [SHA_A]);
+  assert.deepEqual(releaseForYes(yesTo("vc-1", SHA_A, T1.toISOString()), { file }).released, [41]);
+  assert.deepEqual(readHolds(file).holds, []);
+});
+
+test("a yes taken during the write is not held again once the write lands or its answer is lost", (t) => {
+  for (const version of [7, undefined]) {
+    const file = holdsFile(t, []);
+    holdForCard({ id: "vc-2", pr: 41, media: clip(SHA_B) }, { file, now: T0, restamp: true, write: "w-b" });
+    assert.deepEqual(releaseForYes(yesTo("vc-2", SHA_B, "2026-11-27T01:00:05.000Z"), { file }).released, [41]);
+    assert.deepEqual(holdForCard({ id: "vc-2", pr: 41, media: clip(SHA_B) }, { file, now: T1, restamp: true, write: "w-b", version, placed: T0 }), [{ pr: 41, added: false, approved: true }]);
+    assert.deepEqual(readHolds(file).holds, [], `version ${version}`);
+  }
+});
+
+test("only a yes to this card, this PR and this video, given after the write's hold, stops the re-hold", (t) => {
+  /** @type {[string, any][]} */
+  const cases = [
+    ["another video", yesTo("vc-3", SHA_A, "2026-11-27T01:00:05.000Z")],
+    ["another card", yesTo("vc-9", SHA_B, "2026-11-27T01:00:05.000Z")],
+    ["another PR", yesTo("vc-3", SHA_B, "2026-11-27T01:00:05.000Z", 42)],
+    ["before the hold", yesTo("vc-3", SHA_B, "2026-11-27T00:59:59.000Z")],
+    ["no passkey", { ...yesTo("vc-3", SHA_B, "2026-11-27T01:00:05.000Z"), item: { pr: 41, videoSha: SHA_B, via: "device-code" } }],
+    ["a no", { ...yesTo("vc-3", SHA_B, "2026-11-27T01:00:05.000Z"), decision: "choice", choice: "Change it" }],
+  ];
+  for (const [name, reply] of cases) {
+    const file = holdsFile(t, []);
+    releaseForYes(reply, { file });
+    assert.deepEqual(holdForCard({ id: "vc-3", pr: 41, media: clip(SHA_B) }, { file, now: T1, restamp: true, write: "w-b", version: 7, placed: T0 }), [{ pr: 41, added: true }], name);
+    assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.card, h.video]), [[41, "vc-3", SHA_B]], name);
+  }
+});
+
+test("a yes with no video, or a hold with none, never stops a re-hold", (t) => {
+  const file = holdsFile(t, []);
+  releaseForYes({ itemId: "vc-4", at: "2026-11-27T01:00:05.000Z", decision: "approve", item: { pr: 41, passkey: true } }, { file });
+  const bare = { id: "vc-4", pr: 41, media: { kind: "video", after: { type: "video/mp4" } } };
+  assert.deepEqual(holdForCard(bare, { file, now: T1, restamp: true, write: "w-b", version: 7, placed: T0 }), [{ pr: 41, added: true }]);
+});
+
+test("two writers on one card id each hold under their own video: a yes to the first leaves the second held", (t) => {
+  const file = holdsFile(t, []);
+  // X puts video B and stalls; Y puts video A and lands.
+  holdForCard({ id: "vc-5", pr: 41, media: clip(SHA_B) }, { file, now: T0, restamp: true, write: "w-x" });
+  holdForCard({ id: "vc-5", pr: 41, media: clip(SHA_A) }, { file, now: T0, restamp: true, write: "w-y" });
+  holdForCard({ id: "vc-5", pr: 41, media: clip(SHA_A) }, { file, now: T1, restamp: true, write: "w-y", version: 5, placed: T0 });
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.video, h.write, h.version, h.pending]), [[SHA_B, "w-x", undefined, true], [SHA_A, "w-y", 5, undefined]]);
+  const yes = releaseForYes(yesTo("vc-5", SHA_A, "2026-11-27T01:00:20.000Z"), { file });
+  assert.deepEqual(yes.released, [], "the PR is still held by the other write's entry");
+  // Not "another video": he answered the card as it is; the entry kept is a write still on its way.
+  assert.deepEqual(yes.kept, [{ pr: 41, card: "vc-5", why: "write" }]);
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.video, h.write]), [[SHA_B, "w-x"]]);
+  // X's PUT then publishes B over A: its hold stays, with the version, until a yes to B.
+  holdForCard({ id: "vc-5", pr: 41, media: clip(SHA_B) }, { file, now: new Date("2026-11-27T01:00:30.000Z"), restamp: true, write: "w-x", version: 6, placed: T0 });
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.video, h.version, h.pending]), [[SHA_B, 6, undefined]]);
+  assert.deepEqual(releaseForYes(yesTo("vc-5", SHA_B, "2026-11-27T01:01:00.000Z"), { file }).released, [41]);
+  assert.deepEqual(readHolds(file).holds, []);
+});
+
+test("a landed write takes the card's older entries with it; one a later write published over takes back its own", (t) => {
+  const plain = { pr: 41, reason: "video card vc-6 waits", card: "vc-6", since: "2026-11-26T01:00:00.000Z", video: SHA_A };
+  const unnamed = { pr: 8200, reason: "video card vc-6 waits", card: "vc-6", since: "2026-11-26T01:00:00.000Z", video: SHA_A };
+  const file = holdsFile(t, [OTHER, plain, unnamed]);
+  holdForCard({ id: "vc-6", pr: 41, media: clip(SHA_B) }, { file, now: T0, restamp: true, write: "w-b" });
+  assert.equal(readHolds(file).holds.length, 4, "the old entries stay until the write lands");
+  holdForCard({ id: "vc-6", pr: 41, media: clip(SHA_B) }, { file, now: T1, restamp: true, write: "w-b", version: 9, placed: T0 });
+  // The PR the card no longer names stays held, moved to the new video as before.
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.video, h.version]), [[9, undefined, undefined], [8200, SHA_B, 9], [41, SHA_B, 9]]);
+  // A write that landed earlier (version 8) and hears late changes nothing but its own entry.
+  holdForCard({ id: "vc-6", pr: 41, media: clip(SHA_A) }, { file, now: T0, restamp: true, write: "w-late" });
+  holdForCard({ id: "vc-6", pr: 41, media: clip(SHA_A) }, { file, now: T1, restamp: true, write: "w-late", version: 8, placed: T0 });
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.video, h.version]), [[9, undefined, undefined], [8200, SHA_B, 9], [41, SHA_B, 9]]);
+});
+
+test("a write published over takes back its own entry even after his yes released the later write's", (t) => {
+  const file = holdsFile(t, []);
+  holdForCard({ id: "vc-7", pr: 41, media: clip(SHA_A) }, { file, now: T0, restamp: true, write: "w-early" });
+  holdForCard({ id: "vc-7", pr: 41, media: clip(SHA_B) }, { file, now: T0, restamp: true, write: "w-b" });
+  holdForCard({ id: "vc-7", pr: 41, media: clip(SHA_B) }, { file, now: T1, restamp: true, write: "w-b", version: 9, placed: T0 });
+  releaseForYes(yesTo("vc-7", SHA_B, "2026-11-27T01:00:20.000Z"), { file });
+  holdForCard({ id: "vc-7", pr: 41, media: clip(SHA_A) }, { file, now: T1, restamp: true, write: "w-early", version: 8, placed: T0 });
+  assert.deepEqual(readHolds(file).holds, []);
+});
+
+test("a write that lands after his yes and his reopen leaves the reopen's hold: only what his yes came after goes", (t) => {
+  const yesAt = "2026-11-27T01:00:05.000Z";
+  const reopened = new Date("2026-11-27T01:00:07.000Z");
+  const card = { id: "vc-9", pr: 41, media: clip(SHA_B) };
+  // With an older entry on the video before, and with none.
+  for (const before of [[{ pr: 41, reason: "video card vc-9 waits", card: "vc-9", since: "2026-11-26T01:00:00.000Z", video: SHA_A }], []]) {
+    const file = holdsFile(t, before);
+    holdForCard(card, { file, now: T0, restamp: true, write: "w-b" });
+    assert.deepEqual(releaseForYes(yesTo("vc-9", SHA_B, yesAt), { file }).released, before.length ? [] : [41]);
+    assert.deepEqual(holdReopened("vc-9", card, { file, now: reopened, version: 9 }).map((h) => h.pr), [41]);
+    // Held by the reopen's entry, so the write is not told his yes freed the PR.
+    assert.deepEqual(holdForCard(card, { file, now: T1, restamp: true, write: "w-b", version: 9, placed: T0 }), [{ pr: 41, added: false }]);
+    assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.video, h.since]), [[41, SHA_B, reopened.toISOString()]], `older entries: ${before.length}`);
+    assert.deepEqual(releaseForYes(yesTo("vc-9", SHA_B, yesAt), { file }).released, [], "the yes he took back");
+    assert.deepEqual(releaseForYes(yesTo("vc-9", SHA_B, "2026-11-27T01:00:20.000Z"), { file }).released, [41]);
+  }
+  // No reopen: the older entry his yes came after goes when the write lands.
+  const file = holdsFile(t, [{ pr: 41, reason: "video card vc-9 waits", card: "vc-9", since: "2026-11-26T01:00:00.000Z", video: SHA_A }]);
+  holdForCard(card, { file, now: T0, restamp: true, write: "w-b" });
+  releaseForYes(yesTo("vc-9", SHA_B, yesAt), { file });
+  holdForCard(card, { file, now: T1, restamp: true, write: "w-b", version: 9, placed: T0 });
+  assert.deepEqual(readHolds(file).holds, []);
+});
+
+test("a reopen never lets a yes he gave before it release a hold: on the board or gone, heard late or not", (t) => {
+  const reopened = new Date("2026-11-27T01:00:07.000Z");
+  const early = yesTo("vc-14", SHA_A, "2026-11-27T01:00:05.000Z");
+  const card = { id: "vc-14", pr: 41, media: clip(SHA_A) };
+  // His yes was not heard before his reopen, and the card has left the board: the entry moves to the reopen's time.
+  const gone = holdsFile(t, []);
+  holdForCard(card, { file: gone, now: T0 });
+  assert.deepEqual(holdReopened("vc-14", undefined, { file: gone, now: reopened }), []);
+  assert.deepEqual(readHolds(gone).holds.map((h) => [h.pr, h.since, h.video]), [[41, reopened.toISOString(), SHA_A]]);
+  assert.deepEqual(releaseForYes(early, { file: gone }).released, []);
+  assert.deepEqual(releaseForYes(yesTo("vc-14", SHA_A, "2026-11-27T01:00:20.000Z"), { file: gone }).released, [41]);
+  // A reopen heard after a later write placed its hold: that entry keeps its later time, so the yes from before the
+  // write does not release it.
+  const late = holdsFile(t, []);
+  const placed = new Date("2026-11-27T01:00:30.000Z");
+  holdForCard(card, { file: late, now: placed, restamp: true, write: "w-l" });
+  holdForCard(card, { file: late, now: placed, restamp: true, write: "w-l", version: 4, placed });
+  holdReopened("vc-14", card, { file: late, now: reopened, version: 4 });
+  assert.deepEqual(readHolds(late).holds.map((h) => [h.pr, h.since]), [[41, placed.toISOString()]]);
+  assert.deepEqual(releaseForYes(yesTo("vc-14", SHA_A, "2026-11-27T01:00:10.000Z"), { file: late }).released, []);
+  // A card that now shows no video keeps the video its entry was placed for.
+  const stills = holdsFile(t, []);
+  holdForCard(card, { file: stills, now: T0 });
+  holdReopened("vc-14", { id: "vc-14", pr: 41 }, { file: stills, now: reopened, version: 5 });
+  assert.deepEqual(readHolds(stills).holds.map((h) => [h.pr, h.video]), [[41, SHA_A]]);
+  // A write the board read did not have yet keeps its entry; the card's other PR is still held again.
+  const ahead = holdsFile(t, [{ pr: 41, reason: "video card vc-14 waits", card: "vc-14", since: T1.toISOString(), video: SHA_B, version: 11 }]);
+  assert.deepEqual(holdReopened("vc-14", { ...card, ask: "and #42" }, { file: ahead, now: reopened, version: 10 }), [{ pr: 41, added: false }, { pr: 42, added: true }]);
+  assert.deepEqual(readHolds(ahead).holds.map((h) => [h.pr, h.video, h.version]), [[41, SHA_B, 11], [42, SHA_A, 10]]);
+  assert.throws(() => holdReopened("vc-14", undefined, { file: gone, now: new Date("2026-13-01T00:00:00.000Z") }), /no usable time/);
+});
+
+test("a reopen moves every entry of the card to its time: a write still on its way, a newer write's, a gone card's", (t) => {
+  const reopened = new Date("2026-11-27T01:00:07.000Z");
+  const later = new Date("2026-11-27T01:00:30.000Z");
+  const early = yesTo("vc-16", SHA_A, "2026-11-27T01:00:05.000Z");
+  const card = { id: "vc-16", pr: 41, media: clip(SHA_A) };
+  const entry = { pr: 41, reason: "video card vc-16 waits", card: "vc-16", since: T0.toISOString(), video: SHA_A };
+  // The board has the write but its answer is not back: he reopens, the answer comes, then his yes from before the reopen.
+  const flight = holdsFile(t, []);
+  holdForCard(card, { file: flight, now: T0, restamp: true, write: "w-f" });
+  holdReopened("vc-16", card, { file: flight, now: reopened, version: 4 });
+  holdForCard(card, { file: flight, now: later, restamp: true, write: "w-f", version: 4, placed: T0 });
+  assert.deepEqual(readHolds(flight).holds.map((h) => [h.pr, h.since, h.pending]), [[41, reopened.toISOString(), undefined]]);
+  assert.deepEqual(releaseForYes(early, { file: flight }).released, []);
+  assert.deepEqual(releaseForYes(yesTo("vc-16", SHA_A, "2026-11-27T01:00:40.000Z"), { file: flight }).released, [41]);
+  // A write newer than the board the reopen read keeps its entry and version, at the reopen's time.
+  const ahead = holdsFile(t, [{ ...entry, version: 11, write: "w-a" }]);
+  holdReopened("vc-16", card, { file: ahead, now: reopened, version: 10 });
+  assert.deepEqual(readHolds(ahead).holds.map((h) => [h.pr, h.since, h.version]), [[41, reopened.toISOString(), 11]]);
+  assert.deepEqual(releaseForYes(early, { file: ahead }).released, []);
+  // Gone from the board, with a yes to another video since the reopen: nothing new is held, the entries still move.
+  const answered = holdsFile(t, [entry, { ...entry, pr: 42 }]);
+  releaseForYes(yesTo("vc-16", SHA_B, "2026-11-27T01:00:20.000Z"), { file: answered });
+  assert.deepEqual(holdReopened("vc-16", undefined, { file: answered, now: reopened }), []);
+  assert.deepEqual(readHolds(answered).holds.map((h) => [h.pr, h.since]), [[41, reopened.toISOString()], [42, reopened.toISOString()]]);
+  assert.deepEqual(releaseForYes(early, { file: answered }).released, []);
+  // Gone from the board, with a write's entry still pending: it moves too.
+  const pending = holdsFile(t, [{ ...entry, pr: 43, write: "w-p", pending: true }]);
+  holdReopened("vc-16", undefined, { file: pending, now: reopened });
+  assert.deepEqual(readHolds(pending).holds.map((h) => [h.pr, h.since, h.pending]), [[43, reopened.toISOString(), true]]);
+  assert.deepEqual(releaseForYes(yesTo("vc-16", SHA_A, "2026-11-27T01:00:05.000Z", 43), { file: pending }).released, []);
+});
+
+test("a yes from before a write's hold never marks it published over, whatever version the yes carries", (t) => {
+  const file = holdsFile(t, []);
+  const card = { id: "vc-17", pr: 41, media: clip(SHA_A) };
+  const later = new Date("2026-11-27T01:00:30.000Z");
+  holdForCard(card, { file, now: T0, restamp: true, write: "w-1" });
+  holdForCard(card, { file, now: later, restamp: true, write: "w-2" });
+  // w-1's answer was lost: it settles at the board read's 10. His yes from before w-2 is heard next, and takes that 10.
+  holdForCard(card, { file, now: later, restamp: true, write: "w-1", version: 10, placed: T0, read: true });
+  assert.deepEqual(releaseForYes(yesTo("vc-17", SHA_A, "2026-11-27T01:00:05.000Z"), { file }).kept, [{ pr: 41, card: "vc-17", why: "earlier" }]);
+  assert.deepEqual(holdForCard(card, { file, now: later, restamp: true, write: "w-2", version: 8, placed: later }), [{ pr: 41, added: false }]);
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.write, h.version]), [[41, "w-2", 8]]);
+});
+
+test("a write one that landed after it was published over takes back its hold, though his yes came before its hold was placed", (t) => {
+  const file = holdsFile(t, []);
+  const shown = { id: "vc-19", pr: 41, media: clip(SHA_A) };
+  const other = { id: "vc-19", pr: 41, media: clip(SHA_B) };
+  const later = new Date("2026-11-27T01:00:30.000Z");
+  holdForCard(shown, { file, now: T0, restamp: true, write: "w-a" });
+  assert.deepEqual(releaseForYes(yesTo("vc-19", SHA_A, "2026-11-27T01:00:05.000Z"), { file }).released, [41]);
+  holdForCard(other, { file, now: later, restamp: true, write: "w-b" });
+  // The board took w-b at 8, then w-a at 9: it shows the video he said yes to.
+  assert.deepEqual(holdForCard(shown, { file, now: later, restamp: true, write: "w-a", version: 9, placed: T0 }), [{ pr: 41, added: false, approved: true }]);
+  assert.deepEqual(holdForCard(other, { file, now: later, restamp: true, write: "w-b", version: 8, placed: later }), [{ pr: 41, added: false, over: true }]);
+  assert.deepEqual(readHolds(file).holds, []);
+});
+
+test("a reopen holds again every PR of the yes he took back: one a later yes left out, one the card no longer names", (t) => {
+  const reopened = new Date("2026-11-27T01:00:07.000Z");
+  const entry = (/** @type {number} */ pr) => ({ pr, reason: "video card vc-18 waits", card: "vc-18", since: T0.toISOString(), video: SHA_A });
+  const both = { itemId: "vc-18", at: "2026-11-27T01:00:05.000Z", decision: "approve", item: { pr: 41, ask: "and #42", videoSha: SHA_A, passkey: true } };
+  // Gone from the board; the reopen is heard after a yes that named only one of the two.
+  const gone = holdsFile(t, [entry(41), entry(42)]);
+  assert.deepEqual(releaseForYes(both, { file: gone }).released, [41, 42]);
+  releaseForYes(yesTo("vc-18", SHA_A, "2026-11-27T01:00:20.000Z"), { file: gone });
+  assert.deepEqual(holdReopened("vc-18", undefined, { file: gone, now: reopened }), [{ pr: 42, added: true }]);
+  assert.deepEqual(readHolds(gone).holds.map((h) => [h.pr, h.video, h.since]), [[42, SHA_A, reopened.toISOString()]]);
+  // On the board, edited since his yes to name one PR, or to show no video.
+  for (const card of [{ id: "vc-18", pr: 41, media: clip(SHA_A) }, { id: "vc-18", pr: 41 }]) {
+    const file = holdsFile(t, [entry(41), entry(42)]);
+    releaseForYes(both, { file });
+    assert.deepEqual(holdReopened("vc-18", card, { file, now: reopened, version: 4 }).map((r) => [r.pr, r.added]).sort(), [[41, true], [42, true]]);
+    assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.video]).sort(), [[41, SHA_A], [42, SHA_A]]);
+  }
+});
+
+test("a reopen's hold is not a refused write's to take back: on the board or gone", (t) => {
+  const reopened = new Date("2026-11-27T01:00:07.000Z");
+  const card = { id: "vc-20", pr: 41, media: clip(SHA_A) };
+  for (const seen of [card, undefined]) {
+    const file = holdsFile(t, []);
+    // An edit with no new video placed its hold, and is not answered yet.
+    assert.deepEqual(holdForCard(card, { file, now: T0, write: "w-e" }), [{ pr: 41, added: true }]);
+    holdReopened("vc-20", seen, { file, now: reopened, version: 4 });
+    assert.deepEqual(dropCardHold("vc-20", { file, prs: [41], write: "w-e" }), []);
+    assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.since, h.write]), [[41, reopened.toISOString(), undefined]]);
+  }
+});
+
+test("a reopen leaves a write its entry on a PR the reopen does not hold, and a yes heard again keeps its version", (t) => {
+  const reopened = new Date("2026-11-27T01:00:07.000Z");
+  const card = { id: "vc-22", pr: 41, media: clip(SHA_A) };
+  const file = holdsFile(t, []);
+  // An edit with no new video names #42 too; the board still names only #41 when he reopens.
+  assert.deepEqual(holdForCard({ ...card, ask: "and #42" }, { file, now: T0, write: "w-e" }), [{ pr: 41, added: true }, { pr: 42, added: true }]);
+  holdReopened("vc-22", card, { file, now: reopened, version: 4 });
+  assert.deepEqual(dropCardHold("vc-22", { file, prs: [41, 42], write: "w-e" }), [42]);
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.write]), [[41, undefined]]);
+  // His yes takes the entry's version; heard again, when it releases nothing, the record keeps it.
+  const yes = yesTo("vc-22", SHA_A, "2026-11-27T01:00:20.000Z");
+  assert.deepEqual(releaseForYes(yes, { file }).released, [41]);
+  releaseForYes(yes, { file });
+  const later = new Date("2026-11-27T01:00:30.000Z");
+  holdForCard({ ...card, media: clip(SHA_B) }, { file, now: T1, restamp: true, write: "w-z" });
+  assert.deepEqual(holdForCard({ ...card, media: clip(SHA_B) }, { file, now: later, restamp: true, write: "w-z", version: 3, placed: T1 }), [{ pr: 41, added: false, over: true }]);
+});
+
+test("a write published over keeps its hold on a PR nothing published over it names", (t) => {
+  const file = holdsFile(t, []);
+  const one = { id: "vc-21", pr: 41, media: clip(SHA_A) };
+  const two = { id: "vc-21", pr: 41, ask: "and #42", media: clip(SHA_A) };
+  const later = new Date("2026-11-27T01:00:30.000Z");
+  holdForCard(one, { file, now: T0, restamp: true, write: "w-x" });
+  assert.deepEqual(releaseForYes(yesTo("vc-21", SHA_A, "2026-11-27T01:00:05.000Z"), { file }).released, [41]);
+  holdForCard(two, { file, now: later, restamp: true, write: "w-y" });
+  // The board took w-y at 9, then w-x at 10; w-x's answer is heard first and puts its 10 on his yes.
+  holdForCard(one, { file, now: later, restamp: true, write: "w-x", version: 10, placed: T0 });
+  assert.deepEqual(holdForCard(two, { file, now: later, restamp: true, write: "w-y", version: 9, placed: later }), [{ pr: 41, added: false, over: true }, { pr: 42, added: false }]);
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.video, h.pending, h.version]), [[42, SHA_A, undefined, 10]]);
+  // Heard again, his yes keeps the landed version on its record.
+  releaseForYes(yesTo("vc-21", SHA_A, "2026-11-27T01:00:05.000Z"), { file });
+  holdForCard({ ...one, media: clip(SHA_B) }, { file, now: later, restamp: true, write: "w-z" });
+  assert.deepEqual(holdForCard({ ...one, media: clip(SHA_B) }, { file, now: later, restamp: true, write: "w-z", version: 8, placed: later }), [{ pr: 41, added: false, over: true }]);
+});
+
+test("a board read's version is never put on his yes: a later write with the same video keeps its hold", (t) => {
+  const file = holdsFile(t, []);
+  const card = { id: "vc-15", pr: 41, media: clip(SHA_A) };
+  holdForCard(card, { file, now: T0, restamp: true, write: "w-1" });
+  releaseForYes(yesTo("vc-15", SHA_A, "2026-11-27T01:00:05.000Z"), { file });
+  const later = new Date("2026-11-27T01:00:30.000Z");
+  holdForCard(card, { file, now: later, restamp: true, write: "w-2" });
+  // w-1's answer was lost; the board it reads is at 10 (other cards' writes), above the 8 w-2 landed at.
+  holdForCard(card, { file, now: later, restamp: true, write: "w-1", version: 10, placed: T0, read: true });
+  assert.deepEqual(holdForCard(card, { file, now: later, restamp: true, write: "w-2", version: 8, placed: later }), [{ pr: 41, added: false }]);
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.write, h.version]), [[41, "w-2", 8]]);
+});
+
+test("two writes in flight when he says yes to the later one's video: neither leaves a hold, whichever is heard first", (t) => {
+  const early = { id: "vc-10", pr: 41, media: clip(SHA_A) };
+  const late = { id: "vc-10", pr: 41, media: clip(SHA_B) };
+  for (const order of [["late", "early"], ["early", "late"]]) {
+    const file = holdsFile(t, []);
+    holdForCard(early, { file, now: T0, restamp: true, write: "w-early" });
+    holdForCard(late, { file, now: T0, restamp: true, write: "w-late" });
+    // The board took w-early at version 6, then w-late at 7: it shows the later video, and he says yes to it.
+    assert.deepEqual(releaseForYes(yesTo("vc-10", SHA_B, "2026-11-27T01:00:05.000Z"), { file }).kept, [{ pr: 41, card: "vc-10", why: "write" }]);
+    for (const which of order) {
+      if (which === "late") holdForCard(late, { file, now: T1, restamp: true, write: "w-late", version: 7, placed: T0 });
+      else holdForCard(early, { file, now: T1, restamp: true, write: "w-early", version: 6, placed: T0 });
+    }
+    assert.deepEqual(readHolds(file).holds, [], order.join(" then "));
+  }
+});
+
+test("a reopen offered again after his next yes holds nothing; a reopened card that has left the board is held from the yes taken back", (t) => {
+  const card = { id: "vc-11", pr: 41, media: clip(SHA_A) };
+  const file = holdsFile(t, [OTHER]);
+  holdForCard(card, { file, now: T0 });
+  releaseForYes(yesTo("vc-11", SHA_A, "2026-11-27T01:00:05.000Z"), { file });
+  // Gone from the board: held on the video and PRs of the yes he took back.
+  assert.deepEqual(holdReopened("vc-11", undefined, { file, now: T1 }), [{ pr: 41, added: true }]);
+  assert.deepEqual(holdReopened("vc-11", undefined, { file, now: T1 }), [{ pr: 41, added: false }]);
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.card, h.video, h.since]), [[9, undefined, undefined, undefined], [41, "vc-11", SHA_A, T1.toISOString()]]);
+  assert.deepEqual(releaseForYes(yesTo("vc-11", SHA_A, "2026-11-27T01:00:20.000Z"), { file }).released, [41]);
+  // Both forms of the reopen, offered again after that yes, hold nothing; a card he never said yes to has nothing to put back.
+  assert.deepEqual(holdReopened("vc-11", undefined, { file, now: T1 }), []);
+  assert.deepEqual(holdReopened("vc-11", card, { file, now: T1, version: 4 }), [{ pr: 41, added: false, approved: true }]);
+  assert.deepEqual(holdReopened("vc-12", undefined, { file, now: T1 }), []);
+  assert.deepEqual(readHolds(file).holds.map((h) => h.pr), [9]);
+});
+
+test("a card on the board is a lost write's only when it shows that write's video and names the same PRs", () => {
+  const card = { id: "vc-13", pr: 41, media: clip(SHA_A) };
+  assert.equal(sameVideo(card, { ...card, title: "Another title" }), true);
+  assert.equal(sameVideo({ ...card, media: clip(SHA_B) }, card), false);
+  // The same video under another PR is another write's card: settling on it would read that write as published over.
+  assert.equal(sameVideo({ ...card, pr: 42 }, card), false);
+  assert.equal(sameVideo({ ...card, ask: "Also #42?" }, card), false);
+  assert.equal(sameVideo(undefined, card), false);
+  assert.equal(sameVideo({ id: "vc-13", pr: 41 }, { id: "vc-13", pr: 41 }), false);
+});
+
+test("a write with no new video holds beside another write's pending entry, which stays that write's", (t) => {
+  const file = holdsFile(t, []);
+  holdForCard({ id: "vc-8", pr: 41, media: clip(SHA_B) }, { file, now: T0, restamp: true, write: "w-x" });
+  // The pending entry goes if its write is refused, so the edit that names the PR holds it itself.
+  assert.deepEqual(holdForCard({ id: "vc-8", pr: 41, media: clip(SHA_A) }, { file, now: T1, write: "w-edit" }), [{ pr: 41, added: true }]);
+  holdForCard({ id: "vc-8", pr: 41, media: clip(SHA_A) }, { file, now: new Date("2026-11-27T01:00:20.000Z"), restamp: true });
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.video, h.write, h.since]), [[SHA_B, "w-x", T0.toISOString()], [SHA_A, "w-edit", "2026-11-27T01:00:20.000Z"]]);
+  assert.deepEqual(dropCardHold("vc-8", { file, prs: [41], write: "w-x" }), [41]);
+  assert.deepEqual(readHolds(file).holds.map((h) => h.write), ["w-edit"]);
+});
+
+test("rekeyCardHold drops a provisional hold his yes on the named card already covers, and moves any other", (t) => {
+  const pending = (/** @type {number} */ pr) => ({ pr, reason: "video card say-pending-3 waits", card: "say-pending-3", since: T0.toISOString(), video: SHA_A });
+  const file = holdsFile(t, [pending(41), pending(42)]);
+  // He answered before the POST response returned: nothing was under the card's id to release.
+  assert.deepEqual(releaseForYes(yesTo("out-9", SHA_A, "2026-11-27T01:00:05.000Z"), { file }), { released: [], kept: [] });
+  assert.deepEqual(rekeyCardHold("say-pending-3", "out-9", { file }), [42]);
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.card]), [[42, "out-9"]]);
+});
+
+test("rekeyCardHold moves the hold when the yes was earlier, to another video, or to another card", (t) => {
+  for (const reply of [yesTo("out-9", SHA_A, "2026-11-27T00:59:00.000Z"), yesTo("out-9", SHA_B, "2026-11-27T01:00:05.000Z"), yesTo("out-8", SHA_A, "2026-11-27T01:00:05.000Z")]) {
+    const file = holdsFile(t, [{ pr: 41, reason: "video card say-pending-4 waits", card: "say-pending-4", since: T0.toISOString(), video: SHA_A }]);
+    releaseForYes(reply, { file });
+    assert.deepEqual(rekeyCardHold("say-pending-4", "out-9", { file }), [41]);
+    assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.card]), [[41, "out-9"]]);
+  }
+});
+
+test("a card found after its post is not held for a PR his yes already covers", (t) => {
+  const file = holdsFile(t, []);
+  releaseForYes({ itemId: "out-10", at: "2026-11-27T01:00:05.000Z", decision: "approve", item: { pr: 41, title: "and #42", videoSha: SHA_A, passkey: true } }, { file });
+  assert.deepEqual(holdForCard({ id: "out-10", pr: 41, title: "and #42 and #44", media: clip(SHA_A) }, { file, now: T1, placed: T0 }), [
+    { pr: 41, added: false, approved: true },
+    { pr: 42, added: false, approved: true },
+    { pr: 44, added: true },
+  ]);
+  assert.deepEqual(readHolds(file).holds.map((h) => h.pr), [44]);
+});
+
+test("the record of his yeses is never a hold, and an unreadable one stops no re-hold", (t) => {
+  const file = holdsFile(t, []);
+  holdForCard({ id: "vc-11", pr: 41, media: clip(SHA_B) }, { file, now: T0, restamp: true, write: "w-b" });
+  releaseForYes(yesTo("vc-11", SHA_B, "2026-11-27T01:00:05.000Z"), { file });
+  assert.deepEqual(readHolds(file).holds, []);
+  assert.deepEqual(fileHolds(41, { file, rngStop: path.join(path.dirname(file), "no-stop") }), []);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((name) => !name.endsWith(".lock")).sort(), ["holds.json", "holds.json.yeses.json"]);
+  fs.writeFileSync(`${file}.yeses.json`, "{not json");
+  assert.deepEqual(holdForCard({ id: "vc-11", pr: 41, media: clip(SHA_B) }, { file, now: T1, restamp: true, write: "w-b", version: 7, placed: T0 }), [{ pr: 41, added: true }]);
+});
+
+test("two entries of one card on one PR read as one hold line", (t) => {
+  const file = holdsFile(t, []);
+  holdForCard({ id: "vc-12", pr: 41, media: clip(SHA_A) }, { file, now: T0, restamp: true, write: "w-a" });
+  holdForCard({ id: "vc-12", pr: 41, media: clip(SHA_B) }, { file, now: T0, restamp: true, write: "w-b" });
+  assert.equal(fileHolds(41, { file, rngStop: path.join(path.dirname(file), "no-stop") }).length, 1);
+  assert.deepEqual(fileHolds(41, { file, rngStop: path.join(path.dirname(file), "no-stop"), ignoreCard: "vc-12" }), []);
 });

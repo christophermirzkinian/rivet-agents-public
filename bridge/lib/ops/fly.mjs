@@ -1,4 +1,5 @@
 import { iso, parseJson } from "./common.mjs";
+import { SNAPSHOT_BYTES_MAX } from "./github.mjs";
 
 // Read-only Fly status for the Ops tab: `flyctl status --json` and
 // `flyctl releases --json` per app, reduced to status fields. Machine config,
@@ -129,11 +130,63 @@ export async function collectFly(deps) {
   }
   const failed = names.filter((app) => cache.get(app)?.ok === false);
   const times = failed.map((app) => cache.get(app)?.at ?? null);
-  return {
-    at,
-    apps: names.map((app) => cache.get(app)?.value).filter(Boolean),
-    source: { failed, at: times.includes(null) ? null : (times.sort()[0] ?? null) },
+  return boundFly(
+    {
+      at,
+      apps: names.map((app) => cache.get(app)?.value).filter(Boolean),
+      source: { failed, at: times.includes(null) ? null : (times.sort()[0] ?? null) },
+    },
+    log,
+  );
+}
+
+/**
+ * The snapshot as it is sent, at most SNAPSHOT_BYTES_MAX: past the server's ops limit every PUT gets 413 and the feed
+ * goes stale. Each app's list is shortened from its oldest end, the oldest across every app first, and as
+ * parseReleases does, it still ends with the last complete release before the oldest it keeps: a failed deploy is told
+ * from a new image by that baseline. Each app keeps its newest release and its status, and the log says how many
+ * releases were cut from which apps.
+ * @param {{ at: string, apps: any[], source: any }} snapshot
+ * @param {(event: string, fields?: Record<string, unknown>) => void} [log]
+ */
+export function boundFly(snapshot, log = () => {}) {
+  const size = (/** @type {unknown} */ value) => Buffer.byteLength(JSON.stringify(value));
+  let over = size(snapshot) - SNAPSHOT_BYTES_MAX;
+  if (over <= 0) return snapshot;
+  // The newest `n` of an app's releases (newest first), and the first complete one after them as their baseline.
+  const keep = (/** @type {any[]} */ all, /** @type {number} */ n) => {
+    const baseline = all.slice(n).find((release) => release.status === "complete");
+    return baseline ? [...all.slice(0, n), baseline] : all.slice(0, n);
   };
+  const rows = snapshot.apps.map((app) => {
+    const all = app.releases ?? [];
+    return { app, all, n: all.length, kept: all };
+  });
+  for (;;) {
+    if (over <= 0) break;
+    // The app whose oldest kept release (past its newest) is the oldest of all.
+    let next = null;
+    for (const row of rows) {
+      if (row.n > 1 && (!next || Date.parse(row.all[row.n - 1].at) < Date.parse(next.all[next.n - 1].at))) next = row;
+    }
+    if (!next) break;
+    next.n -= 1;
+    const kept = keep(next.all, next.n);
+    over += size(kept) - size(next.kept);
+    next.kept = kept;
+  }
+  /** @type {Record<string, number>} */
+  const cut = {};
+  let releasesCut = 0;
+  const apps = rows.map(({ app, all, kept }) => {
+    if (kept.length === all.length) return app;
+    cut[app.app] = all.length - kept.length;
+    releasesCut += all.length - kept.length;
+    return { ...app, releases: kept };
+  });
+  const bounded = { ...snapshot, apps };
+  log("ops-fly-trimmed", { releasesCut, apps: cut, bytes: size(bounded) });
+  return bounded;
 }
 
 /** Only source-bearing tags; Fly deployment IDs and digest hex are not git commits. */

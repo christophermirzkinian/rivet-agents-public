@@ -1,15 +1,21 @@
 import "./chat-peek.css";
 
 import type { AnsweredCard } from "../../../src/shared/answered.js";
+import { linkedPrs } from "../../../src/shared/ask-links.js";
 import { askPrRepo, asksOfChat, type StageReadings } from "../../../src/shared/ask-stages.js";
 import type { Ask } from "../../../src/shared/asks.js";
+import type { MediaRef } from "../../../src/shared/board.js";
 import type { LogsResponse } from "../../../src/shared/command.js";
+import type { PullRequest } from "../../../src/shared/ops.js";
+import { askDoneLine, FROM_WORDS, heldCards, ticketCards, ticketFinished, ticketOutcome, ticketPlan, ticketProblem, ticketProgress, type PrTicket, type TicketRecord, type TicketSources } from "../../../src/shared/ticket.js";
 import { chatName } from "../../../src/shared/names.js";
 import type { OpsStatus } from "../../../src/shared/ops-status.js";
 import type { ScreenItem } from "../../../src/shared/screen-view.js";
 import { when } from "../../../src/shared/when.js";
 import type { Worker } from "../../../src/shared/workers.js";
+import { PROJECTS, WORKSHOPS, type Workshop } from "../../../src/shared/workshops.js";
 import * as api from "../api.js";
+import { pinBox } from "./box-pin.js";
 import { h, ICONS, svg } from "../dom.js";
 import { rivet } from "../rivet/rivet.js";
 import { mediaName } from "./card-media.js";
@@ -21,10 +27,7 @@ import {
   activityRows,
   askedBy,
   askSourceLink,
-  linkedPrs,
-  mergedCards,
   opsRecordOf,
-  ticketCards,
   ticketMeta,
   ticketPictures,
   ticketSolution,
@@ -54,6 +57,8 @@ export interface PeekFacts {
   worker: Worker;
   title: string;
   project: string;
+  /** The box the row sits in; its sheet's Bucket chips mark it. */
+  place?: Workshop;
   ask?: Ask;
   /** Every open ask the row is about, newest first (linkedAsks): `ask` is the one its strip and Activity read. */
   asks: Ask[];
@@ -66,6 +71,12 @@ export interface PeekFacts {
   time: { text: string; tone: string | null } | null;
   /** Each PR with the repo its number is in: an ask's and the signal's can differ. */
   prs: { number: number; repo: string }[];
+  /** Its open PR as Ops reads it, with what its body says. */
+  pr?: PullRequest;
+  /** Its PR once merged: the title, and whether a deploy or shipped event names it. */
+  shipped?: { title: string; deployed: boolean; ticket?: PrTicket };
+  /** The ticket its chat set from its brief (`rivet ticket set`). */
+  ticket?: TicketRecord;
 }
 
 export type PeekTab = "ticket" | "activity" | "screen";
@@ -212,6 +223,26 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
   const strip = h("div", { class: "peek-strip" });
   const meta = h("p", { class: "peek-meta" });
 
+  // Bucket: the box its row sits in, one tap to move it there. Only a live chat has a box to pin.
+  const live = () => app.workers?.workers.find((one) => one.id === w.id && !one.rivet);
+  const bucketChips = WORKSHOPS.map((place, i) =>
+    h(
+      "button",
+      {
+        class: "peek-chip peek-bucket",
+        attrs: { type: "button", "data-place": place, "aria-pressed": "false", "data-use": "desks.chat.bucket", "data-use-value": String(i + 1) },
+        on: {
+          click: () => {
+            const chat = live();
+            if (chat && facts.place !== place) void pinBox(chat, place);
+          },
+        },
+      },
+      PROJECTS[place],
+    ),
+  );
+  const bucket = h("section", { class: "peek-buckets", attrs: { "aria-label": "Bucket" } }, h("h3", { class: "peek-h" }, "Bucket"), h("div", { class: "peek-filters" }, ...bucketChips));
+
   // The tabs.
   let tab: PeekTab = first;
   const count = h("span", { class: "peek-tab-n" });
@@ -228,14 +259,21 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
   // Ticket.
   const description = h("div", { class: "peek-box" });
   const descriptionAside = h("small", { class: "peek-aside" });
+  const progress = h("ol", { class: "peek-steps", attrs: { "aria-label": "Progress" } });
   const solution = h("div", { class: "peek-box" });
+  const solutionAside = h("small", { class: "peek-aside" });
   const pictures = h("div", { class: "peek-pics" });
+  const outcome = h("div", { class: "peek-box" });
+  const outcomeAside = h("small", { class: "peek-aside" });
+  const outcomeBlock = h("section", { class: "peek-block", attrs: { hidden: "" } }, h("h3", { class: "peek-h peek-h-row" }, "Outcome", outcomeAside), outcome);
   const ticketPane = h(
     "div",
     { class: "peek-pane", attrs: { role: "tabpanel", "data-pane": "ticket" } },
     h("section", { class: "peek-block" }, h("h3", { class: "peek-h peek-h-row" }, "Description", descriptionAside), description),
-    section("Solution", "what's being built", solution),
-    section("Pictures", "from its cards", pictures),
+    section("Progress", "now", progress),
+    h("section", { class: "peek-block" }, h("h3", { class: "peek-h peek-h-row" }, "Solution", solutionAside), solution),
+    section("Pictures", "from its cards and PR", pictures),
+    outcomeBlock,
   );
 
   // Activity.
@@ -268,6 +306,7 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
     h("header", { class: "peek-head" }, face, h("div", { class: "peek-who" }, title, sub), close),
     strip,
     meta,
+    bucket,
     tabs,
     ticketPane,
     activityPane,
@@ -373,30 +412,49 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
     const linked = facts.asks.length ? facts.asks : listed ? [listed] : [];
     // A row the map builds from GitHub or the push queue has no chat of its own; a chat's row does.
     const mapRow = w.id.includes(":");
-    // `tied`: only the cards that name the ask, never its chat's other cards, which may be a newer ask's.
-    const cardsOf = (one: Ask | undefined, tied = false) =>
-      ticketCards(one, tied ? "" : (one?.chat ?? w.chat), one ? [askPrRepo(one, w), w.project, w.repo] : [w.project, w.repo], app.board?.board?.needs ?? [], answered, w.startedAt);
-    // A chat's own asks hold its cards. With none, its own cards stay, with those it sent naming an ask it is linked to. A map
-    // row's linked asks hold only the cards that name them, even when the row borrows its ask's chat name.
-    const own = new Set(asksOfChat(w, linked).map((one) => one.id));
-    const holders = own.size ? linked.filter((one) => own.has(one.id)) : mapRow ? linked : [];
-    const cards = mergedCards(
-      holders.length
-        ? holders.map((one) => cardsOf(one.id === ask?.id ? ask : one, mapRow || !own.has(one.id)))
-        : [cardsOf(undefined), ...linked.map((one) => cardsOf(one, true).filter((entry) => entry.card.chat === w.chat))],
+    const cards = heldCards(w, ask, linked, (one, tied) =>
+      ticketCards(one, tied ? "" : (one?.chat ?? w.chat), one ? [askPrRepo(one, w), w.project, w.repo] : [w.project, w.repo], app.board?.board?.needs ?? [], answered, w.startedAt),
     );
+    const own = asksOfChat(w, linked).length > 0;
     rows = activityRows(ask, ask?.chat ?? w.chat, cards, lastSaid);
     paintActivity();
-    const pics = ticketPictures(cards);
+    const prNumber = facts.pr?.number ?? facts.prs[0]?.number;
+    const pics = [
+      ...ticketPictures(cards),
+      ...(facts.pr?.ticket?.images ?? facts.shipped?.ticket?.images ?? []).map((ref) => ({ src: `/media/${ref.sha256}`, ref: ref as MediaRef, title: `PR #${facts.pr?.number ?? prNumber}`, at: null })),
+    ].filter((pic, i, all) => all.findIndex((one) => one.ref.sha256 === pic.ref.sha256) === i);
     const plan = ticketSolution(cards);
     // Until its cards are read, Ticket says so rather than that they do not exist.
     const unread = answeredState === "reading" ? "Reading its cards…" : answeredState === "failed" ? "Could not read its cards. Trying again shortly." : null;
     // A chat with no ask of its own shows its ops record first, before an ask that only names its PR.
-    const record = own.size || mapRow ? undefined : opsRecordOf(w, opsData.statuses ?? []);
+    const record = own || mapRow ? undefined : opsRecordOf(w, opsData.statuses ?? []);
     const prsOnly = !linked.length && !record ? facts.prs : [];
     // A map row's doing text is its PR's number and title; a chat's is its own words, never the PR's.
     const prTitle = w.id.includes(":") ? facts.worker.what?.replace(/^#\d+ /, "") : undefined;
+    const done = ask ? askDoneLine(ask) : undefined;
+    const sources: TicketSources = {
+      ...(ask ? { ask: { words: ask.words, ...(ask.short ? { short: ask.short } : {}), ...(ask.why ? { why: ask.why } : {}), stage: ask.stage, ...(done ? { done } : {}) } } : {}),
+      ...(record ? { record: true } : {}),
+      ...(facts.ticket ? { ticket: facts.ticket } : {}),
+      ...(facts.pr ? { pr: { title: facts.pr.title, checks: facts.pr.checks.state, ...(facts.pr.ticket ? { ticket: facts.pr.ticket } : {}) } } : {}),
+      ...(facts.shipped ? { merged: { title: facts.shipped.title, ...(facts.shipped.ticket ? { ticket: facts.shipped.ticket } : {}) } } : {}),
+      deployed: !!facts.shipped?.deployed,
+      worker: { chat: w.chat, ...(w.what ? { what: w.what } : {}), ...(w.doing ? { doing: w.doing } : {}), working: w.state === "working" },
+      planCard: !!plan,
+      pictures: pics.length,
+    };
+    const problem = linked.length || record ? null : ticketProblem(sources);
+    const otherPlan = plan ? null : ticketPlan(sources);
+    const steps = ticketProgress(sources);
+    const finished = ticketFinished(sources);
+    const result = ticketOutcome(sources);
     const key = JSON.stringify([
+      problem,
+      otherPlan,
+      steps,
+      finished,
+      result,
+      prNumber,
       linked.map((one) => [one.id, one.words, one.why, one.who, one.createdAt, one.source, one.replyId, one.issue, linkedPrs(one, facts.worker, facts.chats ?? [], facts.merged ?? [])]),
       record,
       prsOnly,
@@ -408,23 +466,43 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
     if (key === ticketKey) return;
     ticketKey = key;
     const first = linked[0];
-    descriptionAside.textContent = linked.length > 1 ? `${linked.length} asks` : !first ? "" : first.why || first.who !== "owner" ? "the ask" : "your words";
+    descriptionAside.textContent =
+      linked.length > 1 ? `${linked.length} asks` : first ? (first.why || first.who !== "owner" ? "the ask" : "your words") : problem ? (FROM_WORDS[problem.from] ?? "") : "";
+    const chipsLine = prsOnly.length ? h("p", { class: "peek-sources" }, ...prsOnly.map((pr) => prChip(pr.number, pr.repo))) : null;
     description.replaceChildren(
       ...(linked.length || record
         ? [...(record ? [recordView(record, w.repo || undefined)] : []), ...linked.map((one) => askView(one, facts))]
-        : prsOnly.length
-            ? [prTitle ? h("p", {}, prTitle) : null, h("p", { class: "peek-sources" }, ...prsOnly.map((pr) => prChip(pr.number, pr.repo)))].flatMap((one) => (one ? [one] : []))
-            : [empty("No ask is linked to this chat.")]),
+        : problem
+          ? [h("p", {}, problem.text), chipsLine].flatMap((one) => (one ? [one] : []))
+          : prsOnly.length
+            ? [prTitle ? h("p", {}, prTitle) : null, empty("No description yet: no ask is linked, and its PR has no Problem or Why section."), chipsLine].flatMap((one) => (one ? [one] : []))
+            : [empty("No description yet: no ask is linked, and no ticket was set from its brief.")]),
     );
+    const current = steps.find((step) => step.state === "now");
+    progress.replaceChildren(
+      ...steps.map((step) =>
+        h(
+          "li",
+          { class: "peek-step", attrs: { "data-state": step.state, ...(step === current ? { "aria-current": "step" } : {}) } },
+          h("span", { class: "peek-step-mark", attrs: { "aria-hidden": "true" } }, step.state === "done" ? "✓" : ""),
+          step.label,
+        ),
+      ),
+    );
+    const shownPlan = plan ?? (otherPlan ? { ...otherPlan.plan, rows: [] as [string, string][] } : null);
+    solutionAside.textContent = plan ? (FROM_WORDS["plan-card"] ?? "") : otherPlan ? (FROM_WORDS[otherPlan.from] ?? "") : "";
     solution.replaceChildren(
-      ...(plan
+      ...(shownPlan
         ? [
-            h("p", {}, plan.lead),
-            plan.points.length ? h("ul", { class: "peek-points" }, ...plan.points.map((point) => h("li", {}, point))) : null,
-            plan.rows.length ? h("dl", { class: "peek-kv" }, ...plan.rows.flatMap(([term, value]) => [h("dt", {}, term), h("dd", {}, value)])) : null,
+            h("p", {}, shownPlan.lead),
+            shownPlan.points.length ? h("ul", { class: "peek-points" }, ...shownPlan.points.map((point) => h("li", {}, point))) : null,
+            shownPlan.rows.length ? h("dl", { class: "peek-kv" }, ...shownPlan.rows.flatMap(([term, value]) => [h("dt", {}, term), h("dd", {}, value)])) : null,
           ].flatMap((one) => (one ? [one] : []))
-        : [empty(unread ?? "No plan card for this yet. What's being built shows here once one is sent.")]),
+        : [empty(unread ?? (prNumber !== undefined ? "No plan yet: no plan card or ticket from its brief, and its PR has no Plan section." : "No plan yet: no plan card, no ticket from its brief, and no PR."))]),
     );
+    outcomeBlock.hidden = !finished;
+    outcomeAside.textContent = result ? (result.from === "ask" ? "the ask" : result.from === "merged" ? "its merged PR" : (FROM_WORDS[result.from] ?? "")) : "";
+    outcome.replaceChildren(result ? h("p", {}, result.text) : empty("No outcome yet: the ask has no done line and its PR says none."));
     pictures.replaceChildren(
       ...(pics.length
         ? pics.map((pic, i) =>
@@ -448,7 +526,7 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
               h("span", { class: "peek-pic-cap" }, h("span", { class: "peek-pic-title" }, pic.title), pic.at ? h("span", { class: "peek-pic-at" }, when(pic.at)) : null),
             ),
           )
-        : [empty(unread ?? "No pictures on its cards yet.")]),
+        : [empty(unread ?? (prNumber !== undefined ? "No pictures yet: none on its cards, and its PR body has none." : "No pictures yet: none on its cards, and no PR."))]),
     );
     pictures.classList.toggle("is-empty", pics.length === 0);
   };
@@ -513,6 +591,8 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
     strip.hidden = chipsNow.length === 0;
     meta.textContent = ticketMeta(facts.ask);
     meta.hidden = meta.textContent === "";
+    bucket.hidden = !facts.place || !live();
+    for (const chip of bucketChips) chip.setAttribute("aria-pressed", String(chip.dataset.place === facts.place));
     if (Date.now() - answeredAt > ANSWERED_EVERY_MS) readAnswered();
     paintTicket();
     const why = screenGone(w, openChat());

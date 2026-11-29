@@ -3,6 +3,7 @@ import type { OpsDismissal } from "../../src/shared/ops-dismiss.js";
 import type { OpsStatus } from "../../src/shared/ops-status.js";
 import type { ConnectorsResponse } from "../../src/shared/connectors.js";
 import type { OwnerHold } from "../../src/shared/owner-holds.js";
+import type { TicketRecord } from "../../src/shared/ticket.js";
 import { setDefaultRepo } from "../../src/shared/repos.js";
 import { SCHEDULES_STALE_MS } from "../../src/shared/schedules.js";
 import * as api from "./api.js";
@@ -23,6 +24,8 @@ export const opsData = {
   dismissals: [] as OpsDismissal[],
   /** Your own holds, as `rivet hold` records them (GET /api/ops/holds); null until loaded. */
   ownerHolds: null as OwnerHold[] | null,
+  /** The tickets chats set from their briefs (GET /api/tickets); null until loaded. */
+  tickets: null as TicketRecord[] | null,
   /** Each linked account's status (GET /api/connectors); null until loaded. A failed load keeps the last. */
   connectors: null as ConnectorsResponse | null,
   connectorsFailed: false,
@@ -144,6 +147,30 @@ function loadOwnerHolds(): void {
     });
 }
 
+let ticketsLoad: AbortController | null = null;
+
+/** The tickets chats set from their briefs, for the chat sheet: a failed load keeps the last ones. */
+function loadTickets(): void {
+  ticketsLoad?.abort();
+  const current = sameSession();
+  const load = new AbortController();
+  ticketsLoad = load;
+  const timer = setTimeout(() => load.abort(), STATUSES_TIMEOUT_MS);
+  void api
+    .getTickets(load.signal)
+    .then((answer) => {
+      if (load.signal.aborted || !current() || !Array.isArray(answer?.tickets)) return;
+      if (JSON.stringify(answer.tickets) === JSON.stringify(opsData.tickets)) return;
+      opsData.tickets = answer.tickets;
+      notify();
+    })
+    .catch(() => {})
+    .finally(() => {
+      clearTimeout(timer);
+      if (ticketsLoad === load) ticketsLoad = null;
+    });
+}
+
 let connectorsLoad: AbortController | null = null;
 
 /** The Connectors page and the menu's count of services that need attention. */
@@ -243,6 +270,7 @@ export function refreshOps(): Promise<void> {
   loadStatuses();
   loadDismissals();
   loadOwnerHolds();
+  loadTickets();
   void loadConnectors();
   return inflight;
 }
@@ -359,7 +387,7 @@ export function watchStatuses(listener: () => void): () => void {
 
 /** Forgets the previous session's Ops, so a new shell shows Loading until its own read lands. */
 export function resetOps(): void {
-  Object.assign(opsData, { ops: null, timeline: null, statuses: null, statusesLoaded: false, dismissals: [], ownerHolds: null, connectors: null, connectorsFailed: false, connectorsAbsent: false, error: null, timelineError: false, at: 0, opsAt: { mono: 0, wall: 0 } });
+  Object.assign(opsData, { ops: null, timeline: null, statuses: null, statusesLoaded: false, dismissals: [], ownerHolds: null, tickets: null, connectors: null, connectorsFailed: false, connectorsAbsent: false, error: null, timelineError: false, at: 0, opsAt: { mono: 0, wall: 0 } });
   if (expiry !== null) window.clearTimeout(expiry);
   expiry = null;
   statusesLoad?.abort();

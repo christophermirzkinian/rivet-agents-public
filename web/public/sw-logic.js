@@ -113,6 +113,103 @@ function refreshId(crypto) {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+/*
+ * Ring later (sweep 29 Nov): a card push skipped because a focused window showed the card is kept in the Cache API (the
+ * worker's own memory is lost when it stops), and rings once when the page next goes hidden or 5 minutes on, if the
+ * page still holds the card waiting at the same rev. The page sends what it holds; the worker fetches nothing.
+ */
+const HELD_CACHE = "rivet-held";
+/** How long a held card waits on screen before it rings anyway; the page keeps the timer. */
+const HELD_WAIT_MS = 5 * 60_000;
+const heldKey = (card) => `/held/${encodeURIComponent(card)}`;
+
+/**
+ * Whether a skipped push is kept to ring later: a needs-you card push with a rev, skipped, on Android only (WebKit
+ * already shows it silently, and a desktop keeps today's skip).
+ */
+function holdable(payload, action, ua) {
+  return action === "skip" && /Android/.test(ua || "") && payload.level !== "fyi" && typeof payload.card === "string" && typeof payload.rev === "string";
+}
+
+/**
+ * Runs the holds' cache work one call at a time, in the order the calls came, so a settle that read c1 at r1 cannot
+ * delete the c1 at r2 a push stored meanwhile. Each call joins the queue as it is made.
+ */
+let heldQueue = Promise.resolve();
+function inTurn(work) {
+  const run = heldQueue.then(work, work);
+  heldQueue = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * What to do with the held pushes given what the page holds: `waiting` is each card waiting on the owner with its rev, `ring`
+ * the cards due to ring now (null: every one). A held card not waiting at its rev (answered here or on another device,
+ * or changed) is dropped unrung; a due one rings and is dropped, unless quiet hours began since the push (`quietAt`,
+ * from the server) or the page says its pushes are off; the rest stay held.
+ */
+function heldPlan(held, waiting, ring, now, muted) {
+  const show = [];
+  const drop = [];
+  for (const entry of held) {
+    const card = entry && entry.payload && entry.payload.card;
+    if (typeof card !== "string") continue;
+    const still = waiting.some((need) => need && need.id === card && need.rev === entry.payload.rev);
+    const due = ring === null || ring.includes(card);
+    if (!still || due) drop.push(card);
+    const quiet = typeof entry.payload.quietAt === "number" && now >= entry.payload.quietAt;
+    if (still && due && !quiet && !muted) show.push(entry.payload);
+  }
+  return { show: show, drop: drop };
+}
+
+function holdPush(caches, payload, now) {
+  return inTurn(async () => {
+    const cache = await caches.open(HELD_CACHE);
+    await cache.put(heldKey(payload.card), new Response(JSON.stringify({ payload: payload, at: now }), { headers: { "content-type": "application/json" } }));
+  });
+}
+
+/** Forgets a held card: a push for it that showed already rang. */
+function unhold(caches, card) {
+  return inTurn(async () => {
+    await (await caches.open(HELD_CACHE)).delete(heldKey(card));
+  });
+}
+
+/** Runs heldPlan over the stored holds, drops what it says, and returns the pushes to ring. */
+function settleHeld(caches, waiting, ring, now, muted) {
+  return inTurn(() => settleNow(caches, waiting, ring, now, muted));
+}
+
+async function settleNow(caches, waiting, ring, now, muted) {
+  const cache = await caches.open(HELD_CACHE);
+  const held = [];
+  for (const request of await cache.keys()) {
+    const response = await cache.match(request);
+    let entry = null;
+    try {
+      entry = await response.json();
+    } catch {}
+    // An entry that does not name its card could never be matched or dropped: it goes now.
+    if (entry && entry.payload && typeof entry.payload.card === "string") held.push(entry);
+    else await cache.delete(request);
+  }
+  const plan = heldPlan(held, waiting, ring, now, muted);
+  for (const card of plan.drop) await cache.delete(heldKey(card));
+  return plan.show;
+}
+
+globalThis.rivetHeld = {
+  HELD_CACHE: HELD_CACHE,
+  HELD_WAIT_MS: HELD_WAIT_MS,
+  holdable: holdable,
+  heldPlan: heldPlan,
+  holdPush: holdPush,
+  unhold: unhold,
+  settleHeld: settleHeld,
+};
+
 globalThis.rivetPush = {
   shouldNotify: shouldNotify,
   notificationOptions: notificationOptions,

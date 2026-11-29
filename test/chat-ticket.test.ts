@@ -2,8 +2,10 @@
 import { describe, expect, it } from "vitest";
 import type { Ask } from "../src/shared/asks.js";
 import type { OpsStatus } from "../src/shared/ops-status.js";
+import { mergedCards, ticketGaps, ticketOf, ticketOutcome, ticketProgress, ticketTitle } from "../src/shared/ticket.js";
 import type { Worker } from "../src/shared/workers.js";
-import { askIdsIn, askSourceLink, linkedAsks, linkedPrs, mergedCards, opsRecordOf, type TicketCard } from "../web/src/views/chat-ticket.js";
+import { askIdsIn, linkedAsks, linkedPrs } from "../src/shared/ask-links.js";
+import { askSourceLink, opsRecordOf, type TicketCard } from "../web/src/views/chat-ticket.js";
 
 const MS = "example-org/example-repo" as const;
 const OTHER = "example-org/other-repo" as const;
@@ -65,12 +67,14 @@ describe("the asks a row's ticket links", () => {
     expect(linkedAsks(pr, [one], chats, [{ repo: OTHER, number: 21, at: at(5) }]).map((a) => a.id)).toEqual(["a-1"]);
   });
 
-  it("a chat's doing text or branch never links an ask: only a PR or queue row's title or branch does", () => {
+  it("a chat's doing text never links an ask, its name or branch numbering one does (a-12), and its own ask wins", () => {
     const mine = ask("a-2", 30, { chat: "build-chat" });
     const other = ask("a-9", 0, { chat: "elsewhere", prs: [9] });
-    const working = row({ what: "Hosted build, follows a-9", branch: "a9-follow-up" });
+    const following = row({ what: "Hosted build, follows a-9", branch: "hosted-build" });
+    expect(linkedAsks(following, [other])).toEqual([]);
+    const working = row({ what: "Hosted build, follows a-9", branch: "dev/a9-follow-up" });
     expect(linkedAsks(working, [mine, other]).map((one) => one.id)).toEqual(["a-2"]);
-    expect(linkedAsks(working, [other])).toEqual([]);
+    expect(linkedAsks(working, [other]).map((one) => one.id)).toEqual(["a-9"]);
     const pr = row({ id: "pr:x#21", chat: "pr-21", prs: [21], what: "#21 Port change, after a-9" });
     expect(linkedAsks(pr, [{ ...mine, chat: "elsewhere", prs: [21] }, other]).map((one) => one.id)).toEqual(["a-2"]);
     expect(linkedAsks(pr, [other]).map((one) => one.id)).toEqual(["a-9"]);
@@ -79,7 +83,7 @@ describe("the asks a row's ticket links", () => {
   it("a fix chat with no ask finds its ops record: its chat's newest with work under way, since the chat started", () => {
     const record = (extra: Partial<OpsStatus>): OpsStatus =>
       ({ kind: "disk", key: "data", state: "in-progress", chat: "fix-disk-data-9", since: at(0), updatedAt: at(0), version: 1, ...extra }) as OpsStatus;
-    const fix = row({ chat: "fix-disk-data-9", what: "Fixing the red for a-9", branch: "a9-disk" });
+    const fix = row({ chat: "fix-disk-data-9", what: "Fixing the red for a-9", branch: "fix-disk-data-9" });
     expect(linkedAsks(fix, [ask("a-9", 0, { chat: "build-chat" })])).toEqual([]);
     const newest = record({ updatedAt: at(20), cause: "the volume filled" });
     expect(opsRecordOf(fix, [record({}), newest, record({ chat: "other" })])).toBe(newest);
@@ -107,5 +111,37 @@ describe("the asks a row's ticket links", () => {
   it("merges several asks' cards one each, oldest first", () => {
     const card = (id: string, minutes: number) => ({ card: { id, since: at(minutes) } }) as TicketCard;
     expect(mergedCards([[card("b", 20)], [card("a", 10), card("b", 20)]]).map((one) => one.card.id)).toEqual(["a", "b"]);
+  });
+
+  it("finds a saved ticket by a PR only in that PR's own repo", () => {
+    const there = { repo: OTHER, chat: "other-chat", pr: 21, title: "OTHER's", at: at(0) };
+    const here = { repo: MS, chat: "ms-chat", pr: 21, title: "Ours", at: at(0) };
+    expect(ticketOf([there], { repo: MS, chat: "build-chat", prs: [{ number: 21, repo: MS }] })).toBeUndefined();
+    expect(ticketOf([there, here], { repo: MS, chat: "build-chat", prs: [{ number: 21, repo: MS }] })?.title).toBe("Ours");
+    expect(ticketOf([there], { repo: MS, chat: "build-chat", prs: [{ number: 21, repo: OTHER }] })?.title).toBe("OTHER's");
+  });
+});
+
+describe("the ticket's pickers: the first source that has a field wins", () => {
+  const chat = { chat: "callouts" };
+  const prTicket = { problem: "Calls covered the cars.", plan: { lead: "Top band.", points: [] }, rounds: 3, visual: true as const };
+
+  it("names it by the ask, the ticket, the PR's title without its number, then its lines; a step line or name is a gap", () => {
+    expect(ticketTitle({ ask: { words: "his words", stage: "building" }, ticket: { repo: MS, chat: "c", title: "t", at: "" }, worker: chat })).toEqual({ text: "his words", from: "ask" });
+    expect(ticketTitle({ ticket: { repo: MS, chat: "c", title: "From the brief", at: "" }, pr: { title: "#9 PR" }, worker: chat }).from).toBe("ticket");
+    expect(ticketTitle({ pr: { title: "#9 Calls move" }, worker: { ...chat, doing: "x" } })).toEqual({ text: "Calls move", from: "pr" });
+    expect(ticketGaps({ worker: { ...chat, doing: "Running tests" } })).toContain("title");
+    expect(ticketGaps({ worker: chat })).toContain("title");
+    expect(ticketGaps({ worker: { ...chat, what: "What it does" } })).not.toContain("title");
+  });
+
+  it("shows each review round as a step and counts Pictures only for visual work, Outcome only once merged", () => {
+    const steps = ticketProgress({ pr: { title: "#9 x", ticket: prTicket, checks: "pass" }, worker: chat });
+    expect(steps.map((step) => `${step.label}:${step.state}`)).toEqual(["Planned:done", "Built:done", "Review 1:done", "Review 2:done", "Review 3:now", "CI:done", "Merged:todo", "Deployed:todo", "Checked on the site:todo"]);
+    expect(ticketGaps({ pr: { title: "#9 x", ticket: prTicket }, worker: chat })).toEqual(["pictures"]);
+    expect(ticketGaps({ pr: { title: "#9 x", ticket: { ...prTicket, visual: undefined } as never }, worker: chat })).toEqual([]);
+    expect(ticketOutcome({ pr: { title: "#9 x", ticket: { ...prTicket, outcome: "Done." } }, worker: chat })).toBeNull();
+    expect(ticketOutcome({ merged: { title: "#9 Calls move" }, worker: chat })).toEqual({ text: "Calls move", from: "merged" });
+    expect(ticketOutcome({ ask: { words: "w", stage: "done", done: "It reads clear now." }, merged: { title: "#9 x" }, worker: chat })).toEqual({ text: "It reads clear now.", from: "ask" });
   });
 });

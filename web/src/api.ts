@@ -10,6 +10,7 @@ import type { BoardResponse, Decision, FileRef, FileType, PushConfigResponse, Re
 import type { OpsDismissal, OpsDismissalsResponse } from "../../src/shared/ops-dismiss.js";
 import type { OpsStatusKind, OpsStatusResponse } from "../../src/shared/ops-status.js";
 import type { OwnerHoldsResponse } from "../../src/shared/owner-holds.js";
+import type { TicketsResponse } from "../../src/shared/ticket.js";
 import type { Briefing, OpsResponse, TimelineResponse } from "../../src/shared/ops.js";
 import type { MindNodeResponse, MindResponse, MindSearchResponse } from "../../src/shared/mind.js";
 import type { SearchItem } from "../../src/shared/search.js";
@@ -19,6 +20,7 @@ import type { AuditEntry, ChatMessage, ChatSendDelay } from "../../src/shared/co
 import type { ModelPicks, ModelSettingsResponse } from "../../src/shared/models.js";
 import type { UsageAsk, UsageDevice, UsageReport } from "../../src/shared/usage-ids.js";
 import type { WorkersResponse } from "../../src/shared/workers.js";
+import type { Workshop } from "../../src/shared/workshops.js";
 import { LOCKED_LINE, noPlan } from "./cloud-agent.js";
 import { heardAnswer, isAsleep, isBackground } from "./rivet-sleep.js";
 import { sameSession, StaleSession } from "./session.js";
@@ -225,6 +227,9 @@ export interface ReplyInput {
 export const setMinimised = (key: string, rev: string | null) =>
   call<{ minimised: [string, string][] }>("PUT", `/api/minimised/${encodeURIComponent(key)}`, rev === null ? { small: false } : { small: true, rev });
 
+/** Pins a chat to a box on the desks, or with null lets its box be worked out again (a-12). Display only. */
+export const setBoxPin = (repo: string, chat: string, place: Workshop | null) => call<{ place: Workshop | null }>("PUT", "/api/workers/pin", { repo, chat, place });
+
 /** Answer again: the answered card at `rev` becomes a new revision, for a new answer. */
 export const answerAgain = (id: string, rev: string) => call<{ version: number; item: ServedNeed }>("POST", `/api/board/needs/${encodeURIComponent(id)}/again`, { rev });
 
@@ -281,6 +286,7 @@ export const getOps = () => call<OpsResponse>("GET", "/api/ops");
 export const getOpsStatuses = (signal: AbortSignal) => call<OpsStatusResponse>("GET", "/api/ops/status", undefined, false, signal);
 export const getOpsDismissals = (signal: AbortSignal) => call<OpsDismissalsResponse>("GET", "/api/ops/dismissals", undefined, false, signal);
 export const getOwnerHolds = (signal: AbortSignal) => call<OwnerHoldsResponse>("GET", "/api/ops/holds", undefined, false, signal);
+export const getTickets = (signal: AbortSignal) => call<TicketsResponse>("GET", "/api/tickets", undefined, false, signal);
 export const getConnectors = (signal: AbortSignal) => call<ConnectorsResponse>("GET", "/api/connectors", undefined, false, signal);
 export const startSignin = (start: SigninStart) => call<SigninStatus>("POST", "/api/connectors/signin", start);
 export const getSignin = (id: string) => call<SigninStatus>("GET", `/api/connectors/signin?id=${encodeURIComponent(id)}`);

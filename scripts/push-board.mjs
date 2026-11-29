@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../bridge/lib/write-file-atomic.mjs";
+import { cardHoldPrs, definitiveRefusal, dropCardHold, holdForCard, isVideoCard, sameVideo } from "../bridge/lib/card-holds.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +26,15 @@ const USAGE = `Publish Rivet's board, and read or settle replies, on the Rivet s
       One held with that pr under another chat whose repo is not the held one,
       and a chat that may be in more than one repo, are refused until the card
       has a repo. --if-match and --replace push such a card as it is.
+      A video card holds the merge of each PR it names (holds.json) before the
+      board is written, until the owner's yes on that card: when the server does
+      not hold the card, holds it with another video, or holds it as news (an
+      update, or one option, Got it) where it now asks, and for a PR it names
+      that the server's card does not. An update card holds nothing, and nor
+      does any other change to a card (--if-match and --replace read the board
+      to tell). A refused push takes the hold back; one whose answer is lost
+      keeps it (rivet unhold --card <id>). Nothing is pushed if the hold
+      cannot be written.
       --if-match sends that version with no merge; --replace overwrites with no
       merge and no version check.
   node push-board.mjs --replies                             unhandled replies as JSON
@@ -481,6 +491,157 @@ function chatRepoCards(body, server) {
   return { body: repos.size ? JSON.stringify(doc) : body, repos };
 }
 
+/** A card that only tells him something: an update, or the decision with one option, Got it, the server stores one as. @param {any} card */
+const news = (card) => {
+  if (card?.kind === "update") return true;
+  if (card?.kind !== "decision" || !Array.isArray(card.options)) return false;
+  // A card that carries a "Send to the owner" option beside Got it still asks nothing.
+  const asked = card.options.filter((/** @type {any} */ option) => option?.label !== "Send to the owner");
+  return asked.length === 1 && asked[0]?.label === "Got it";
+};
+
+/** @typedef {{ need: any, own: boolean, held: { pr: number, added: boolean, approved?: true, over?: true }[] }} CardHold */
+
+/**
+ * The board the server holds, for the cards it holds on a push that does not merge; undefined when it cannot be read.
+ * @param {string} origin @param {RequestInit} common @param {Record<string, string>} auth @returns {Promise<any>}
+ */
+async function heldBoard(origin, common, auth) {
+  try {
+    const got = await fetch(`${origin}/api/board`, { ...common, headers: auth });
+    if (!got.ok) {
+      await got.body?.cancel().catch(() => {});
+      return undefined;
+    }
+    const current = await got.json().catch(() => null);
+    // An empty server serves board null.
+    return current && typeof current === "object" ? (current.board ?? {}) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The video cards in `body` this push is held for, by what `server` (the board the server holds) has of each. `own`:
+ * the server has no such card, has it as news where this one asks (a Got it he tapped is no answer to the question), or
+ * shows another video, so it holds under this write's own entries as `rivet card add` does. Not `own`: the same video,
+ * naming a PR the server's card does not, which holds what the card does not hold yet. Any other card places nothing,
+ * whatever else of it changed (the server may keep its words in another form): its hold went on when it was posted,
+ * and placed again it would hold a PR he has said yes to. An update card asks nothing and holds nothing.
+ * @param {string} body @param {any} server @returns {{ need: any, own: boolean }[]}
+ */
+function videoCards(body, server) {
+  const there = new Map((Array.isArray(server?.needs) ? server.needs : []).map((/** @type {any} */ need) => [need?.id, need]));
+  // sameVideo also wants the same PRs; with only the media it tells the video alone.
+  const shows = (/** @type {any} */ need) => ({ media: need?.media });
+  // A video with no sha256 is the same as none, itself too: two such are told by their media as a whole.
+  const bare = (/** @type {any} */ need) => !sameVideo(shows(need), shows(need));
+  const same = (/** @type {any} */ was, /** @type {any} */ need) =>
+    bare(was) && bare(need) ? cardText(was.media) === cardText(need.media) : sameVideo(shows(was), shows(need));
+  return JSON.parse(body).needs.flatMap((/** @type {any} */ need) => {
+    if (!isVideoCard(need) || need.kind === "update") return [];
+    const was = there.get(need.id);
+    if (!was || (news(was) && !news(need)) || !same(was, need)) return [{ need, own: true }];
+    const had = cardHoldPrs(was);
+    return cardHoldPrs(need).some((pr) => !had.includes(pr)) ? [{ need, own: false }] : [];
+  });
+}
+
+/**
+ * Takes back the holds a refused write placed: those it added, while they are still its own.
+ * @param {CardHold[]} holds @param {string} write
+ */
+function dropHolds(holds, write) {
+  for (const { need, held } of holds) {
+    const added = held.filter((h) => h.added).map((h) => h.pr);
+    if (!added.length) continue;
+    try {
+      dropCardHold(String(need.id), { prs: added, write });
+    } catch {}
+  }
+}
+
+/**
+ * Holds the merge of each of `cards`' PRs before the board is written, so no merge slips between a video card and its
+ * hold, all as one `write`. Why nothing may be pushed when a hold cannot be written, those already placed
+ * taken back.
+ * @param {{ need: any, own: boolean }[]} cards @param {string} write @param {Date} placed
+ * @returns {{ error: string } | { holds: CardHold[] }}
+ */
+function holdCards(cards, write, placed) {
+  /** @type {CardHold[]} */
+  const holds = [];
+  for (const { need, own } of cards) {
+    try {
+      holds.push({ need, own, held: holdForCard(need, { now: placed, restamp: own, write }) });
+    } catch (err) {
+      dropHolds(holds, write);
+      return { error: `card ${need.id}: the video card's merge hold on #${cardHoldPrs(need).join(", #")} could not be written (${/** @type {Error} */ (err).message}); nothing was pushed` };
+    }
+  }
+  return { holds };
+}
+
+/**
+ * A write whose answer was lost may have posted its cards, so their holds stay. One read of the board: a card that
+ * shows this write's video has it, as of that version, so its entries settle and the card's older ones go, as when the
+ * answer comes back. A failed read, or a card not showing it (yet), leaves the entries pending, as does one still up as
+ * news where this write asks.
+ * @param {CardHold[]} holds @param {string} write @param {Date} placed @param {string} origin @param {RequestInit} common
+ * @param {Record<string, string>} auth
+ */
+async function keepHolds(holds, write, placed, origin, common, auth) {
+  for (const { need, held } of holds) {
+    const added = held.filter((h) => h.added).map((h) => h.pr);
+    if (added.length) process.stderr.write(`push-board: the merge hold on #${added.join(", #")} is kept, as card ${need.id} may be up; if it is not: rivet unhold --card ${need.id}\n`);
+  }
+  const own = holds.filter((card) => card.own && card.held.length);
+  if (!own.length) return;
+  /** @type {number | undefined} */
+  let version;
+  /** @type {any[]} */
+  let needs = [];
+  try {
+    const res = await fetch(`${origin}/api/board`, { ...common, headers: auth });
+    const doc = res.ok ? await res.json() : null;
+    if (typeof doc?.version === "number" && Array.isArray(doc.board?.needs)) ({ version, board: { needs } } = doc);
+  } catch {}
+  for (const { need } of own) {
+    const found = needs.find((n) => n?.id === need.id);
+    const shown = version !== undefined && sameVideo(found, need) && news(found) === news(need);
+    try {
+      holdForCard(need, { now: new Date(), restamp: true, write, placed, ...(shown ? { version, read: true } : {}) });
+    } catch {}
+  }
+}
+
+/**
+ * Once the write lands, a card's own entries take the board version it returned and the card's older entries go with
+ * them; an entry his yes to this video already released is not placed again, and a write a later one was published
+ * over takes back its own. Says what each card holds.
+ * @param {CardHold[]} holds @param {string} write @param {Date} placed @param {number} version
+ */
+function settleHolds(holds, write, placed, version) {
+  for (const { need, own, held: before } of holds) {
+    let held = before;
+    if (own && held.length) {
+      try {
+        held = holdForCard(need, { now: new Date(), restamp: true, write, version, placed });
+      } catch (err) {
+        process.stderr.write(`push-board: card ${need.id} is up, but its merge hold could not be re-stamped after the write (${/** @type {Error} */ (err).message}); check holds.json for #${held.map((h) => h.pr).join(", #")}\n`);
+      }
+    }
+    if (!held.length && typeof need.pr === "number" && typeof need.repo === "string")
+      process.stderr.write(`push-board: card ${need.id} is about ${need.repo}#${need.pr}: holds.json holds only the main repository's PRs, so no merge hold was placed\n`);
+    for (const { pr, added, approved, over } of held) {
+      if (over) process.stderr.write(`push-board: this write placed no hold on #${pr}: a later write to video card ${need.id} was published over it, and the card's holds are that write's\n`);
+      else if (approved) process.stderr.write(`push-board: #${pr} is not held again: the owner's yes on video card ${need.id} came while it was posted\n`);
+      // A card not held under this write's own entries says only what this write added: the rest it held already.
+      else if (own || added) process.stderr.write(`push-board: held #${pr} until the owner's yes on video card ${need.id} (holds.json)\n`);
+    }
+  }
+}
+
 async function main() {
   let o;
   try {
@@ -572,19 +733,43 @@ async function main() {
         headers["if-match"] = String(current.version);
         snapshot = current.board ?? {};
       }
+      // --if-match and --replace do not merge, but a video card is held by what the server has of it all the same: not again with the same video and PRs, unless it is news there and asks now.
+      const held = merge ? snapshot : await heldBoard(origin, common(), auth);
+      if (held === undefined) return fail("reading the server board for the cards it holds failed; nothing was pushed");
       const ofChats = chatRepoCards(body, snapshot);
       if ("error" in ofChats) return fail(ofChats.error);
       body = ofChats.body;
-      const res = await fetch(`${origin}/api/board`, { ...common(), method: "PUT", headers, body });
+      // Each try holds as a write of its own: a refused one takes back only what it placed, and the next holds afresh.
+      const write = randomUUID();
+      const placed = new Date();
+      const cards = holdCards(videoCards(body, held), write, placed);
+      if ("error" in cards) return fail(cards.error);
+      let res;
+      try {
+        res = await fetch(`${origin}/api/board`, { ...common(), method: "PUT", headers, body });
+      } catch (err) {
+        await keepHolds(cards.holds, write, placed, origin, common(), auth);
+        throw err;
+      }
+      // A refusal posted nothing; any other failure may have (a lost answer).
+      const refused = res.status === 409 || definitiveRefusal(res.status);
+      if (refused) dropHolds(cards.holds, write);
       if (res.status === 409 && merge) {
         await res.body?.cancel().catch(() => {});
         if (attempt < PUSH_TRIES) continue;
         return fail(`the server board changed during each of ${PUSH_TRIES} tries; nothing was pushed, push again`);
       }
-      if (!res.ok) return fail(res.status === 409 ? `stale version (${await serverError(res)})` : await serverError(res, { max: CARD_REFUSAL_MAX }));
+      if (!res.ok) {
+        if (!refused) await keepHolds(cards.holds, write, placed, origin, common(), auth);
+        return fail(res.status === 409 ? `stale version (${await serverError(res)})` : await serverError(res, { max: CARD_REFUSAL_MAX }));
+      }
       const doc = await res.json().catch(() => null);
-      if (!doc || !Number.isSafeInteger(doc.version)) return fail("server did not return a version");
+      if (!doc || !Number.isSafeInteger(doc.version)) {
+        await keepHolds(cards.holds, write, placed, origin, common(), auth);
+        return fail("server did not return a version");
+      }
       process.stdout.write(`version ${doc.version}\n`);
+      settleHolds(cards.holds, write, placed, doc.version);
       for (const line of Array.isArray(doc.warnings) ? doc.warnings : []) process.stderr.write(`push-board: card checker warning: ${sanitizeLine(String(line), CARD_REFUSAL_MAX)}\n`);
       let learnt = true;
       if (added.length) {

@@ -354,7 +354,7 @@ describe("each sheet over the home screen", () => {
   it("the home screen is the desks then a live Plan; a page's sheet takes Plan and Back gives it back", async () => {
     mount();
     const page = document.querySelector<HTMLElement>('.view[data-tab="home"] .progress.home')!;
-    expect([...page.children].map((one) => one.className)).toEqual(["progress-scene", "progress-plan"]);
+    expect([...page.children].map((one) => one.className)).toEqual(["noplan-slot", "progress-scene", "progress-plan"]);
     expect(page.querySelector(".progress-scene .desks .desk.is-rivet")).not.toBeNull();
     expect(app.opsPage).toBe("plan");
     // Ops draws into the home screen's Plan, and keeps drawing on each change.

@@ -50,7 +50,7 @@ import { PLAN_NAMES, type Plan } from "../shared/jobs.js";
 import { GITHUB_STALE_MS } from "../shared/ops.js";
 import { isStale } from "./ops/view.js";
 import { chatName, STORED_NAME } from "../shared/names.js";
-import { workerSnapshotSchema, type WorkersResponse } from "../shared/workers.js";
+import { boxPinSchema, workerSnapshotSchema, type WorkersResponse } from "../shared/workers.js";
 import { mayActByCode, releasesHold } from "./answer-acts.js";
 import { createAuth, type Auth } from "./auth.js";
 import { sha256, type Config } from "./config.js";
@@ -176,9 +176,15 @@ export function createApp(
   const jobRunsFrom = (run: typeof runJobOn) => {
     runJobOn = run;
   };
-  const workers = () => deriveWorkers(store.getWorkers(), openBoard(store, schedules, store.getBoard()?.board ?? null, now()), config.monitorChat, Date.now(), store.listAsks({ limit: ASK_PAGE_MAX, doneSince: new Date(Date.now() - ASK_LINK_DAYS * 86_400_000).toISOString() }));
+  const workers = () => deriveWorkers(store.getWorkers(), openBoard(store, schedules, store.getBoard()?.board ?? null, now()), config.monitorChat, Date.now(), store.listAsks({ limit: ASK_PAGE_MAX, doneSince: new Date(Date.now() - ASK_LINK_DAYS * 86_400_000).toISOString() }), store.boxPins());
   const titles = new ShortTitles(config.dataDir, now());
-  const router = createRouter({ config, store, bridge, requireSession, requirePasskeySession, push, quiet, schedules, logger, now, addUpdate, refreshWaits, prs, ownerLines, cardThreadTitles, jobRunsFrom, workers, titles, ops });
+  const noteCard = (id: string, text: string) => {
+    const at = now().toISOString();
+    const line = redactText(text);
+    addCommentIfThere(id, { from: "rivet", text: line, at });
+    store.cardNoted({ card: id, text: line, at });
+  };
+  const router = createRouter({ config, store, bridge, requireSession, requirePasskeySession, push, quiet, schedules, logger, now, addUpdate, noteCard, refreshWaits, prs, ownerLines, cardThreadTitles, jobRunsFrom, workers, titles, ops });
   router.onClose(() => ops.close());
   router.onClose(() => titles.close());
   const behaviours = new BehavioursStore(config.dataDir);
@@ -506,6 +512,18 @@ export function createApp(
         }),
       };
       json(response, 200, body);
+      return;
+    }
+
+    // The box you dragged a chat into on the desks, or none to let it be worked out again. Display only.
+    if (path === "/api/workers/pin") {
+      if (method !== "PUT") throw new HttpError(405, "method not allowed");
+      requireSameOrigin(request, config.origin);
+      requireSession(request);
+      const parsed = boxPinSchema.safeParse(await readJson(request, SMALL_BODY_MAX));
+      if (!parsed.success) throw new HttpError(400, "repo, chat and place (a box, or null) are required");
+      store.setBoxPin(parsed.data.repo, parsed.data.chat, parsed.data.place, now().toISOString());
+      json(response, 200, { place: parsed.data.place });
       return;
     }
 
@@ -969,6 +987,8 @@ export function createApp(
       ...(snapshotSteps(need) ? { steps: snapshotSteps(need) } : {}),
       ...(need.chat ? { chat: need.chat } : {}),
       ...(need.pr ? { pr: need.pr } : {}),
+      // The ask the card answers: its answer joins that ask's conversation and thread by it.
+      ...(need.askId ? { askId: need.askId } : {}),
       ...(need.issue ? { issue: need.issue } : {}),
       // Absent for the default repo, which the bridge reads from RIVET_REPOS.
       ...(need.repo ? { repo: need.repo } : {}),

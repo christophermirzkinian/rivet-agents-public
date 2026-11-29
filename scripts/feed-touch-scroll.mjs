@@ -63,8 +63,7 @@ try {
       // A phone's Answered N is in the card's ⋯ menu.
       await page.click(".decide-sheet .decide-more");
       await page.click('.decide-menu .decide-seg[data-seg="answered"]');
-      // Every answer the preview has: all hours, and the done ones too.
-      await page.click('.decide-card [data-window="all"]');
+      // Every answer the preview has (Answered is one All view), and the done ones too.
       if ((await page.getAttribute(".decide-card .ans-done", "aria-checked")) !== "true") await page.click(".decide-card .ans-done");
       await page.waitForSelector(".decide-card.is-list .ans-row");
     }

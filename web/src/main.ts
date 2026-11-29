@@ -9,13 +9,13 @@ import { button, h } from "./dom.js";
 import { gateWords } from "./gate-words.js";
 import { watchNewBuild } from "./new-build.js";
 import { loadPushHealth, pushChanged } from "./push-health.js";
-import { registerWorker, resyncPush, watchViewing, workerRefresh } from "./push.js";
+import { heldWaiting, registerWorker, resyncPush, ringHeldNow, watchViewing, workerRefresh } from "./push.js";
 import { watchInput } from "./rivet-sleep.js";
 import { showRivetWords } from "./rivet-words.js";
 import { endSession, setSignedInByCode } from "./session.js";
 import { takeShare } from "./share-target.js";
 import { openedVia, startUsage, usageHidden, usageShown } from "./usage.js";
-import { app, changed, go, navStamp, networkChanged, refresh, resetSession, settleOpening, whenSignedOut } from "./state.js";
+import { app, changed, deck, go, navStamp, networkChanged, readFreshBoard, refresh, resetSession, settleOpening, whenSignedOut } from "./state.js";
 import { openConversation, receiveShare, refresh as refreshChat, showLine } from "./views/chat.js";
 import { dropLeave, leaveOverlays } from "./views/navigation.js";
 import { decideShown, showPushed } from "./views/decide-sheet.js";
@@ -283,6 +283,8 @@ whenSignedOut((message) => renderSignIn(message));
 // instead of ringing. Chat has no conversation of its own on screen now the topic page is gone, so
 // `openConversation()` is null and a chat push rings, as it already did over the main Chat.
 watchViewing(() => (signedIn ? { tab: app.tab, card: decideShown(), chat: decideShown() && !isDesk() ? null : openConversation() } : null));
+// A card push held back for the card on screen rings later only while it still waits on the deck at the same rev.
+heldWaiting(() => (signedIn ? deck() : []), () => (signedIn ? readFreshBoard() : Promise.resolve(false)));
 
 document.addEventListener("visibilitychange", () => {
   if (!signedIn) return;
@@ -290,6 +292,8 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     flushHeld();
     usageHidden();
+    // A card push held back while he looked at it rings now if he left it unanswered.
+    ringHeldNow();
   } else {
     usageShown();
     void refresh().then((ok) => ok && recoverOutbox());

@@ -717,7 +717,9 @@ test("a video card about a PR holds its merge in holds.json before it is posted"
   const { write, ...entry } = JSON.parse(atPut[0]).find((/** @type {any} */ h) => h.card === "vc-1");
   assert.match(write, /^[0-9a-f-]{36}$/);
   const video = createHash("sha256").update("not really a video").digest("hex");
-  assert.deepEqual(entry, { pr: 41, reason: "video card vc-1 waits for the owner's yes; his yes on that card releases it (by hand: rivet unhold --card vc-1)", card: "vc-1", since: NOW.toISOString(), video });
+  // The write's own entry, pending until it lands.
+  assert.deepEqual(entry, { pr: 41, reason: "video card vc-1 waits for the owner's yes; his yes on that card releases it (by hand: rivet unhold --card vc-1)", card: "vc-1", since: NOW.toISOString(), video, pending: true });
+  assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.pending, typeof h.version]), [[13, undefined, "undefined"], [41, undefined, "number"]]);
   // Again, and with --replace: one hold still.
   assert.equal((await cli([...argv, "--replace"], { fetch: fetchFn, holdsFile: file })).code, 0);
   assert.deepEqual(readHolds(file).holds.map((h) => h.pr), [13, 41]);
@@ -754,9 +756,20 @@ test("a video card whose hold cannot be written is not posted; a refused post ta
   assert.deepEqual(readHolds(file).holds.map((h) => h.card), ["vc-3"]);
   assert.doesNotMatch(failed.stderr, /is kept/);
 
-  // A same-id add that posted on this hold, a server error, a lost answer: the card may be up, so the hold stays.
+  // A refused duplicate add: the card that is up keeps its hold on the video it shows, the add's own goes, and the
+  // owner's yes on that card releases what is left.
+  const { a: shown, b: brought } = twoClips();
+  const live = { pr: 41, reason: "video card vc-2 waits", card: "vc-2", since: NOW.toISOString(), video: shown.sha256, version: 3, write: "w-first" };
+  const dup = holdsFile([live]);
+  const again = await cli([...argv.slice(0, -3), "--after", brought.file, "--skip-preflight"], { fetch: putting(() => new Response(JSON.stringify({ error: "card vc-2 already exists" }), { status: 409 })), holdsFile: dup });
+  assert.equal(again.code, 1);
+  assert.doesNotMatch(again.stderr, /is kept/);
+  assert.deepEqual(readHolds(dup).holds, [live]);
+  assert.deepEqual(releaseForYes({ itemId: "vc-2", at: new Date(NOW.getTime() + 1_000).toISOString(), decision: "approve", item: { pr: 41, videoSha: shown.sha256, passkey: true } }, { file: dup }).released, [41]);
+  assert.deepEqual(readHolds(dup).holds, []);
+
+  // A server error, a lost answer: the card may be up, so the hold stays.
   for (const answer of [
-    () => new Response(JSON.stringify({ error: "card vc-2 already exists" }), { status: 409 }),
     () => new Response(JSON.stringify({ error: "down" }), { status: 503 }),
     () => new Response("not json", { status: 200 }),
     () => {
@@ -789,6 +802,73 @@ test("an edit that puts a PR on a video card holds it, and a new video re-stamps
   // A text edit leaves the stamp.
   assert.equal((await cli(["card", "edit", "vc-4", "--title", "Theme refresh 2"], { fetch: server.fetch, holdsFile: file, now: () => new Date(later.getTime() + 60_000) })).code, 0);
   assert.equal(readHolds(file).holds[0].since, later.toISOString());
+});
+
+test("an edit that makes a news video card a question holds its PR before the PATCH and settles at its version; a refused one takes it back, and new options on a question place nothing", async () => {
+  const { a } = twoClips();
+  /** @param {any[]} holds */
+  const brief = (holds) => holds.map((h) => ({ pr: h.pr, card: h.card, video: h.video, ...(h.pending ? { pending: true } : {}), ...(h.version !== undefined ? { version: h.version } : {}) }));
+  const argv = ["card", "edit", "vc-news", "--kind", "decision", "--option", "Yes, keep it", "--option", "No"];
+  // The last is a Got it card that carries a "Send to the owner" option beside it: it asks nothing all the same.
+  for (const stored of [
+    { kind: "decision", options: [{ label: "Got it" }] },
+    { kind: "update" },
+    { kind: "decision", options: [{ label: "Got it" }, { label: "Send to the owner", short: "Send to the owner" }] },
+  ]) {
+    /**
+     * A board at version 4 holding the news card, and the holds file as each PATCH arrived. `answer` may land the PATCH first.
+     * @param {((land: () => Promise<Response>) => Response | Promise<Response>) | undefined} [answer]
+     */
+    const posted = (answer) => {
+      const server = stubServer();
+      server.state.version = 4;
+      server.state.board.needs.push({ id: "vc-news", title: "Theme refresh", ask: "The new reel is up", pr: 41, media: { kind: "video", after: { sha256: a.sha256, type: a.type } }, ...stored });
+      const file = holdsFile([]);
+      /** @type {any[][]} */
+      const atPatch = [];
+      const fetchFn = /** @type {typeof fetch} */ (async (url, init) => {
+        if (init?.method !== "PATCH") return server.fetch(url, init);
+        atPatch.push(brief(readHolds(file).holds));
+        return answer ? answer(() => server.fetch(url, init)) : server.fetch(url, init);
+      });
+      return { file, atPatch, fetch: fetchFn };
+    };
+    const pending = [{ pr: 41, card: "vc-news", video: a.sha256, pending: true }];
+
+    const up = posted();
+    const r = await cli(argv, { fetch: up.fetch, holdsFile: up.file });
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(up.atPatch, [pending]);
+    assert.deepEqual(brief(readHolds(up.file).holds), [{ pr: 41, card: "vc-news", video: a.sha256, version: 5 }]);
+    assert.match(r.stderr, /rivet: held #41 until the owner's yes on video card vc-news \(holds\.json\)\n/);
+    // Other choices on what is now a question: nothing new, after the owner's yes too.
+    assert.deepEqual(releaseForYes({ itemId: "vc-news", at: new Date(NOW.getTime() + 1_000).toISOString(), decision: "approve", item: { pr: 41, videoSha: a.sha256, passkey: true } }, { file: up.file }).released, [41]);
+    const reworded = await cli(["card", "edit", "vc-news", "--option", "Yes, ship it", "--option", "Not yet"], { fetch: up.fetch, holdsFile: up.file });
+    assert.equal(reworded.code, 0, reworded.stderr);
+    assert.deepEqual(up.atPatch, [pending, []]);
+    assert.deepEqual(readHolds(up.file).holds, []);
+
+    const no = posted(() => new Response(JSON.stringify({ error: "bad card" }), { status: 400 }));
+    assert.equal((await cli(argv, { fetch: no.fetch, holdsFile: no.file })).code, 1);
+    assert.deepEqual(no.atPatch, [pending]);
+    assert.deepEqual(readHolds(no.file).holds, []);
+
+    // A lost answer: the card may be a question now, so the hold stays. The board read after it still shows the news
+    // card, which is not this write's card, so the entry stays pending.
+    const down = () => new Response(JSON.stringify({ error: "down" }), { status: 503 });
+    const lost = posted(down);
+    const unsure = await cli(argv, { fetch: lost.fetch, holdsFile: lost.file });
+    assert.equal(unsure.code, 1);
+    assert.match(unsure.stderr, /rivet: the merge hold on #41 is kept, as card vc-news may be up; if it is not: rivet unhold --card vc-news\n/);
+    assert.deepEqual(brief(readHolds(lost.file).holds), pending);
+    // The write landed with its answer lost: the board shows the question, so the entry settles as of that read.
+    const landed = posted(async (land) => {
+      await land();
+      return down();
+    });
+    assert.equal((await cli(argv, { fetch: landed.fetch, holdsFile: landed.file })).code, 1);
+    assert.deepEqual(brief(readHolds(landed.file).holds), [{ pr: 41, card: "vc-news", video: a.sha256, version: 5 }]);
+  }
 });
 
 test("a yes to the old video keeps the hold, whether the bridge takes it during the new video's write or after; a yes on the new one releases it", async () => {
@@ -849,6 +929,37 @@ test("a before-only video edit whose answer is lost: the hold is placed again as
   assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.card]), [[41, "vc-8"]]);
 });
 
+test("a new-video edit that landed with its answer lost: the board is read once, and his yes to the new video leaves no hold on the old one", async () => {
+  const { a, b } = twoClips();
+  for (const boardUp of [true, false]) {
+    const server = stubServer();
+    const file = holdsFile([]);
+    assert.equal((await cli(["card", "add", "vc-l", "--title", "Theme refresh", "--ask", "Keep it?", "--pr", "41", "--option", "Yes, keep it", "--after", a.file, "--skip-preflight"], { fetch: server.fetch, holdsFile: file })).code, 0);
+    let patched = false;
+    let reads = 0;
+    const fetchFn = /** @type {typeof fetch} */ (async (url, init) => {
+      if (init?.method === "PATCH") {
+        await server.fetch(url, init);
+        patched = true;
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      }
+      if (patched && new URL(String(url)).pathname === "/api/board") {
+        reads += 1;
+        if (!boardUp) return new Response("{}", { status: 503 });
+      }
+      return server.fetch(url, init);
+    });
+    const r = await cli(["card", "edit", "vc-l", "--after", b.file, "--skip-preflight"], { fetch: fetchFn, holdsFile: file });
+    assert.equal(r.code, 1);
+    assert.equal(reads, 1);
+    // Read: the write is known to have landed, so the old video's entry went with it. Not read: both hold, as before.
+    assert.deepEqual(readHolds(file).holds.map((h) => [h.pr, h.video === b.sha256, h.pending]), boardUp ? [[41, true, undefined]] : [[41, false, undefined], [41, true, true]]);
+    const yes = releaseForYes({ itemId: "vc-l", at: new Date(NOW.getTime() + 60_000).toISOString(), decision: "approve", item: { pr: 41, videoSha: b.sha256, passkey: true } }, { file });
+    assert.deepEqual(yes.released, boardUp ? [41] : []);
+    assert.deepEqual(readHolds(file).holds.length, boardUp ? 0 : 1, "an unread board leaves the old entry for `rivet unhold --card`");
+  }
+});
+
 test("the hold placed again after the write is this write's: a same-id writer's refusal meanwhile leaves it", async () => {
   const { a, b } = twoClips();
   const server = stubServer();
@@ -888,6 +999,32 @@ test("a --pr edit: a yes to the revision before it keeps the new PR's hold", asy
   const before = releaseForYes({ itemId: "vc-7", at: new Date(NOW.getTime() + 1_000).toISOString(), decision: "approve", item: { pr: 41, videoSha: a.sha256, passkey: true } }, { file });
   assert.deepEqual(before.kept, [{ pr: 50, card: "vc-7", why: "unnamed" }]);
   assert.deepEqual(readHolds(file).holds.map((h) => h.pr), [50]);
+});
+
+test("the owner's yes taken before the CLI hears the write landed is not held over again; a yes to another video is", async () => {
+  const { a, b } = twoClips();
+  const argv = (/** @type {string} */ id) => ["card", "add", id, "--title", "Theme refresh", "--ask", "Keep it?", "--pr", "41", "--option", "Yes, keep it", "--after", a.file, "--skip-preflight"];
+  const at = new Date(NOW.getTime() + 1_000).toISOString();
+  for (const lost of [false, true]) {
+    for (const [video, left] of /** @type {[string, number[]][]} */ ([[a.sha256, []], [b.sha256, [41]]])) {
+      const server = stubServer();
+      const file = holdsFile([]);
+      const id = `vc-y${lost ? 1 : 0}`;
+      const fetchFn = /** @type {typeof fetch} */ (async (url, init) => {
+        if (init?.method !== "PUT" || !String(url).includes("/api/board/needs/")) return server.fetch(url, init);
+        const res = await server.fetch(url, init);
+        // The card is up, and the bridge takes the answer before the CLI reads the response.
+        releaseForYes({ itemId: id, at, decision: "approve", item: { pr: 41, videoSha: video, passkey: true } }, { file });
+        if (lost) throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+        return res;
+      });
+      const r = await cli(argv(id), { fetch: fetchFn, holdsFile: file });
+      assert.equal(r.code, lost ? 1 : 0, r.stderr);
+      assert.deepEqual(readHolds(file).holds.map((h) => h.pr), left, `lost ${lost}, yes to ${video === a.sha256 ? "this video" : "another"}`);
+      if (!lost && !left.length) assert.match(r.stderr, /rivet: #41 is not held again: the owner's yes on video card vc-y0 came while it was posted\n/);
+      if (!lost && !left.length) assert.doesNotMatch(r.stderr, /held #41 until/);
+    }
+  }
 });
 
 test("a refused writer takes back only the hold that is still its own: a same-id writer that took it meanwhile keeps it", async () => {

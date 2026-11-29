@@ -16,6 +16,13 @@ export const JOB_ID_PATTERN = /^j-[a-z0-9]{8}$/;
 export const APP_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 /** A run's id: the runner's own, or the server's for a missed run. */
 export const JOB_RUN_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+/** The server's own prefix for a missed run's id: a reported run may never take one, so it can't stand in the sweep's place. */
+export const MISSED_RUN_PREFIX = "missed-";
+/** A run id the runner reports: its own, never one in the server's missed-run form. */
+const reportedRunId = z
+  .string()
+  .regex(JOB_RUN_ID_PATTERN)
+  .refine((id) => !id.startsWith(MISSED_RUN_PREFIX), "a missed run's id is the server's");
 
 export const MAX_ACTIVE_JOBS = 10;
 
@@ -184,7 +191,7 @@ export const otherPlan = (plan: Plan): Plan => (plan === "claude" ? "chatgpt" : 
 /** The bridge's run report: `start` asks whether the run may go; the rest finish it. */
 export const runReportSchema = z
   .object({
-    run: z.string().regex(JOB_RUN_ID_PATTERN),
+    run: reportedRunId,
     /** "look": a look check's red run asks to open its chat, which counts as a task run. */
     state: z.enum(["start", "green", "red", "skipped", "look"]),
     /** Started by Run now rather than the schedule. */
@@ -237,7 +244,7 @@ export const PLANS_PATH = "/cloud/plans";
 /** `rivet job report`: the job's own chat closes the run it was opened for, once. */
 export const taskReportSchema = z
   .object({
-    run: z.string().regex(JOB_RUN_ID_PATTERN),
+    run: reportedRunId,
     state: z.enum(["green", "red"]),
     line: plain(MAX_JOB_LINE),
     url: runReportSchema.shape.url,

@@ -1,9 +1,11 @@
-import type { Ask } from "../shared/asks.js";
+import { isFinished, type Ask } from "../shared/asks.js";
 import { NO_REPO, type Board, type Progress } from "../shared/board.js";
 import { RIVET_NAME } from "../shared/names.js";
 import { defaultRepo } from "../shared/repos.js";
 import { comingRowRepo } from "../shared/summary.js";
 import { BLOCKED_PATTERN, chatStatus, HUNG_MS, SNAPSHOT_STALE_MS, TYPED_FRESH_MS, WORKING_MS, type SnapshotWorker, type Worker, type WorkersResponse } from "../shared/workers.js";
+import type { Workshop } from "../shared/workshops.js";
+import { askIdOfChat } from "../shared/ask-stages.js";
 import type { StoredWorkers } from "./store.js";
 
 /** Rivet is the monitor chat's worktree in the default repo, as the bridge routes it. */
@@ -21,9 +23,10 @@ export function isRivet(worker: Pick<SnapshotWorker, "chat" | "repo">, monitorCh
  * when no live chat has the full name. A chat's typed doing, blocked and progress go once its row is TYPED_FRESH_MS
  * untouched, and a merged Coming item is no longer being delivered. A chat's project is not typed status: it stays.
  * A chat's box is its board chat's project, else the repo of the PRs its newest ask names with a repo, else the repo
- * the bridge read its work in; with none of them its worktree's repo is a guess (`boxGuess`).
+ * the bridge read its work in; with none of them its worktree's repo is a guess (`boxGuess`). The box the owner pinned it to
+ * (`pins`, by repo and chat) beats them all.
  */
-export function deriveWorkers(stored: StoredWorkers | null, board: Board | null, monitorChat: string, now: number, asks: readonly Ask[] = []): WorkersResponse {
+export function deriveWorkers(stored: StoredWorkers | null, board: Board | null, monitorChat: string, now: number, asks: readonly Ask[] = [], pins: ReadonlyMap<string, Workshop> = new Map()): WorkersResponse {
   if (!stored) return { at: null, workers: [] };
   // A snapshot the bridge stopped refreshing says nothing about who is live now.
   if (!(now - Date.parse(stored.at) <= SNAPSHOT_STALE_MS)) return { at: stored.at, workers: [] };
@@ -80,6 +83,8 @@ export function deriveWorkers(stored: StoredWorkers | null, board: Board | null,
     const was = linked.get(ask.chat);
     if (!was || Date.parse(ask.createdAt) > Date.parse(was.createdAt)) linked.set(ask.chat, ask);
   }
+  // A chat whose name or branch numbers an ask (a1061-signin-switchon) takes that ask's PR repo when its name links none.
+  const byId = new Map(asks.filter((ask) => !isFinished(ask.stage) && ask.repo !== undefined && ask.prs.length > 0).map((ask) => [ask.id, ask] as const));
   const workers: Worker[] = [];
   for (const entry of stored.snapshot.workers) {
     if (!entry.connected) continue;
@@ -101,17 +106,20 @@ export function deriveWorkers(stored: StoredWorkers | null, board: Board | null,
     Object.assign(worker, statuses.get(key), work.get(key));
     const item = delivering.get(key);
     if (item) worker.delivering = item;
+    const pin = pins.get(key);
     if (rivet) worker.rivet = true;
     else {
       const set = projects.get(key);
-      const pr = linked.get(entry.chat)?.repo;
+      const numbered = askIdOfChat(entry);
+      const pr = linked.get(entry.chat)?.repo ?? (numbered === undefined ? undefined : byId.get(numbered)?.repo);
       // The bridge reads a chat's folders by name, so a name two live chats share says nothing about either.
       const box = set ?? pr ?? (liveNames.get(entry.chat) === 1 ? entry.workRepo : undefined);
-      if (box === undefined) worker.boxGuess = true;
-      else {
-        worker.boxFrom = set ? "set" : pr ? "pr" : "folder";
-        if (box !== entry.repo) worker.project = box;
-      }
+      if (box !== undefined && box !== entry.repo) worker.project = box;
+      if (pin) {
+        worker.pin = pin;
+        worker.boxFrom = "pin";
+      } else if (box === undefined) worker.boxGuess = true;
+      else worker.boxFrom = set ? "set" : pr ? "pr" : "folder";
     }
     workers.push(worker);
   }

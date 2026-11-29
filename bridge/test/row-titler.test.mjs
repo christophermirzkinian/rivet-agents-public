@@ -42,6 +42,12 @@ test("runs Haiku with no tools and asks for a short Project or area: what title,
   // A chat's row names the project or area it is for, not its PR, CI or ticket code.
   assert.match(ROW_SYSTEM_PROMPT, /never the mechanics/);
   assert.match(ROW_SYSTEM_PROMPT, /never put a code in the title/);
+  // A row whose words name no app takes its project's name (a-12), never a made-up Play (a-19).
+  assert.match(ROW_SYSTEM_PROMPT, /Project: <name>/);
+  assert.match(ROW_SYSTEM_PROMPT, /use the project's name from the Project line/);
+  assert.match(ROW_SYSTEM_PROMPT, /Rivet Agents: Apple sign-in/);
+  assert.match(ROW_SYSTEM_PROMPT, /with no Project line, use the app or area the work is plainly in \(Rivet Agents or Rivet/);
+  assert.doesNotMatch(ROW_SYSTEM_PROMPT, /\bPlay\b/);
   assert.equal(MAX_SHORT_TITLE, 32);
   assert.ok(rowPrompt(WORDS).includes(WORDS));
 });

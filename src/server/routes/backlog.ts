@@ -27,6 +27,7 @@ import type { CommandStore } from "../commandstore.js";
 import { HttpError, json, readJson, requireBearer, requireSameOrigin } from "../httputil.js";
 import { isStale } from "../ops/view.js";
 import { parseRedacted } from "../redact.js";
+import { askProject } from "../short-titles.js";
 import { ensureAsk, nextAskId } from "./asks.js";
 import type { Router } from "./router.js";
 
@@ -115,12 +116,13 @@ export function registerBacklog(
     const at = now();
     const reading = ops.get("backlog");
     // Each stage has its own cap, so parked asks never crowd out one not started.
+    const pins = store.boxPins();
     const asks: BacklogAsk[] = [...store.listAsks({ stage: "queued", limit: MAX_BACKLOG_ASKS }), ...store.listAsks({ stage: "parked", limit: MAX_BACKLOG_ASKS })]
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
       .map((ask) => ({
         id: ask.id,
         words: ask.words,
-        short: titles.of(ask.words, undefined, at),
+        short: titles.of(ask.words, undefined, at, askProject(ask, pins)),
         stage: ask.stage,
         prs: ask.prs,
         createdAt: ask.createdAt,

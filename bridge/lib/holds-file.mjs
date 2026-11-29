@@ -171,8 +171,10 @@ export function fileHolds(pr, { file = HOLDS_FILE, now = Date.now(), ignoreCard 
     return ["holds file: not valid JSON, so nothing merges"];
   }
   if (!Array.isArray(doc) || !doc.every(wellFormed)) return ["holds file: malformed, so nothing merges"];
-  return doc
+  const lines = doc
     .filter((entry) => entry.pr === pr && (entry.until === undefined || Date.parse(entry.until) > now) && (ignoreCard === undefined || entry.card !== ignoreCard))
     // Never cut here: the bridge redacts a hold whole and only then cuts it to the merge preview's 200 UTF-16 units.
     .map((entry) => `holds file: ${entry.reason}${entry.until ? ` (until ${entry.until})` : ""}`);
+  // A video card may hold one PR under an entry per write (card-holds.mjs): the same line once.
+  return [...new Set(lines)];
 }

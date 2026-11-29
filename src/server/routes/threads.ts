@@ -171,14 +171,21 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     const said = threadMentions(needles, known, keep, new Date(now().getTime() - THREAD_WINDOW_MS.week).toISOString());
     // A card's owner weighs what each thread's messages name below its ask's and Rivet's links (cardMatch). Only a
     // thread active this week has its messages read for it, so the list, an opened thread and /api/card-threads agree.
-    // A card filed in a conversation is that conversation's alone: another's ask naming it no longer counts.
+    // A card filed in a conversation is that conversation's alone: another's ask naming it, or its askId naming
+    // another's ask, no longer counts.
     const filed = commands.filedCards();
     const filedIn = new Map([...filed].flatMap(([thread, cards]) => cards.map((card) => [card, thread] as const)));
+    // Where a card naming an ask is filed, a say card too (filedCards leaves those out): read only for an askId match.
+    const homes = new Map<string, string | null>();
+    const homeOf = (card: string): string | null => {
+      if (!homes.has(card)) homes.set(card, filedIn.get(card) ?? commands.cardConversation(card)?.thread ?? null);
+      return homes.get(card)!;
+    };
     const links = new Map(
       rows.map((row) => {
         const linked = threadLinks(allAsks.get(row.id) ?? [], steps.get(row.id) ?? [], said.get(row.id));
         const ids = [...new Set([...linked.ids.filter((id) => (filedIn.get(id) ?? row.id) === row.id), ...(filed.get(row.id) ?? [])])];
-        return [row.id, { ...linked, ids }];
+        return [row.id, { ...linked, ids, filedElsewhere: (card: string) => (homeOf(card) ?? row.id) !== row.id }];
       }),
     );
     // An opened thread reads its own mentions however long it has been quiet, for its open and merged PRs and chats:
@@ -244,6 +251,7 @@ export function registerThreads(router: Router, commands: CommandStore, announce
       store.repliesLinked(
         {
           ids: links.ids,
+          asks: links.asks,
           prs: [...links.prs, ...(links.said?.refs ?? []).flatMap((ref) => (ref.repo !== null ? [{ repo: ref.repo, number: ref.number }] : repos.map((repo) => ({ repo, number: ref.number }))))],
           chats: [...links.chats, ...[...(links.said?.words ?? [])].flatMap((chat) => repos.map((repo) => ({ repo, chat })))],
         },

@@ -8,8 +8,8 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { clip, iso } from "../lib/ops/common.mjs";
-import { collectFly, emptyFlyCache, flyApps, MAX_RELEASES, parseFlyStatus, parseReleases } from "../lib/ops/fly.mjs";
-import { checksSummary, collectGithub, emptyGithubCache, MAX_PRS, parseCiRuns, parseClosed, parseJobNames, parseMerged, parsePullRequests, parseRunners, parseRuns, PR_QUERY } from "../lib/ops/github.mjs";
+import { boundFly, collectFly, emptyFlyCache, flyApps, MAX_APPS, MAX_RELEASES, parseFlyStatus, parseReleases } from "../lib/ops/fly.mjs";
+import { checksSummary, collectGithub, emptyGithubCache, MAX_PRS, parseCiRuns, parseClosed, parseJobNames, parseMerged, parsePullRequests, parseRunners, parseRuns, PR_QUERY, SNAPSHOT_BYTES_MAX } from "../lib/ops/github.mjs";
 import { OPS_INTERVAL_MS, runOpsLoop } from "../lib/ops/index.mjs";
 import { collectMac, parseDf, parseLaunchctl, parseReadOnly, pressureOf, volumesFrom } from "../lib/ops/mac.mjs";
 import { paddings, showsToken, TOKEN } from "./padded-token.mjs";
@@ -284,7 +284,7 @@ test("a PR's hold is read from its newest comments too, a later owner release en
     "Owner hold: Sam plays it first",
   ]);
   // Deep enough that ordinary comments after a hold do not push it out of the read.
-  assert.match(PR_QUERY, /comments\(last: 100\) \{ nodes \{ authorAssociation body createdAt updatedAt \} \}/);
+  assert.match(PR_QUERY, /comments\(last: 100\) \{ nodes \{ authorAssociation author \{ login \} body createdAt updatedAt \} \}/);
   assert.match(PR_QUERY, /reviews\(last: 100\) \{ nodes \{ authorAssociation body submittedAt \} \}/);
 });
 
@@ -932,6 +932,63 @@ test("collectFly keeps each app's last good data through a failed fetch, and say
   loggedOut = false;
   const back = await collectFly({ exec, flyBin: "/opt/flyctl", apps, now: () => later, cache });
   assert.deepEqual(back.source, { failed: [], at: null });
+});
+
+test("collectFly keeps the snapshot under the server's ops limit: the oldest releases go first, each app keeps its newest", async () => {
+  // At the caps with long image refs: 150 apps x 30 releases is well past 480 KiB.
+  const image = (app, v) => `registry.fly.io/${app}:direct-${"a".repeat(12)}-${String(v).padStart(4, "0")}${"x".repeat(140)}`;
+  // Every third release failed; app-000 has a deploy failed just now whose only baseline is a complete release 20 days old.
+  const releases = (app) =>
+    app === "app-000"
+      ? [
+          { Version: 200, Status: "failed", CreatedAt: NOW.toISOString(), ImageRef: image(app, 200) },
+          { Version: 199, Status: "complete", CreatedAt: new Date(NOW.getTime() - 20 * 86_400_000).toISOString(), ImageRef: image(app, 199) },
+        ]
+      : Array.from({ length: MAX_RELEASES }, (_, i) => ({ Version: 200 - i, Status: i % 3 === 1 ? "failed" : "complete", CreatedAt: new Date(NOW.getTime() - (i * 150 + Number(app.slice(4))) * 60_000).toISOString(), ImageRef: image(app, 200 - i) }));
+  const apps = Array.from({ length: MAX_APPS }, (_, i) => `app-${String(i).padStart(3, "0")}`);
+  const { exec } = fakeExec((_bin, args) => JSON.stringify(args[0] === "status" ? FLY_STATUS : releases(args.at(-1))));
+  const full = new Map(apps.map((app) => [app, parseReleases(JSON.stringify(releases(app)), NOW)]));
+  const unbounded = [...full.values()].reduce((sum, list) => sum + list.length, 0);
+  const logs = [];
+  const snap = await collectFly({ exec, flyBin: "/opt/flyctl", apps, now: () => NOW, log: (event, fields) => logs.push({ event, fields }) });
+  const bytes = Buffer.byteLength(JSON.stringify(snap));
+  assert.ok(bytes <= SNAPSHOT_BYTES_MAX, `${bytes} bytes`);
+  assert.equal(snap.apps.length, MAX_APPS);
+  /** @type {number[]} */
+  const windowOldest = [];
+  for (const app of snap.apps) {
+    assert.equal(app.releases[0].version, 200, `${app.app} lost its newest release`);
+    const { app: _name, releases: _releases, ...status } = app;
+    assert.deepEqual(status, parseFlyStatus(JSON.stringify(FLY_STATUS)));
+    // What is kept is the newest n, then the first complete release after them: each kept release keeps its baseline.
+    const all = full.get(app.app);
+    const keep = (n) => {
+      const baseline = all.slice(n).find((release) => release.status === "complete");
+      return baseline ? [...all.slice(0, n), baseline] : all.slice(0, n);
+    };
+    const n = Array.from({ length: all.length }, (_, i) => i + 1).find((size) => JSON.stringify(keep(size)) === JSON.stringify(app.releases));
+    assert.ok(n, `${app.app} kept a release without its baseline`);
+    if (app.app !== "app-000") windowOldest.push(Date.parse(all[n - 1].at));
+  }
+  // The failed deploy is still told apart: its 20-day-old baseline went with it.
+  assert.deepEqual(snap.apps[0].releases.map((release) => [release.version, release.status]), [[200, "failed"], [199, "complete"]]);
+  const cut = unbounded - snap.apps.reduce((sum, app) => sum + app.releases.length, 0);
+  assert.ok(cut > 0 && cut < unbounded);
+  // Oldest first: every app was shortened to about the same date (one step of 150 minutes apart at most).
+  assert.ok(Math.max(...windowOldest) - Math.min(...windowOldest) <= 150 * 60_000);
+  const [trimmed] = logs.filter((entry) => entry.event === "ops-fly-trimmed");
+  assert.equal(trimmed.fields.releasesCut, cut);
+  assert.equal(trimmed.fields.bytes, bytes);
+  assert.equal(Object.values(trimmed.fields.apps).reduce((sum, n) => sum + n, 0), cut);
+  // Close to the bound, not far under it: only what had to go went.
+  assert.ok(bytes > SNAPSHOT_BYTES_MAX - 1024, `${bytes} bytes`);
+});
+
+test("boundFly leaves a snapshot under the limit as it is, and logs nothing", () => {
+  const snapshot = { at: NOW.toISOString(), apps: [{ app: "rivet-agents", releases: parseReleases(JSON.stringify(FLY_RELEASES), NOW) }], source: { failed: [], at: null } };
+  const logs = [];
+  assert.equal(boundFly(snapshot, (event) => logs.push(event)), snapshot);
+  assert.deepEqual(logs, []);
 });
 
 test("runOpsLoop PUTs each snapshot with the bridge token and backs off on 401", async () => {

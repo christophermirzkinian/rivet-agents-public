@@ -177,6 +177,10 @@ describe("store migration", () => {
     const links = { ids: ["card-0"], prs: [{ repo: HOME, number: 3287 }], chats: [{ repo: NO_REPO, chat: "docs-sync-pace" }] };
     expect(store.repliesLinked(links, 500).map((reply) => reply.id)).toEqual([chat.id, pr.id, named.id]);
     expect(store.repliesLinked({ ids: [], prs: [], chats: [] }, 500)).toEqual([]);
+    // A card naming the thread's ask by askId is linked, though the ask keeps another card.
+    const follows = answer(521, { askId: "a-dark" });
+    expect(store.repliesLinked({ ids: [], asks: ["a-dark"], prs: [], chats: [] }, 500).map((reply) => reply.id)).toEqual([follows.id]);
+    expect(store.repliesLinked({ ...links, asks: ["a-dark"] }, 500).map((reply) => reply.id)).toEqual([follows.id, chat.id, pr.id, named.id]);
     // A thread naming 1,050 PRs (some twice) and as many chats still reads, however long its links grow.
     const many = Array.from({ length: 1_050 }, (_, n) => ({ repo: NO_REPO, number: 9004 + n }));
     const wide = { ids: ["card-0"], prs: [...many, ...many.slice(0, 10), { repo: HOME.toUpperCase(), number: 3287 }], chats: many.map((pr) => ({ repo: NO_REPO, chat: `chat-${pr.number}` })) };
@@ -404,5 +408,22 @@ describe("wait yeses", () => {
     answer("wait-ok-0123456789ab-b", "decision", "comment" as never);
     expect([...store.waitYeses()]).toEqual([[OK_KEY, ok.at]]);
     close();
+  });
+});
+
+describe("box pins", () => {
+  it("keeps the box the owner pinned each chat to across a restart, moves it, and clears it on null", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rivet-pins-"));
+    const store = new Store(dir);
+    store.setBoxPin(NO_REPO, "a1061-signin", "rivet", "2026-11-28T00:00:00.000Z");
+    store.setBoxPin(NO_REPO, "gamma-swing", "nardi", "2026-11-28T00:00:01.000Z");
+    store.setBoxPin(NO_REPO, "gamma-swing", "gamma", "2026-11-28T00:00:02.000Z");
+    store.close();
+    const again = new Store(dir);
+    expect([...again.boxPins()]).toEqual(expect.arrayContaining([[`${NO_REPO}\na1061-signin`, "rivet"], [`${NO_REPO}\nbeam-swing`, "gamma"]]));
+    expect(again.boxPins().size).toBe(2);
+    again.setBoxPin(NO_REPO, "a1061-signin", null, "2026-11-28T00:00:03.000Z");
+    expect([...again.boxPins().keys()]).toEqual([`${NO_REPO}\nbeam-swing`]);
+    again.close();
   });
 });

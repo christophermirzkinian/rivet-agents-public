@@ -147,7 +147,7 @@ export function buildTimeline(input: {
   for (const pr of input.merged) {
     if (!within(pr.mergedAt)) continue;
     mergedNumbers.add(`${pr.repo}#${pr.number}`);
-    events.push({ kind: "merged", at: pr.mergedAt, repo: short(pr.repo), title: pr.title, url: pr.url, number: pr.number, ...(pr.mergeSha ? { mergeSha: pr.mergeSha } : {}), ...(pr.branch ? { branch: pr.branch } : {}) });
+    events.push({ kind: "merged", at: pr.mergedAt, repo: pr.repo, title: pr.title, url: pr.url, number: pr.number, ...(pr.mergeSha ? { mergeSha: pr.mergeSha } : {}), ...(pr.branch ? { branch: pr.branch } : {}), ...(pr.ticket ? { ticket: pr.ticket } : {}) });
   }
   for (const app of input.fly?.apps ?? []) {
     for (const release of app.releases) {

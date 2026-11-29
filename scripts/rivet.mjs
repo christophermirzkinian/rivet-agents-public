@@ -9,7 +9,7 @@ import { EMPTY_DONE_REFUSAL, emptyDoneLine } from "../bridge/lib/asks.mjs";
 import { CARD_REFUSAL_MAX, emailButtonLink, hasMedia, mediaFlag, mediaOf, readMedia, replyRecord, serverError, uploadClips } from "../bridge/lib/board-client.mjs";
 import { cardFieldRefusals, cardFieldsLine } from "../bridge/lib/card-fields.mjs";
 import { chatDir, makeExec, readToken, resolveBin, serverOrigin } from "../bridge/lib/config.mjs";
-import { cardHoldPrs, definitiveRefusal, dropCardHold, holdForCard, isVideoCard } from "../bridge/lib/card-holds.mjs";
+import { cardHoldPrs, definitiveRefusal, dropCardHold, holdForCard, isVideoCard, sameVideo } from "../bridge/lib/card-holds.mjs";
 import { HOLDS_FILE, readHolds, updateHolds } from "../bridge/lib/holds-file.mjs";
 import { isMergeHoldLabel, readMergeHolds } from "../bridge/lib/merge-holds.mjs";
 import { parseViewport, preflight } from "../bridge/lib/media-preflight.mjs";
@@ -256,6 +256,14 @@ const EVIDENCE_FLAGS = {
 const MAX_HOLDING = 5;
 /** Kinds that only tell you something: finished work takes no card, progress a Got it card. */
 const NEWS_KINDS = ["merged", "shipped", "info", "briefing"];
+/** A card that only tells him something: an update, or the decision with one option, Got it, the server stores one as. @param {any} card */
+const news = (card) => {
+  if (card?.kind === UPDATE) return true;
+  if (card?.kind !== "decision" || !Array.isArray(card.options)) return false;
+  // A card that carries a "Send to the owner" option beside Got it still asks nothing.
+  const asked = card.options.filter((/** @type {any} */ option) => option?.label !== "Send to the owner");
+  return asked.length === 1 && asked[0]?.label === "Got it";
+};
 const MAX_COMMENT = 1000;
 const MAX_CHAT_TEXT = 100_000;
 const PUSH_LEVELS = ["needs-you", "fyi"];
@@ -1251,8 +1259,8 @@ async function unhold(o, d) {
           const v = await prTexts(d, repo, pr);
           const { holds } = readHolds(d.holdsFile);
           const left = [
-            // As fileHolds reads them: an entry past its `until` holds nothing.
-            ...holds.filter((h) => Number(h.pr) === pr && !(h.until && Date.parse(h.until) <= Date.now())).map((h) => `holds.json: ${sanitizeLine(String(h.reason), 160)}`),
+            // As fileHolds reads them: an entry past its `until` holds nothing, and a card's several entries read as one.
+            ...new Set(holds.filter((h) => Number(h.pr) === pr && !(h.until && Date.parse(h.until) <= Date.now())).map((h) => `holds.json: ${sanitizeLine(String(h.reason), 160)}`)),
             ...v.labels.filter((name) => isMergeHoldLabel(name)).map((name) => `label ${sanitizeLine(name, 60)}`),
             // Found as written; shown from the text redacted whole, as a line taken out loses a secret's header.
             ...(holdLine(v.body) !== null ? [`body: ${holdLine(redactKeepingLines(v.body)) ?? "[redacted]"}`] : []),
@@ -1369,7 +1377,7 @@ async function card(o, d) {
   }
   const c = await connect(d);
   if (typeof body.chat === "string" && body.chat && !o.force && (await chatNearMiss(c, d, body.chat, undefined, false))) return 2;
-  const { ifMatch, card } = await checkStanding(o, c, id, body);
+  const { ifMatch, card, before } = await checkStanding(o, c, id, body);
   const clips = hasMedia(o.media) ? await readMedia({ ...o.media, skipCorner: true }, (msg) => d.stderr(`rivet: ${msg}\n`)) : [];
   if (clips.length) {
     await uploadClips(clips, { origin: c.origin, token: c.token, fetch: d.fetch, log: (msg) => d.stderr(`${msg}\n`) });
@@ -1377,16 +1385,21 @@ async function card(o, d) {
   }
   // Judged on the card as it will stand: an edit may bring the video without the PR, or the PR without the video.
   const whole = { ...card, ...body };
-  // Held before it is posted, so no merge slips between the card and the hold. A new video re-stamps the card's holds
-  // to it, so only a yes to the card showing it releases them.
-  /** @type {{ pr: number, added: boolean }[]} */
+  // Held before it is posted, so no merge slips between the card and the hold. A new video holds under this write's own
+  // entries, bound to it, so only a yes to the card showing it releases them, and the video the board still shows
+  // keeps the hold his yes to it releases.
+  /** @type {{ pr: number, added: boolean, approved?: true, over?: true }[]} */
   let held = [];
   const write = randomUUID();
+  const placed = d.now();
   const brings = ["media", "pr", "repo", "title", "ask", "links"].some((field) => body[field] !== undefined);
-  if ((o.sub === "add" || brings) && isVideoCard(whole) && whole.kind !== UPDATE) {
+  // An edit that makes a stored news card a question holds as a new video does: the card asked nothing until now, so a
+  // Got it he tapped on it is no answer to the question.
+  const turned = o.sub === "edit" && news(before) && !news(whole);
+  if ((o.sub === "add" || brings || turned) && isVideoCard(whole) && whole.kind !== UPDATE) {
     const posted = { ...whole, id };
     try {
-      held = holdForCard(posted, { file: d.holdsFile, now: d.now(), restamp: isVideoCard(body), write });
+      held = holdForCard(posted, { file: d.holdsFile, now: placed, restamp: isVideoCard(body) || turned, write });
     } catch (err) {
       d.stderr(`rivet: the video card's merge hold on #${cardHoldPrs(posted).join(", #")} could not be written (${/** @type {Error} */ (err).message}); nothing posted\n`);
       return 1;
@@ -1414,37 +1427,53 @@ async function card(o, d) {
     }
   } catch (err) {
     // Only a refusal takes the new hold back, and only while it is still this write's: a same-id writer that took it
-    // since owns it. A 409 may be a same-id add that posted on it, and a lost answer may have posted the card.
+    // since owns it. A 409 is one (the card is there already, or the board moved on): this write posted nothing, and
+    // the card that is up keeps the entries it has. A lost answer may have posted the card.
     const added = held.filter((h) => h.added).map((h) => h.pr);
     const status = Number(/^http (\d{3})\b/.exec(/** @type {Error} */ (err).message)?.[1]);
-    if (added.length && definitiveRefusal(status)) {
+    const refused = definitiveRefusal(status) || status === 409;
+    if (added.length && refused) {
       try {
         dropCardHold(id, { file: d.holdsFile, prs: added, write });
       } catch {}
     } else if (added.length)
       d.stderr(`rivet: the merge hold on #${added.join(", #")} is kept, as card ${id} may be up; if it is not: rivet unhold --card ${id}\n`);
-    // The write may have landed with its answer lost: placed again and re-stamped as if it had, so a stale yes taken
-    // during it cannot leave the video unheld.
-    if (held.length && isVideoCard(body) && !definitiveRefusal(status)) {
+    // The write may have landed with its answer lost: its hold is placed again if it has gone, unless his yes to this
+    // video, given since the hold was placed, is what released it. One read of the board: a card that shows this
+    // write's video has it, as of that version, so its entries settle and the card's older ones go, as when the answer
+    // comes back. A failed read, or a card not showing it (yet), leaves the entry pending, as does one still up as news
+    // where this write asks.
+    if (held.length && (isVideoCard(body) || turned) && !refused) {
+      /** @type {number | undefined} */
+      let seen;
       try {
-        holdForCard({ ...whole, id }, { file: d.holdsFile, now: d.now(), restamp: true, write });
+        const res = await c.request("GET", "/api/board");
+        const doc = res.ok ? await res.json() : null;
+        const need = doc?.board?.needs?.find((/** @type {any} */ n) => n?.id === id);
+        if (typeof doc?.version === "number" && sameVideo(need, whole) && news(need) === news(whole)) seen = doc.version;
+      } catch {}
+      try {
+        holdForCard({ ...whole, id }, { file: d.holdsFile, now: d.now(), restamp: true, write, placed, ...(seen !== undefined ? { version: seen, read: true } : {}) });
       } catch {}
     }
     throw err;
   }
   if (elsewhere !== null)
     d.stderr(`rivet: card ${id} names chat ${sanitizeLine(elsewhere, 80)}, not this chat (${own}): its answer is typed there, or into a new chat when none by that name runs; name no chat to have it typed here\n`);
-  // Placed again and re-stamped once the write lands: a yes the bridge took during the write (to a video before this
-  // one, which a before-only video cannot tell apart, or after another writer's) never leaves this video unheld. Marked
-  // as this write's, so a same-id writer's refusal leaves it; skipped when a later write's version is recorded.
-  if (held.length && isVideoCard(body)) {
+  // Once the write lands its entries take the board version it returned, and the card's older entries go with them; an
+  // entry his yes to this video already released is not placed again, and a write a later one published over takes
+  // back its own.
+  if (held.length && (isVideoCard(body) || turned)) {
     try {
-      held = holdForCard({ ...whole, id }, { file: d.holdsFile, now: d.now(), restamp: true, write, version: landed });
+      held = holdForCard({ ...whole, id }, { file: d.holdsFile, now: d.now(), restamp: true, write, version: landed, placed });
     } catch (err) {
       d.stderr(`rivet: card ${id} is up, but its merge hold could not be re-stamped after the write (${/** @type {Error} */ (err).message}); check holds.json for #${held.map((h) => h.pr).join(", #")}\n`);
     }
   }
-  for (const { pr } of held) d.stderr(`rivet: held #${pr} until the owner's yes on video card ${id} (holds.json)\n`);
+  for (const { pr, approved, over } of held) {
+    if (over) d.stderr(`rivet: this write placed no hold on #${pr}: a later write to video card ${id} was published over it, and the card's holds are that write's\n`);
+    else d.stderr(approved ? `rivet: #${pr} is not held again: the owner's yes on video card ${id} came while it was posted\n` : `rivet: held #${pr} until the owner's yes on video card ${id} (holds.json)\n`);
+  }
   if (o.sub === "add" || body.replyTo !== undefined) await sayConversation(c, d, id, body);
   return 0;
 }
@@ -1530,23 +1559,27 @@ async function storedNeed(c, id) {
 
 /**
  * Checks the card's shape as the write leaves it. An edit reads the board first and writes against the version it read,
- * so a card changed meanwhile is not written unchecked; returns the version to write against and the card as it will stand.
+ * so a card changed meanwhile is not written unchecked; returns the version to write against, the card as it will
+ * stand, and an edit's stored card.
  * @param {Parsed} o @param {Awaited<ReturnType<typeof connect>>} c @param {string} id @param {Record<string, unknown>} body
+ * @returns {Promise<{ ifMatch: string | undefined, card: Record<string, unknown>, before?: any }>}
  */
 async function checkStanding(o, c, id, body) {
   let card = body;
   let ifMatch = o.ifMatch;
+  /** @type {any} */
+  let before;
   if (o.sub === "edit") {
     const res = await c.request("GET", "/api/board");
     if (!res.ok) throw new Error(await serverError(res));
     const doc = await res.json();
     ifMatch ??= Number.isSafeInteger(doc?.version) ? String(doc.version) : undefined;
-    const before = doc?.board?.needs?.find((/** @type {any} */ need) => need?.id === id);
+    before = doc?.board?.needs?.find((/** @type {any} */ need) => need?.id === id);
     if (!before) return { ifMatch, card };
     card = Object.fromEntries(Object.entries({ ...before, ...body }).filter(([, value]) => value !== null));
   }
   checkShape(card);
-  return { ifMatch, card };
+  return { ifMatch, card, before };
 }
 
 /**

@@ -3,7 +3,11 @@ import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 
+import { askIdOfChat } from "../shared/ask-stages.js";
+import type { Ask } from "../shared/asks.js";
+import { NO_REPO } from "../shared/repos.js";
 import { MAX_SHORT_SOURCE, shownTitle, type PendingShortTitle } from "../shared/short-titles.js";
+import { repoTitleProject, type Workshop } from "../shared/workshops.js";
 
 // See store.ts: node:sqlite goes through createRequire under vitest.
 const nodeRequire = createRequire(import.meta.url);
@@ -35,6 +39,22 @@ export function shortHash(text: string): string {
   return createHash("sha256").update(text.replace(/\s+/g, " ").trim()).digest("hex");
 }
 
+/**
+ * The project an ask's short title is made under: the box the owner pinned its chat to, or a chat numbering it
+ * (a1061-signin-switchon), else its repo's.
+ */
+export function askProject(ask: Pick<Ask, "id" | "repo" | "chat">, pins: ReadonlyMap<string, Workshop>): string | undefined {
+  const repo = ask.repo ?? NO_REPO;
+  // A pin is kept under the repo of the chat's worktree, which is often not the repo its PRs land in.
+  const chats = [...pins].map(([key, place]) => ({ repo: key.slice(0, key.indexOf("\n")), chat: key.slice(key.indexOf("\n") + 1), place }));
+  const pick = (matches: (pin: (typeof chats)[number]) => boolean) => {
+    const hits = chats.filter(matches);
+    return (hits.find((pin) => pin.repo === repo) ?? hits.find((pin) => pin.repo === NO_REPO) ?? hits[0])?.place;
+  };
+  const own = ask.chat === undefined ? undefined : pick((pin) => pin.chat === ask.chat);
+  return repoTitleProject(repo, own ?? pick((pin) => askIdOfChat({ chat: pin.chat }) === ask.id));
+}
+
 export class ShortTitles {
   private readonly db: InstanceType<typeof DatabaseSync>;
   /** What the table holds: a hash to its title (null while queued or given up) and when it was last served. */
@@ -50,10 +70,12 @@ export class ShortTitles {
 
   /**
    * The short title `words` wear now: Haiku's when it has named them, else the trimmed first clause. Words not seen
-   * before are queued for the bridge. `chat` is the chat's name, given to Haiku beside a chat's own status line.
+   * before are queued for the bridge. `chat` is the chat's name, given to Haiku beside a chat's own status line;
+   * `project` is the project the row is filed under, which Haiku names when the words name no app (a-12). Both are
+   * in the key, so a row titled before its project was given is titled again.
    */
-  of(words: string, chat?: string, now: Date = new Date()): string {
-    const context = chat ? `Chat: ${chat}\n` : "";
+  of(words: string, chat?: string, now: Date = new Date(), project?: string): string {
+    const context = `${project ? `Project: ${project}\n` : ""}${chat ? `Chat: ${chat}\n` : ""}`;
     // The key is the whole of the words; Haiku reads only their first MAX_SHORT_SOURCE characters.
     const hash = shortHash(`${context}${words}`);
     const at = now.getTime();

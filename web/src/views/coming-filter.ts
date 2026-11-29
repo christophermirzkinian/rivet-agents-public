@@ -1,10 +1,10 @@
-import { chatName } from "../../../src/shared/names.js";
 import type { ComingItem } from "../../../src/shared/board.js";
 import { NO_REPO } from "../../../src/shared/repos.js";
 import type { Worker } from "../../../src/shared/workers.js";
 import { NEEDS_YOU } from "../../../src/shared/words.js";
 import { h } from "../dom.js";
 import { atWork } from "../state.js";
+import { rowTitle } from "./desks.js";
 import { cleanComing, type Repo } from "./queue-cards.js";
 
 // Which Coming items show: all, the ones no chat is at work on, the ones a chat is at work on, the ones waiting on your
@@ -96,7 +96,7 @@ export const chatRowRepo = (item: ComingItem): Repo | undefined => (item as { ch
 
 function fromChat(worker: Worker): ComingItem {
   return {
-    title: worker.what ?? worker.doing ?? chatName(worker.chat),
+    title: rowTitle(worker),
     chat: worker.chat,
     chatRepo: worker.repo,
     stage: "building",

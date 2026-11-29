@@ -26,10 +26,43 @@ const { shouldNotify, notificationOptions, untilAck, refreshId, ACK_MS } = (
     };
   }
 ).rivetPush;
+type Held = { payload: Record<string, unknown>; at: number };
+type HeldCaches = { open(name: string): Promise<{ match(request: string): Promise<Response | undefined> }> };
+const { heldPlan, holdable, holdPush, settleHeld, HELD_WAIT_MS } = (
+  globalThis as unknown as {
+    rivetHeld: {
+      heldPlan(held: Held[], waiting: { id: string; rev: string }[], ring: string[] | null, now: number, muted: boolean): { show: Record<string, unknown>[]; drop: string[] };
+      holdable(payload: Record<string, unknown>, action: string, ua: string): boolean;
+      holdPush(caches: HeldCaches, payload: Record<string, unknown>, now: number): Promise<void>;
+      settleHeld(caches: HeldCaches, waiting: { id: string; rev: string }[], ring: string[] | null, now: number, muted: boolean): Promise<Record<string, unknown>[]>;
+      HELD_WAIT_MS: number;
+    };
+  }
+).rivetHeld;
+
+/** The Cache API as the worker uses it: each match is a fresh Response, as a real cache's is. */
+function fakeCaches() {
+  const stores = new Map<string, Map<string, Response>>();
+  const key = (request: string | { url: string }) => (typeof request === "string" ? request : new URL(request.url).pathname);
+  return {
+    stores,
+    async open(name: string) {
+      const store = stores.get(name) ?? new Map<string, Response>();
+      stores.set(name, store);
+      return {
+        put: async (request: string, response: Response) => void store.set(key(request), response.clone()),
+        match: async (request: string | { url: string }) => store.get(key(request))?.clone(),
+        delete: async (request: string | { url: string }) => store.delete(key(request)),
+        keys: async () => [...store.keys()].map((path) => ({ url: `https://app.example${path}` })),
+      };
+    },
+  };
+}
 
 const ANDROID = "Mozilla/5.0 (Linux; Android 15; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36";
 const IPHONE_PWA = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
-const MAC_SAFARI = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const MAC_CHROME = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+const MAC_SAFARI ="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 const view = (extra: Partial<View> = {}): View => ({ id: "w1", tab: "feed", card: "c1", chat: null, visible: true, focused: true, ...extra });
 
@@ -98,6 +131,85 @@ describe("untilAck", () => {
   });
 });
 
+describe("heldPlan (ring later, sweep 29 Nov)", () => {
+  const NOW = Date.parse("2026-11-29T01:00:00.000Z");
+  const hold = (card: string, rev = "r1", extra: Record<string, unknown> = {}): Held => ({ payload: { title: `Card ${card}`, card, rev, level: "needs-you", ...extra }, at: NOW - 60_000 });
+
+  it("rings a held card still waiting at the same rev, and drops it so it rings once", () => {
+    const plan = heldPlan([hold("c1")], [{ id: "c1", rev: "r1" }], ["c1"], NOW, false);
+    expect(plan.show.map((one) => one.card)).toEqual(["c1"]);
+    expect(plan.drop).toEqual(["c1"]);
+  });
+
+  it("drops a held card unrung once it no longer waits (answered here or elsewhere) or its rev changed", () => {
+    expect(heldPlan([hold("c1")], [], ["c1"], NOW, false)).toEqual({ show: [], drop: ["c1"] });
+    expect(heldPlan([hold("c1")], [], [], NOW, false)).toEqual({ show: [], drop: ["c1"] });
+    expect(heldPlan([hold("c1")], [{ id: "c1", rev: "r2" }], ["c1"], NOW, false)).toEqual({ show: [], drop: ["c1"] });
+    expect(heldPlan([hold("c1")], [{ id: "c1", rev: "r2" }], [], NOW, false)).toEqual({ show: [], drop: ["c1"] });
+  });
+
+  it("keeps a held card still waiting that is not due yet", () => {
+    const plan = heldPlan([hold("c1"), hold("c2")], [{ id: "c1", rev: "r1" }, { id: "c2", rev: "r1" }], ["c2"], NOW, false);
+    expect(plan.show.map((one) => one.card)).toEqual(["c2"]);
+    expect(plan.drop).toEqual(["c2"]);
+    expect(heldPlan([hold("c1")], [{ id: "c1", rev: "r1" }], [], NOW, false)).toEqual({ show: [], drop: [] });
+  });
+
+  it("drops a due card unrung once quiet hours began since its push, and rings it before then", () => {
+    const waiting = [{ id: "c1", rev: "r1" }];
+    expect(heldPlan([hold("c1", "r1", { quietAt: NOW })], waiting, ["c1"], NOW, false)).toEqual({ show: [], drop: ["c1"] });
+    expect(heldPlan([hold("c1", "r1", { quietAt: NOW - 1 })], waiting, ["c1"], NOW, false)).toEqual({ show: [], drop: ["c1"] });
+    expect(heldPlan([hold("c1", "r1", { quietAt: NOW + 1 })], waiting, ["c1"], NOW, false).show).toHaveLength(1);
+  });
+
+  it("drops a due card unrung when the page says its pushes are off", () => {
+    expect(heldPlan([hold("c1")], [{ id: "c1", rev: "r1" }], ["c1"], NOW, true)).toEqual({ show: [], drop: ["c1"] });
+  });
+
+  it("rings every held card still waiting when ring is null (the page going hidden)", () => {
+    const plan = heldPlan([hold("c1"), hold("c2"), hold("c3")], [{ id: "c1", rev: "r1" }, { id: "c2", rev: "r1" }], null, NOW, false);
+    expect(plan.show.map((one) => one.card)).toEqual(["c1", "c2"]);
+    expect(plan.drop).toEqual(["c1", "c2", "c3"]);
+  });
+
+  it("waits five minutes, as the page's timer does", () => {
+    expect(HELD_WAIT_MS).toBe(5 * 60_000);
+  });
+});
+
+describe("holdable", () => {
+  it("keeps a skipped needs-you card push with a rev on Android", () => {
+    expect(holdable({ card: "c1", rev: "r1", level: "needs-you" }, "skip", ANDROID)).toBe(true);
+  });
+
+  it("never an FYI, a push with no rev or card, or one not skipped", () => {
+    expect(holdable({ card: "c1", rev: "r1", level: "fyi" }, "skip", ANDROID)).toBe(false);
+    expect(holdable({ card: "c1", level: "needs-you" }, "skip", ANDROID)).toBe(false);
+    expect(holdable({ chat: "k1", rev: "r1", level: "needs-you" }, "skip", ANDROID)).toBe(false);
+    expect(holdable({ card: "c1", rev: "r1", level: "needs-you" }, "silent", ANDROID)).toBe(false);
+    expect(holdable({ card: "c1", rev: "r1", level: "needs-you" }, "show", ANDROID)).toBe(false);
+  });
+
+  it("never off Android: a desktop keeps today's skip", () => {
+    expect(holdable({ card: "c1", rev: "r1", level: "needs-you" }, "skip", MAC_CHROME)).toBe(false);
+    expect(holdable({ card: "c1", rev: "r1", level: "needs-you" }, "skip", "")).toBe(false);
+  });
+});
+
+describe("held cache work in turn", () => {
+  it("a settle that read c1 at r1 never deletes the c1 at r2 a push stored meanwhile", async () => {
+    const caches = fakeCaches();
+    await holdPush(caches, { card: "c1", rev: "r1", level: "needs-you" }, 0);
+    // Not awaited between: the settle (r1 no longer waits) and the new hold race as two events would.
+    const settled = settleHeld(caches, [{ id: "c1", rev: "r2" }], [], 1, false);
+    const stored = holdPush(caches, { card: "c1", rev: "r2", level: "needs-you" }, 1);
+    await Promise.all([settled, stored]);
+    const kept = await (await caches.open("rivet-held")).match("/held/c1");
+    expect(((await kept!.json()) as Held).payload.rev).toBe("r2");
+    expect(await settleHeld(caches, [{ id: "c1", rev: "r2" }], ["c1"], 2, false)).toEqual([{ card: "c1", rev: "r2", level: "needs-you" }]);
+  });
+});
+
 describe("sw.js", () => {
   type Listener = (event: Record<string, unknown>) => void;
   afterEach(() => vi.useRealTimers());
@@ -109,6 +221,7 @@ describe("sw.js", () => {
     ack = true,
     crypto: unknown = globalThis.crypto,
     stall: { matchAll?: boolean; focus?: boolean } = {},
+    caches?: ReturnType<typeof fakeCaches>,
   ) {
     const listeners = new Map<string, Listener>();
     const shown: { title: string; options: Record<string, unknown> }[] = [];
@@ -138,6 +251,8 @@ describe("sw.js", () => {
       navigator: { userAgent: ua, setAppBadge: async (n: number) => void badges.push(n) },
       location: { origin: "https://app.example" },
       URL,
+      Response,
+      ...(caches ? { caches } : {}),
       crypto,
       setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
       clearTimeout: (timer: ReturnType<typeof setTimeout>) => clearTimeout(timer),
@@ -158,8 +273,116 @@ describe("sw.js", () => {
       listeners.get("notificationclick")!({ notification: { close: () => {}, data: { path } }, waitUntil: (p: Promise<unknown>) => (done = p) });
       return done;
     };
-    return { report, push, ackFor, click, shown, posted, badges, opened };
+    const held = (waiting: { id: string; rev: string }[], ring: string[] | "all", muted = false) => {
+      let done: Promise<unknown> = Promise.resolve();
+      listeners.get("message")!({ data: { type: "held", waiting, ring, muted }, source: { id: "w1" }, waitUntil: (p: Promise<unknown>) => (done = p) });
+      return done;
+    };
+    return { report, push, ackFor, click, held, shown, posted, badges, opened };
   }
+
+  const CARD = { title: "Card", tag: "need-c1", path: "/?card=c1", card: "c1", rev: "r1", level: "needs-you" };
+  const WAITING = [{ id: "c1", rev: "r1" }];
+  /** An Android phone with the card on screen: its push is skipped and, with storage, held. */
+  async function heldOnAndroid(caches: ReturnType<typeof fakeCaches> | null = fakeCaches()) {
+    const sw = boot(ANDROID, [{ id: "w1", visibilityState: "visible", focused: true }], true, globalThis.crypto, {}, caches ?? undefined);
+    sw.report("w1", { tab: "feed", card: "c1", visible: true });
+    await sw.push(CARD);
+    expect(sw.shown).toHaveLength(0);
+    return sw;
+  }
+
+  it("holds a skipped card push, and rings it once when the page says it still waits and is due", async () => {
+    const caches = fakeCaches();
+    const sw = await heldOnAndroid(caches);
+    expect([...(caches.stores.get("rivet-held")?.keys() ?? [])]).toEqual(["/held/c1"]);
+    await sw.held(WAITING, []);
+    expect(sw.shown).toHaveLength(0);
+    await sw.held(WAITING, "all");
+    expect(sw.shown).toEqual([{ title: "Card", options: notificationOptions(CARD, false) }]);
+    expect(sw.shown[0]!.options.silent).toBe(false);
+    await sw.held(WAITING, "all");
+    await sw.held(WAITING, ["c1"]);
+    expect(sw.shown).toHaveLength(1);
+    expect(caches.stores.get("rivet-held")?.size).toBe(0);
+  });
+
+  it("never rings a held card answered on another device before its timer fires", async () => {
+    const sw = await heldOnAndroid();
+    // The poll's closeAnswered sync: the card no longer waits.
+    await sw.held([], []);
+    // The timer: due now, still not waiting.
+    await sw.held([], ["c1"]);
+    expect(sw.shown).toHaveLength(0);
+    // Dropped, not just skipped: a stale page naming it again rings nothing.
+    await sw.held(WAITING, ["c1"]);
+    expect(sw.shown).toHaveLength(0);
+  });
+
+  it("never rings a held card whose rev changed, even once the new rev waits", async () => {
+    const sw = await heldOnAndroid();
+    await sw.held([{ id: "c1", rev: "r2" }], []);
+    await sw.held([{ id: "c1", rev: "r2" }], ["c1"]);
+    await sw.held(WAITING, "all");
+    expect(sw.shown).toHaveLength(0);
+  });
+
+  it("rings nothing held when muted or once quiet hours began", async () => {
+    const muted = await heldOnAndroid();
+    await muted.held(WAITING, "all", true);
+    await muted.held(WAITING, "all");
+    expect(muted.shown).toHaveLength(0);
+
+    const caches = fakeCaches();
+    const quiet = boot(ANDROID, [{ id: "w1", visibilityState: "visible", focused: true }], true, globalThis.crypto, {}, caches);
+    quiet.report("w1", { tab: "feed", card: "c1", visible: true });
+    await quiet.push({ ...CARD, quietAt: Date.now() - 1 });
+    await quiet.held(WAITING, "all");
+    expect(quiet.shown).toHaveLength(0);
+    expect(caches.stores.get("rivet-held")?.size).toBe(0);
+  });
+
+  it("forgets a held card once a push for it shows", async () => {
+    const caches = fakeCaches();
+    const sw = await heldOnAndroid(caches);
+    sw.report("w1", { tab: "feed", card: "c1", visible: false });
+    await sw.push(CARD);
+    expect(sw.shown).toHaveLength(1);
+    expect(caches.stores.get("rivet-held")?.size).toBe(0);
+    await sw.held(WAITING, "all");
+    expect(sw.shown).toHaveLength(1);
+  });
+
+  it("on an iPhone holds nothing: the card already showed silently, and a later held message rings nothing", async () => {
+    const caches = fakeCaches();
+    const sw = boot(IPHONE_PWA, [{ id: "w1", visibilityState: "visible", focused: true }], true, globalThis.crypto, {}, caches);
+    sw.report("w1", { tab: "feed", card: "c1", visible: true });
+    await sw.push(CARD);
+    expect(sw.shown.map((s) => s.options.silent)).toEqual([true]);
+    await sw.held(WAITING, "all");
+    expect(sw.shown).toHaveLength(1);
+    expect(caches.stores.get("rivet-held")?.size ?? 0).toBe(0);
+  });
+
+  it("on a desktop Chrome skips the on-screen card as before and holds nothing", async () => {
+    const caches = fakeCaches();
+    const sw = boot(MAC_CHROME, [{ id: "w1", visibilityState: "visible", focused: true }], true, globalThis.crypto, {}, caches);
+    sw.report("w1", { tab: "feed", card: "c1", visible: true });
+    await sw.push(CARD);
+    expect(sw.shown).toHaveLength(0);
+    await sw.held(WAITING, "all");
+    expect(sw.shown).toHaveLength(0);
+    expect(caches.stores.get("rivet-held")?.size ?? 0).toBe(0);
+  });
+
+  it("with no Cache API skips the on-screen card as before, and a held message rings nothing", async () => {
+    const sw = await heldOnAndroid(null);
+    await sw.held(WAITING, "all");
+    expect(sw.shown).toHaveLength(0);
+    expect(sw.posted).toEqual([{ id: "w1", message: { type: "refresh", id: expect.any(String), card: "c1" } }]);
+    await sw.push({ ...CARD, card: "c2", tag: "need-c2", path: "/?card=c2" });
+    expect(sw.shown).toHaveLength(1);
+  });
 
   it("refreshes the window showing the card instead of notifying, and notifies once it moves on", async () => {
     const sw = boot(ANDROID, [{ id: "w1", visibilityState: "visible", focused: true }]);

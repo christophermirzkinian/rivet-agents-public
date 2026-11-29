@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { CARD_REFUSAL_MAX, documentName, MAX_MEDIA_BYTES, readClip, uploadClips } from "../bridge/lib/board-client.mjs";
-import { definitiveRefusal, dropCardHold, holdForCard, isVideoCard, rekeyCardHold } from "../bridge/lib/card-holds.mjs";
+import { cardHoldPrs, definitiveRefusal, dropCardHold, holdForCard, isVideoCard, rekeyCardHold } from "../bridge/lib/card-holds.mjs";
 import { makeExec, readToken, resolveBin, serverOrigin } from "../bridge/lib/config.mjs";
 import { chatPrRepo, folderRepo, prRepo } from "../bridge/lib/folder-repo.mjs";
 import { HOLDS_FILE } from "../bridge/lib/holds-file.mjs";
@@ -300,15 +300,17 @@ export function readPdf(file) {
  * @param {string} cardId @param {{ origin: string, token: string, fetch: typeof fetch, file?: string, now?: Date, held?: number[] }} o
  * @returns {Promise<string[]>}
  */
-export async function holdSayCard(cardId, { origin, token, fetch: fetchFn, file = HOLDS_FILE, now, held = [] }) {
+export async function holdSayCard(cardId, { origin, token, fetch: fetchFn, file = HOLDS_FILE, now, held = [], skip = [], placed }) {
   const res = await fetchFn(`${origin}/api/board`, { headers: { authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new Error(`board read: http ${res.status}`);
   const doc = await res.json();
   const need = doc?.board?.needs?.find((/** @type {any} */ n) => n?.id === cardId);
   if (!need) throw new Error(`card ${cardId} is not on the board`);
-  const prs = [...held, ...holdForCard(need, { file, now, skip: held }).map(({ pr }) => pr)];
+  // `placed`: a PR his yes on the card has covered since the post began is not held behind that yes.
+  const prs = [...held, ...holdForCard(need, { file, now, skip: [...held, ...skip], placed }).flatMap(({ pr, approved }) => (approved ? [] : [pr]))];
   if (prs.length) return prs.map((pr) => `held #${pr} until the owner's yes on video card ${cardId} (holds.json)`);
-  if (isVideoCard(need) && typeof need.pr === "number") return [`card ${cardId} is about ${String(need.repo)}#${need.pr}: holds.json holds only ${defaultRepo() ?? "the main repo's (none is set in RIVET_REPOS)"} PRs, so no merge hold was placed`];
+  // Only a card that names no PR of the main repo: one whose PRs his yes has already covered says nothing here.
+  if (isVideoCard(need) && typeof need.pr === "number" && !cardHoldPrs(need).length) return [`card ${cardId} is about ${String(need.repo)}#${need.pr}: holds.json holds only ${defaultRepo() ?? "the main repo's (none is set in RIVET_REPOS)"} PRs, so no merge hold was placed`];
   return [];
 }
 
@@ -379,18 +381,23 @@ export async function postSay(body, { origin, token, fetch: fetchFn, file = HOLD
     return { code: 1, posted: true };
   }
   const cardId = sanitizeLine(doc.card, 100);
+  // The PRs still held once the hold is under the card's id: his yes may have come before this answer did, with
+  // nothing under the card's id for the bridge to release, and that hold is dropped, not moved.
+  let still = held;
   if (held.length) {
     try {
-      rekeyCardHold(pending, doc.card, { file });
+      still = rekeyCardHold(pending, doc.card, { file });
     } catch (e) {
       err(`WARNING the merge hold on ${prs} stays under ${pending}, not video card ${cardId} (${why(e)}): his yes will not release it; after it, ${unhold}`);
       return { code: 1, posted: true };
     }
+    const answered = held.filter((pr) => !still.includes(pr));
+    if (answered.length) err(`#${answered.join(", #")} is not held: the owner's yes on video card ${cardId} came while it was posted`);
   }
   try {
-    for (const line of await holdSayCard(doc.card, { origin, token, fetch: fetchFn, file, now, held })) err(line);
+    for (const line of await holdSayCard(doc.card, { origin, token, fetch: fetchFn, file, now, held: still, skip: held, placed: now })) err(line);
   } catch (e) {
-    err(`WARNING a PR the server found on video card ${cardId} may not be held (${why(e)}): ${held.length ? `${prs} is held until his yes (by hand: rivet unhold --card ${cardId})` : "no merge hold was written"}; tell the monitor`);
+    err(`WARNING a PR the server found on video card ${cardId} may not be held (${why(e)}): ${still.length ? `#${still.join(", #")} is held until his yes (by hand: rivet unhold --card ${cardId})` : "no merge hold was written"}; tell the monitor`);
     return { code: 1, posted: true };
   }
   return { code: 0, posted: true };

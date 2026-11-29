@@ -3,11 +3,11 @@ import "./desks.css";
 
 import { askPrRepo, asksOfChat, newestAskOf, sameRepo, signalRepo, stageSignal, workerOfAsk, type StageReadings, type StageSignal } from "../../../src/shared/ask-stages.js";
 import type { PullRequest } from "../../../src/shared/ops.js";
+import { linkedAsks, movingMerges, prWhat, shownAsk } from "../../../src/shared/ask-links.js";
 import type { Ask, AskStage } from "../../../src/shared/asks.js";
 import { STAGE_LABELS, type ServedNeed } from "../../../src/shared/board.js";
 import { fallbackTitle, shownTitle } from "../../../src/shared/short-titles.js";
 import { isRepo } from "../../../src/shared/repos.js";
-import { MERGE_MOVING_MS } from "../../../src/shared/summary.js";
 import { when } from "../../../src/shared/when.js";
 import type { Worker } from "../../../src/shared/workers.js";
 import { homeOf, projectName } from "../backlog-logic.js";
@@ -21,7 +21,6 @@ import { opsData, watchOps } from "../ops-data.js";
 import { MOOD_WORDS, rivet, type Mood } from "../rivet/rivet.js";
 import { app, boardRead, countedCards, crewLapsed, deck, isWorking, readAgain, subscribe } from "../state.js";
 import { openChatPeek, type PeekFacts } from "./chat-peek.js";
-import { linkedAsks } from "./chat-ticket.js";
 import { openBacklog } from "./backlog-sheet.js";
 import { askingCards, cardsOf, openDecideFor } from "./decide-sheet.js";
 import { deskLife, layoutBox, mapComing, mapSaid, mapStage } from "./desks-life.js";
@@ -55,14 +54,7 @@ type DeskReadings = Omit<StageReadings, "prs"> & { prs: readonly PullRequest[] }
 /** The readings the map's rows go by: a merged PR counts for half an hour, until a deploy or a shipped event says it went out. */
 function mapReadings(now: number): DeskReadings {
   const { queue, prs } = movingNow();
-  const events = (opsData.timeline?.days ?? []).flatMap((day) => day.events);
-  const out = events.filter((event) => event.kind === "deploy" || event.kind === "shipped");
-  const merged = events.flatMap((event) => {
-    if (event.kind !== "merged" || event.number === undefined || !event.at || !(now - Date.parse(event.at) < MERGE_MOVING_MS)) return [];
-    if (out.some((one) => (one.number === event.number && sameRepo(one.repo, event.repo)) || (one.sha && event.mergeSha?.startsWith(one.sha)) || one.patchMerges?.some((sha) => event.mergeSha?.startsWith(sha) || (event.mergeSha && sha.startsWith(event.mergeSha))))) return [];
-    return [{ repo: event.repo, number: event.number, ...(event.branch ? { branch: event.branch } : {}), at: event.at }];
-  });
-  return { queue, prs, merged };
+  return { queue, prs, merged: movingMerges((opsData.timeline?.days ?? []).flatMap((day) => day.events), now) };
 }
 
 /** Where a row's work is by the readings: with an ask, by the PRs it names; else by the ones its chat's board entry lists. */
@@ -112,7 +104,7 @@ export const underWay = (): Worker[] => {
     held.add(id);
     const open = row.pr ?? readings.prs.find((pr) => row.branch !== undefined && pr.branch === row.branch && sameRepo(pr.repo, row.repo))?.number;
     const title = readings.prs.find((pr) => pr.number === open && sameRepo(pr.repo, row.repo))?.title ?? chatName(row.chat);
-    rows.push(noTerminal(id, row.chat, row.repo, asks, { ...(row.branch ? { branch: row.branch } : {}), ...(open ? { prs: [open], what: `#${open} ${title}` } : {}) }));
+    rows.push(noTerminal(id, row.chat, row.repo, asks, { ...(row.branch ? { branch: row.branch } : {}), ...(open ? { prs: [open], what: prWhat(open, title) } : {}) }));
   }
   // PR numbers repeat across repos, so a row holds a PR by its repo too.
   const prKey = (repo: string, number: number) => `${fullRepo(repo)}#${number}`;
@@ -143,12 +135,12 @@ export const underWay = (): Worker[] => {
     const newest = named?.chat !== undefined && newestAskOf({ chat: named.chat, repo: named.repo ?? repo }, asks)?.id === named.id;
     const ask = newest && !(mergedAt && Date.parse(mergedAt) < Date.parse(named.createdAt)) ? named : undefined;
     for (const key of ask ? claims(ask) : []) taken.add(key);
-    rows.push(noTerminal(id, ask?.chat ?? `pr-${number}`, repo, asks, { ...(branch ? { branch } : {}), prs: [number], what: `#${number} ${title}` }));
+    rows.push(noTerminal(id, ask?.chat ?? `pr-${number}`, repo, asks, { ...(branch ? { branch } : {}), prs: [number], what: prWhat(number, title) }));
   };
   for (const pr of readings.prs) if (!pr.draft) add(`pr:${pr.repo}#${pr.number}`, pr.number, fullRepo(pr.repo), pr.title, pr.branch);
   for (const event of (opsData.timeline?.days ?? []).flatMap((day) => day.events)) {
     const merged = readings.merged.find((one) => event.kind === "merged" && one.number === event.number && sameRepo(one.repo, event.repo));
-    if (merged) add(`merged:${fullRepo(merged.repo)}#${merged.number}`, merged.number, fullRepo(merged.repo), event.title.replace(/\s*\(#\d+\)\s*$/, ""), merged.branch, merged.at);
+    if (merged) add(`merged:${fullRepo(merged.repo)}#${merged.number}`, merged.number, fullRepo(merged.repo), event.title, merged.branch, merged.at);
   }
   return rows;
 };
@@ -274,7 +266,7 @@ export function peekFacts(id: string): PeekFacts | null {
   const signalPr = view.signal?.pr;
   // A chat's row with no ask of its own keeps its own strip and timeline; only a map row takes on an ask it is linked to,
   // and never one its borrowed chat name finds that the links leave out.
-  const shown = w.id.includes(":") ? (ask && linked.some((one) => one.id === ask.id) ? ask : linked[0]) : ask;
+  const shown = shownAsk(w, asks, chats, readings.merged);
   return {
     worker: w,
     title: rowTitle(w, ask, TWO_LINES),

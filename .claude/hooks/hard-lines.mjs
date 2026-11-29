@@ -6,8 +6,8 @@
 // `RIVET_HARD_LINES=off` inside the command changes nothing. RIVET_MERGE_GATE names the command your merges go through.
 // Text work only: no network, and anything wrong with the hook itself means it says nothing (advisory()).
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, isAbsolute, join, posix, resolve } from "node:path";
 import { advisory, emit, readStdin } from "./lib.mjs";
 
 const MODES = new Set(["off", "shadow", "deny"]);
@@ -22,10 +22,16 @@ const WRAPPERS = new Map([
 const RESERVED = new Set(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "{", "}", "!", "function"]);
 // Words that may come before a command's own name: reserved words, and the `time` keyword with its `-p`.
 const LEADING = new Set([...RESERVED, "time", "-p"]);
+const ASSIGN = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/; // `a=1`, `a+=1`, and an array element's `a[0]=1` or `m[$k]+=1`
+// The words before a command's name: reserved words, assignments, wrappers (`env`, `nohup`, `xargs`) and their options.
+const wrapper = (w) => WRAPPERS.has(basename(w).toLowerCase());
+const beforeName = (w) => LEADING.has(w) || ASSIGN.test(w) || wrapper(w) || w.startsWith("-");
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 // Where a command substitution stood inside a word, and one whose output came from a pgrep by pattern.
 const SUB = "\u0000";
 const PGREP = "\u0001";
+// A word built as the line runs: a placeholder (find's `{}`, fd's `{/}`, `{.}`…), a parameter, a substitution.
+const builtName = (word) => /[{}$`]/.test(word) || word.includes(SUB) || word.includes(PGREP);
 // Nesting past this (`eval eval …`, `$($(…))`), or more text read than this once nested copies are counted, is not
 // something a chat writes; the hook refuses to guess at it.
 const MAX_DEPTH = 24;
@@ -44,7 +50,17 @@ let pipeAt = Infinity; // how many records parse() had when it met its first `|`
 let defines = false; // parse() met a function definition (`cat() …`, `function cat …`): its body runs where it is called
 let literal = []; // where parse()'s quoted heredoc bodies (`<<'EOF'`) stand, `{ src, start, end }`: bash expands nothing in them
 let writes = []; // parse()'s output redirection targets (`> f`, `>> f`, `&> f`, `<> f`, `>& f`), never `>&2`
+let writeSpans = []; // where the plain ones stand, { src, start, end }: a path of letters, digits, `/`, `.`, `_`, `-` as typed
+// How many commands parse() has read with a built word (`{}`, `$1`, `$(…)`) before their name: in a wrapper's value
+// (`env -S {} node`) or an assignment. Inside a finder's action that word may become the program.
+let builtPrefixes = 0;
 let deadline = Infinity; // parse() past this time throws TooDeep: the hook has 5 seconds, and a timeout says nothing
+// parse() is reading names for glob-name only (nameRecords()): it keeps an unquoted `${…}` whole, reads `#` and `<<` in
+// arithmetic as bash does, and case patterns. Every other rule reads the line with it off, as before, except that `$$`
+// is read from the left for all (its `'` or `"` opens no `$'…'`, so a command after it is still read).
+let names = false;
+let opaque = false; // the names read met a ksh `${ cmd;}`, whose commands it does not take apart
+let split = false; // the names read met an env `-S` string holding a glob character
 let ticks = 0;
 // ANSI-C quoting, `$'…'`: the escapes bash decodes.
 const ANSI_C = { n: "\n", t: "\t", r: "\r", a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" };
@@ -69,12 +85,33 @@ function parse(src, asText = false, depth = 0) {
   };
 
   let backticks = 0; // how many backtick substitutions the reader is inside, at any depth (`\`echo $(…)\``)
+  let arith = false; // the list being read is a `$((…))`'s: its own records are loose (a `$(…)` in it is not)
+  // The `((` at `at` closes as `))`, two parens side by side: only then do bash and zsh read arithmetic. Otherwise
+  // (`((cmd) )`, `$((cmd) )`) they read a subshell or a substitution, whose commands run. Quotes are skipped; any
+  // doubt reads as no arithmetic, so its records keep every rule. The look-ahead has its own budget per read
+  // (ARITH_LOOK characters): nested `((((…` would otherwise scan quadratically past the hook's 5 seconds. Once it is
+  // spent, every `((` reads as no arithmetic, as main reads it.
+  const arithCloses = (at) => {
+    let open = 0;
+    for (let j = at; j < src.length; j += 1) {
+      if ((arithLeft -= 1) < 0) return false;
+      const ch = src[j];
+      if (ch === "\\") j += 1;
+      else if (ch === "'" || ch === '"' || ch === "`") return false;
+      else if (ch === "(") open += 1;
+      else if (ch === ")" && (open -= 1) === 1) return src[j + 1] === ")";
+    }
+    return false;
+  };
   const substitution = (stop) => {
     const before = found.length;
     if ((depth += 1) > MAX_DEPTH) throw new TooDeep();
     const start = i;
     if (stop === "`") backticks += 1;
+    const outer = arith;
+    arith = stop === ")" && src[i] === "(" && arithCloses(i - 1);
     list(stop);
+    arith = outer;
     if (stop === "`") backticks -= 1;
     // Bash ends backticks at the first backtick, quotes and heredocs aside, and strips a level of backslashes in them
     // before it reads them (`\\\<<'EOF'` is a heredoc there): unless the read closed at that backtick with no
@@ -125,22 +162,35 @@ function parse(src, asText = false, depth = 0) {
     return text.includes("\0") ? text.slice(0, text.indexOf("\0")) : text;
   }
 
-  function command(raw, from) {
+  function command(raw, from, spans = []) {
     const assigns = [];
+    const assignAt = new Set(); // where each assignment stands in `raw`
     const wrappers = [];
+    // Only a wrapper's own words count, not an assignment (`f=$1; wc -l "$f"`): a built one may become the program.
+    // A flag's value may be missing (`env -u`, `timeout`), so the scan stops at the end of `raw`.
+    const builtPrefix = (end) => {
+      for (let p = 0; p < Math.min(end, raw.length); p += 1) {
+        if (!RESERVED.has(raw[p]) && !assignAt.has(p) && builtName(raw[p])) {
+          builtPrefixes += 1;
+          return;
+        }
+      }
+    };
     let k = 0; // an index, not slices: `env env env …` stays linear
     while (k < raw.length) {
       const first = raw[k];
       const name = basename(first).toLowerCase(); // a case-blind file system: `/usr/bin/ENV` is env
       if (RESERVED.has(first)) k += 1;
-      else if (/^[A-Za-z_]\w*\+?=/.test(first)) {
+      else if (names ? ASSIGN.test(first) : /^[A-Za-z_]\w*\+?=/.test(first)) {
         assigns.push(first);
+        assignAt.add(k);
         k += 1;
       } else if (WRAPPERS.has(name)) {
         if (name === "command" && /^-[vV]$/.test(raw[k + 1] ?? "")) {
           lookup = true; // a lookup, not a run, but what it prints may be written
           // After a wrapper, an assignment or a path the words before it may run something (`env -S '…' command -v x`).
           if (wrappers.length || assigns.length || first !== "command") bareWrapper = true;
+          builtPrefix(k); // `env -S '{}' command -v node` runs the path found
           return null;
         }
         const takesValue = WRAPPERS.get(name);
@@ -148,6 +198,14 @@ function parse(src, asText = false, depth = 0) {
         k += 1;
         while (/^-/.test(raw[k] ?? "")) {
           const flag = raw[k];
+          // env's `-S '…'` (`-S…`, `--split-string[=]…`) is a command line of its own: a glob in it is glob-name's.
+          if (names && name === "env" && /^-[^-]*S|^--split-string/.test(flag)) {
+            const value = /^-[^-]*S$|^--split-string$/.test(flag) ? raw[k + 1] ?? "" : flag.replace(/^-[^-]*?S|^--split-string=?/, "");
+            // A `${…}` in it is read as in a name (literalName): `${X}` is no glob, `${X:-k?llall}` is.
+            const plain = literalName(value);
+            if (/[*?[(]/.test(plain) || /\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(plain)) split = true;
+            if (/^--split-string$/.test(flag)) k += 1;
+          }
           k += takesValue?.test(flag) ? 2 : 1;
           if (flag === "--") break;
         }
@@ -155,14 +213,56 @@ function parse(src, asText = false, depth = 0) {
       } else break;
     }
     const words = raw.slice(k);
+    builtPrefix(k);
     if (!words.length && !assigns.length) {
       if (wrappers.length) bareWrapper = true;
       return null;
     }
     // `path`: the command name as written, before basename() (`/tmp/x/grep` is not grep).
-    const record = { words: words.length ? [basename(words[0]).toLowerCase(), ...words.slice(1)] : [], assigns, wrappers, from, path: words[0] ?? "" };
+    // `spans`: beside each word, where it stands in `src` when it is one whole quoted string (`'…'` or `"…"`), else null.
+    const record = { words: words.length ? [basename(words[0]).toLowerCase(), ...words.slice(1)] : [], assigns, wrappers, from, path: words[0] ?? "", spans: spans.slice(k) };
     found.push(record);
     const [head, ...args] = record.words;
+    // find's (gfind's, bfs's) `-exec`, `-execdir`, `-ok` and `-okdir`, and fd's `-x`/`--exec` and `-X`/`--exec-batch`,
+    // run the words after them, up to a `;` (for find also a `+` right after `{}`) or the end, as a command of their
+    // own: each is read as one (`actions`), the finder and the wrappers before it as its wrappers, so every rule that
+    // matches a command by name, the nested-shell read and a heredoc or here-string fed to the finder see it.
+    // Every action word starts one, even one that may be another test's operand (`-name -exec -o -exec killall …`):
+    // reading too much only adds a record. Each finder is one more level of nesting, and the deadline holds, so
+    // nested finders (`find -exec find -exec …`) refuse past MAX_DEPTH rather than run out of stack.
+    const fd = head === "fd" || head === "fdfind";
+    if (fd || head === "find" || head === "gfind" || head === "bfs") {
+      if ((depth += 1) > MAX_DEPTH) throw new TooDeep();
+      record.actions = [];
+      for (let j = 1; j < words.length; j += 1) {
+        if (Date.now() > deadline) throw new TooDeep();
+        // fd's long forms, with an attached `=value`, or a short-flag cluster holding x or X (`-Hx`, `-0xbash`): what
+        // follows the x in the cluster is the action's first word. After -t, -d, -e or -E the rest of the cluster is
+        // that flag's value (`-tx`: executables). Any other flag before the x reads as one taking no value, so a wrong
+        // guess refuses too much, never too little.
+        const long = fd ? /^--exec(?:-batch)?(?:=|$)/.exec(words[j]) : null;
+        const cluster = fd && !long ? /^-([A-Za-z0-9]*?)[xX]/.exec(words[j]) : null;
+        const at = fd ? long ?? (cluster && !/[tdeE]/.test(cluster[1]) ? cluster : null) : /^-(?:exec|execdir|ok|okdir)$/.exec(words[j]);
+        if (!at) continue;
+        let end = j + 1;
+        while (end < words.length && words[end] !== ";" && !(!fd && words[end] === "+" && words[end - 1] === "{}")) end += 1;
+        const rest = words[j].slice(at[0].length);
+        const first = rest ? [rest] : [];
+        const before = found.length;
+        const prefixes = builtPrefixes;
+        const action = command([...first, ...raw.slice(k + j + 1, k + end)], from, [...first.map(() => null), ...spans.slice(k + j + 1, k + end)]);
+        // Every record read in the action, a shell action's script too, is the finder's (`byFinder`, and in `actions`):
+        // it substitutes `{}` inside arguments (`-exec sh -c '{} node' ';'`), passes it on (`sh -c '"$1"' sh {}`), and
+        // what any of them prints is the finder's output (`-exec sh -c 'pgrep -f x' ';' | xargs kill`). Pushed one by
+        // one: a spread of a long script's records would overflow the call.
+        ownFinder(record, before);
+        if (action) action.wrappers = wrappers.concat(head, action.wrappers);
+        // A built word before the name of any command read in the action, a shell action's script included (a wrapper's
+        // value, `env -S {} node`, `sh -c 'env -S "{} node"'`, an assignment), may become the program: find-name.
+        if (builtPrefixes > prefixes) record.builtAction = true;
+      }
+      depth -= 1;
+    }
     const shell = SHELLS.has(head) ? shellOptions(head, args) : null;
     if (shell && !shell.noexec && shell.command >= 0 && args[shell.command] !== undefined) nested(args[shell.command]);
     if (head === "eval") nested(args.join(" "));
@@ -197,7 +297,7 @@ function parse(src, asText = false, depth = 0) {
       inputs.push(body);
       // `<<'EOF'`: bash expands nothing in it. Kept by its place in `src`, so equal text elsewhere is still read; only
       // a body closed by a plain delimiter, since a misread one (`'EOF'$(echo)`) or none would run on over live text.
-      if (doc.quoted && closed && /^[A-Za-z0-9_.-]+$/.test(doc.delim)) literal.push({ src, start, end });
+      if (doc.quoted && closed && /^[A-Za-z0-9_.-]+$/.test(doc.delim)) literal.push({ src, start, end, input: inputs.length - 1 });
       fed.push(doc.reader());
       if (feedsShell(doc.reader())) nested(body);
       if (!doc.quoted) nested(body, true);
@@ -207,6 +307,31 @@ function parse(src, asText = false, depth = 0) {
   // A shell reading its script from stdin: `bash`, `sh -s`, not `bash -c '…'` or `bash -n`; for a group's input,
   // `(bash) <<< '…'` or `{ sh; } <<EOF`, any shell in it that does not redirect its own stdin. A group is a range of
   // `found`, counted from a running sum, so `(true;(true;…))` stays linear.
+  // The records found since `before` are `finder`'s: marked `byFinder`, and added to its `actions` one by one.
+  function ownFinder(finder, before) {
+    for (let r = before; r < found.length; r += 1) {
+      found[r].byFinder = true;
+      finder.actions.push(found[r]);
+    }
+  }
+  // A script fed on stdin to `owner` is read; when a finder (or a group holding one) takes it, the script's records
+  // are the finder's, as its actions' are (`find … -exec sh -s {} ';' <<'EOF'`).
+  // In a group, or a finder's action holding finders of its own (`find -exec sh -c 'find -exec sh ; | xargs kill'`),
+  // every finder may be the one whose shell reads it: each gets the same records by reference (`fedTo`), not a copy,
+  // so many finders and a long script stay linear.
+  function feed(text, reader) {
+    const before = found.length;
+    const prefixes = builtPrefixes;
+    nested(text);
+    const finders = reader?.actions ? [reader].concat(reader.actions.filter((r) => r.actions)) : reader && "start" in reader ? found.slice(reader.start, reader.end).filter((r) => r.actions) : [];
+    if (!finders.length) return;
+    const script = found.slice(before);
+    for (const each of script) each.byFinder = true;
+    for (const finder of finders) {
+      (finder.fedTo ??= []).push(script);
+      if (builtPrefixes > prefixes) finder.builtAction = true;
+    }
+  }
   const readers = [0];
   function feedsShell(owner) {
     if (owner && "start" in owner) {
@@ -215,6 +340,9 @@ function parse(src, asText = false, depth = 0) {
       }
       return readers[owner.end] - readers[owner.start] > 0;
     }
+    // A finder's actions take its stdin (`find . -exec bash ';' <<< '…'`). `actions` already holds every record read
+    // inside them, a nested finder's too, so a nested finder is not walked again (that would be exponential).
+    if (owner?.actions?.some((action) => !action.actions && feedsShell(action))) return true;
     if (!owner || !SHELLS.has(owner.words[0])) return false;
     const shell = shellOptions(owner.words[0], owner.words.slice(1));
     return shell.command < 0 && !shell.noexec;
@@ -267,7 +395,10 @@ function parse(src, asText = false, depth = 0) {
   // Reads commands up to `stop` (")" or "`") or the end of the text.
   function list(stop) {
     let words = [];
+    let spans = []; // beside `words`: a whole quoted word's place in `src`, or null
     let word = null;
+    let wordStart = 0; // where the word being read began in `src`
+    let parts = 0; // how many pieces it was read in: a whole quoted string is one
     let quoted = false;
     let target = null; // after a redirection: "file", "herestring", "heredoc" or "heredoc-" (<<-)
     let output = false; // that "file" redirection writes: its target goes to `writes`
@@ -276,6 +407,24 @@ function parse(src, asText = false, depth = 0) {
     let last = null;
     let parens = 0;
     const caseAt = []; // each open `case … esac`'s paren depth: a `)` at that depth ends a pattern, not a group
+    let patternEnd = false; // the words being ended are a case pattern's (`b?)`): its record runs nothing
+    // A case pattern is being read: after `in` or a `;;`, `;&` or `;;&`, up to its `)`. Its `|` is no pipe and a
+    // leading `(` (`(a|b)`) opens no group; every record ended in it runs nothing.
+    let patternNext = false;
+    // Names only: an unquoted `${…}` is one piece of its word, spaces, `|`, `;`, parens and `#` in it included
+    // (`n=${q%% *} cmd`, `${p%%|case x in}`). With names off this reader splits it there, as before.
+    let braces = 0; // `${` opened and not yet closed by a `}`
+    // This reader does not know arithmetic: `$((4*60))`, `((i*2))` and `for ((…))` read their sums as commands. A
+    // record read in one is `loose`: only the glob-name rule passes over it; every other rule reads it as before.
+    const arithAt = []; // each open `((`'s paren depth
+    // An array's `a=(…)` at a command's start holds words, not commands (`f=($d/[AB]-*.png)`): every record ended
+    // before the next `)` is loose. A `$(…)` or `<(…)` in it is read by its own list and is not.
+    let arrayNext = false;
+    // A `[[ … ]]` test's `(`, as in `@(f*|b?)`: its records up to the `]]`, a newline, `;`, `&`, `&&` or `||` are
+    // loose (a test's pattern, never a command).
+    let testOpen = false;
+    let globbed = false; // the command name being read had a `(…)` pattern in it
+    let redirected = false; // the command being read has a redirection: a `case` after it is a command's name
     let ownStdin = false; // the command being read gives itself other stdin: a group's input is not its
     let stdinFrom = null; // a `<` or `<&` waiting for its target word: only `/dev/null` or `-` gives other stdin
     let lead = true; // only reserved words so far: a `case` or `esac` here is the keyword
@@ -283,6 +432,7 @@ function parse(src, asText = false, depth = 0) {
     const pending = [];
     let herestrings = [];
     const append = (text) => {
+      parts = word === null ? 1 : parts + 1;
       word = (word ?? "") + text;
     };
     const endWord = () => {
@@ -292,14 +442,22 @@ function parse(src, asText = false, depth = 0) {
         pending.push({ delim: word, quoted, strip: target === "heredoc-", reader: () => owners.get(owner) ?? null });
       } else if (target === "herestring") herestrings.push(word);
       else if (!target) {
-        if (subject) subject -= 1; // `case case in`, `case esac in`
-        else if (lead && !quoted && word === "case") {
+        // Names only: a `case` after a redirection or in an array's `(…)` is a word, and `case x in esac` is a case.
+        if (subject) patternNext = (subject -= 1) === 0; // `case case in`, `case esac in`
+        else if (lead && !(names && (redirected || arrayNext)) && !quoted && word === "case") {
           caseAt.push(parens);
           subject = 2;
-        } else if (lead && !quoted && word === "esac") caseAt.pop();
+        } else if (!quoted && word === "esac" && (lead || (names && patternNext && words.at(-1) === "in"))) {
+          // `esac` ends a case at a command's start, or straight after `in` (`case x in esac`).
+          caseAt.pop();
+          patternNext = false;
+        }
         else if (lead && !quoted && word === "function") defines = true;
-        if (quoted || !LEADING.has(word)) lead = false;
+        if (quoted || !LEADING.has(word) || (names && word === "-p" && words.at(-1) !== "time")) lead = false;
         words.push(word);
+        // Only a word that runs from its opening quote to the same quote: a `)` that closed a substitution is not in it.
+        const whole = quoted && parts === 1 && (src[wordStart] === "'" || src[wordStart] === '"') && i - wordStart >= 2 && src[i - 1] === src[wordStart];
+        spans.push(whole ? { src, start: wordStart, end: i } : null);
       } else if (target === "file" && stdinFrom) {
         // `bash </dev/null` or `bash <&-` reads no group input; any other file or descriptor may be it (`0<&0`,
         // `/dev/stdin`, a link to it, `3<&0` earlier).
@@ -307,7 +465,10 @@ function parse(src, asText = false, depth = 0) {
         ownStdin = word === (stdinFrom === "dup" ? "-" : "/dev/null");
       }
       // A descriptor duplicated (`>&2`) writes no file; `> 2` writes one named 2.
-      if (target === "file" && output && !(output === "dup" && /^(?:\d+|-)$/.test(word))) writes.push(word);
+      if (target === "file" && output && !(output === "dup" && /^(?:\d+|-)$/.test(word))) {
+        writes.push(word);
+        if (/^[A-Za-z0-9_.\/-]+$/.test(word) && src.slice(wordStart, i) === word) writeSpans.push({ src, start: wordStart, end: i });
+      }
       stdinFrom = null;
       word = null;
       quoted = false;
@@ -326,11 +487,17 @@ function parse(src, asText = false, depth = 0) {
           grouped = true;
         } else if (!LEADING.has(w)) break;
       }
-      const record = words.length ? command(words, from) : null;
+      const record = words.length ? command(words, from, spans) : null;
       // The first `|`'s place in `found`: every record read after it may be fed by it (a group past a newline, a
       // substitution in the reader, a writer that left no record such as `command -V`).
       if (pipe) pipeAt = Math.min(pipeAt, found.length);
       if (record) record.ownStdin = ownStdin;
+      if (record && (patternEnd || patternNext)) record.pattern = true;
+      if (record && (arith || arithAt.length > 0 || arrayNext || testOpen)) record.loose = true;
+      if (record && globbed) record.globbed = true;
+      globbed = false;
+      redirected = false;
+      patternEnd = false;
       if (record) record.piped = piped || from !== null;
       // A pipe sets it; an empty end (`|` then a newline, or a `(`) keeps it; any other command clears it.
       piped = pipe || (!words.length && piped);
@@ -348,21 +515,33 @@ function parse(src, asText = false, depth = 0) {
         inputs.push(text);
         fed.push(owner);
       }
-      if (feedsShell(owner)) for (const text of herestrings) nested(text); // `bash <<< '…'`
+      if (feedsShell(owner)) for (const text of herestrings) feed(text, owner); // `bash <<< '…'`
       herestrings = [];
       last = record;
       from = pipe ? record : null;
+      if (words.includes("]]")) testOpen = false;
       words = [];
+      spans = [];
     };
     while (i < src.length) {
       if ((ticks += 1) % 4096 === 0 && Date.now() > deadline) throw new TooDeep();
       const c = src[i];
+      if (word === null) wordStart = i;
       if (c === ")" && word === "esac" && !quoted && !words.length) endWord(); // `esac)` closes the case first
+      if (names && c === "(" && subject === 1 && word !== null) endWord(); // `case x in(a)`: the `in` ends first
       if (stop === "`" && c === "`") {
         i += 1;
         break;
       }
-      const pattern = c === ")" && caseAt.length > 0 && caseAt.at(-1) === parens;
+      // Names only: inside a `${…}`, a space, `|`, `;`, `&`, paren, `#` or newline is part of the word (`${p%%|*}`,
+      // `${x:-)}`); a `<(…)`, `$(…)`, backticks and quotes in it are read as they are anywhere.
+      const inBraces = names && braces > 0 && /[\s|;&()#<>]/.test(c) && !((c === "<" || c === ">") && src[i + 1] === "(");
+      const pattern = !inBraces && c === ")" && caseAt.length > 0 && caseAt.at(-1) === parens;
+      if (inBraces) {
+        append(c);
+        i += 1;
+        continue;
+      }
       if (stop === ")" && c === ")" && parens === 0 && !pattern) {
         i += 1;
         break;
@@ -383,6 +562,11 @@ function parse(src, asText = false, depth = 0) {
         i += 1;
         append(doubleQuoted('"'));
         quoted = true;
+      } else if (c === "$" && src[i + 1] === "$" && /['"{$]/.test(src[i + 2] ?? "")) {
+        // `$$` is one token, the shell's pid, paired from the left: the `'`, `"` or `{` after it opens no `$'…'`,
+        // `$"…"` or `${…}`, and in `$$$'…'` the third `$` does open one.
+        append("$$");
+        i += 2;
       } else if (c === "$" && src[i + 1] === "'") {
         i += 2;
         append(ansiC());
@@ -405,13 +589,30 @@ function parse(src, asText = false, depth = 0) {
         list(")");
         depth -= 1;
         target = null; // `2> >(cat >&2) gh …`: the substitution was the redirection's target
-      } else if (c === "#" && word === null) {
+      } else if (names && c === "$" && src[i + 1] === "{" && /[\s|]/.test(src[i + 2] ?? "")) {
+        // ksh's and bash 5.3's `${ cmd;}` or `${| cmd;}` runs commands this read does not take apart (an argument's
+        // `echo ${ cmd;}`, or one kept whole inside a `${…}`): refused.
+        opaque = true;
+        append("${");
+        i += 2;
+      } else if (names && c === "$" && src[i + 1] === "{" && !/[\s|]/.test(src[i + 2] ?? "")) {
+        // A parameter's `${…}`: kept whole as one piece of its word up to its `}`.
+        append("${");
+        braces += 1;
+        i += 2;
+      } else if (c === "}" && braces > 0) {
+        braces -= 1;
+        append(c);
+        i += 1;
+      } else if (c === "#" && word === null && !(names && (arith || arithAt.length))) {
+        // In arithmetic a `#` is no comment (`(( # ))`, `16#ff`): bash reads on to the `))`.
         while (i < src.length && src[i] !== "\n") i += 1;
       } else if (c === " " || c === "\t") {
         endWord();
         i += 1;
       } else if (c === "\n") {
         endCommand(false);
+        testOpen = false;
         i += 1;
         // Backticks end at the first unescaped backtick, even inside a heredoc body opened in them (bash and zsh), and
         // strip one level of backslashes first, so what follows may run: a heredoc opened anywhere inside backticks,
@@ -423,26 +624,54 @@ function parse(src, asText = false, depth = 0) {
         i += src[i + 2] === ">" ? 3 : 2;
         target = "file";
         output = true;
+        redirected = true;
       } else if (c === ";" || c === "&" || c === "|") {
-        endCommand(c === "|" && src[i + 1] !== "|");
+        endCommand(c === "|" && src[i + 1] !== "|" && !(names && patternNext));
+        if (c !== "|" || src[i + 1] === "|") testOpen = false;
+        if (c !== "|" || src[i + 1] === "|") patternNext = false; // no pattern follows a `;`, `&`, `&&` or `||`
+        // A body's `;;`, `;&` or `;;&`: a pattern or `esac` comes next.
+        if (c === ";" && (src[i + 1] === ";" || src[i + 1] === "&") && caseAt.length > 0 && caseAt.at(-1) === parens) patternNext = true;
         i += src[i + 1] === c || (c === "|" && src[i + 1] === "&") || (c === ";" && src[i + 1] === "&") ? 2 : 1;
+        if (patternNext && src[i - 1] === ";" && src[i] === "&") i += 1; // `;;&`
+      } else if (names && c === "(" && patternNext && word === null && caseAt.length > 0 && caseAt.at(-1) === parens) {
+        // A pattern's leading `(` (`(MERGED|CLOSED) …`) opens no group, but still ends the words before it (the case's
+        // subject, as before), so the pattern is read as its own record, never one with the subject.
+        endCommand(false);
+        i += 1;
       } else if (pattern) {
+        patternEnd = true;
         endCommand(false); // a case pattern's end: `x) cmd;;`
+        patternNext = false;
         i += 1;
       } else if (c === "(" || c === ")") {
         // A `(` after a command word: `cat() …`, `cat ()`, `a=(…)`; not after reserved words alone (`if ( … )`).
         if (c === "(" && ((word !== null && (quoted || !LEADING.has(word))) || !lead)) defines = true;
+        // A `(…)` inside the command name (`/usr/bin/k(i)llall`, `g@(h)`) is a zsh or extglob pattern: glob-name.
+        // After a wrapper any word may be the name (`timeout 5 …`, `sudo -u root …`), so there every such word counts.
+        if (c === "(" && word !== null && src[i + 1] !== ")" && !/=$/.test(word) && (words.every(beforeName) || words.some(wrapper))) globbed = true;
+        // `((…))`, `for ((…))` and `if ((…))` are arithmetic: the records read in them are loose.
+        if (c === "(" && src[i + 1] === "(" && word === null && words.every((w) => w === "for" || LEADING.has(w)) && arithCloses(i)) arithAt.push(parens);
+        const array = c === "(" && word !== null && !quoted && /=$/.test(word) && ASSIGN.test(word) && words.every((w) => ASSIGN.test(w) || LEADING.has(w));
+        const test = c === "(" && words[words.findIndex((w) => !LEADING.has(w))] === "[[" && !words.includes("]]");
         endCommand(false);
+        if (test) testOpen = true;
+        arrayNext = array; // set by an array's `(`, cleared by the next `(` or `)`
         if (c === "(") {
           groups.push(found.length);
           grouped = true;
         } else if (groups.length) closed = { start: groups.pop(), end: found.length };
         parens += c === "(" ? 1 : -1;
+        if (c === ")" && arithAt.length > 0 && arithAt.at(-1) === parens) arithAt.pop();
         i += 1;
+      } else if (names && (c === "<" || c === ">") && (arith || arithAt.length > 0)) {
+        // Names only: in arithmetic `<`, `<<`, `>` and `>>` compare or shift (`(( # <<EOF ))`): no heredoc, no file.
+        endWord();
+        i += src[i + 1] === c || src[i + 1] === "=" ? 2 : 1;
       } else if (c === "<" || c === ">") {
         const fd = word !== null && !quoted && /^\d+$/.test(word) ? word : null;
         if (fd !== null) word = null; // the descriptor of `2>&1`
         else endWord();
+        redirected = true;
         const zero = fd !== null && /^0+$/.test(fd); // bash reads `00<` as descriptor 0
         const stdin = c === "<" && (fd === null || zero);
         if (stdin && src[i + 1] === "<") ownStdin = true; // its own here-string or heredoc
@@ -555,8 +784,9 @@ function isData(record) {
 }
 const callsApi = (record) => record && !("start" in record) && (record.words[0] === "curl" || (record.words[0] === "gh" && ghWords(record.words.slice(1))[0] === "api"));
 
-function mergeUnresolved(command, commands) {
-  const dynamic = (w) => /[$\u0000\u0001]/.test(w ?? "");
+const dynamic = (w) => /[$\u0000\u0001]/.test(w ?? "");
+/** A name or a gh verb the shell builds: refused whatever else the line says. */
+function builtVerb(commands) {
   const expands = (w) => dynamic(w) || /[{}*?[\]]/.test(w ?? ""); // a substitution, a brace or a glob
   for (const { words } of commands) {
     if (dynamic(words[0]) && words.some((w) => /merge/i.test(w))) return true; // `$G pr merge 42`
@@ -565,7 +795,31 @@ function mergeUnresolved(command, commands) {
       if (expands(sub) || (sub === "pr" && expands(verb))) return true; // `gh pr $v 42`, `gh pr {,}merge 42`
     }
   }
-  const raw = mentions(command.replace(/\\\n/g, "").replace(/['"\\]/g, ""));
+  return false;
+}
+
+/** `text` with each { start, end } span replaced by `fill`, in one pass: a long line's cuts stay linear. */
+function without(text, spans, fill) {
+  const kept = [];
+  let at = 0;
+  for (const { start, end } of [...spans].sort((a, b) => a.start - b.start)) {
+    if (start < at) continue; // a span inside one already cut
+    kept.push(text.slice(at, start));
+    at = end;
+  }
+  kept.push(text.slice(at));
+  return kept.join(fill);
+}
+
+function mergeUnresolved(command, commands) {
+  if (builtVerb(commands)) return true;
+  // A plain path a redirection writes to is a file's name, never a word of the command:
+  // `gh pr checks 1 > /s/gate-merge-rules/x.log` names no merge. Each is cut from the text, a space in its place.
+  // Only beside quiet data commands and fixed programs: `node -e`, xargs or `git fetch --upload-pack=…` could build
+  // the verb from the file's name.
+  const beside = commands.every((record) => (isData(record) && quiet(record)) || fixedProgram(record));
+  const text = beside ? without(command, writeSpans.filter(({ src }) => src === command), " ") : command;
+  const raw = mentions(text.replace(/\\\n/g, "").replace(/['"\\]/g, ""));
   const said = commands.filter(({ words }) => mentions(words.join(" ")));
   const fedWith = fed.filter((_, k) => mentions(inputs[k]));
   if (!raw && !said.length && !fedWith.length) return false;
@@ -574,6 +828,169 @@ function mergeUnresolved(command, commands) {
   if (ran || !commands.every(isData)) return true;
   if (fedWith.some((owner) => !isData(owner) || callsApi(owner))) return true; // `gh api graphql --input - <<EOF`
   return raw && !said.length && !fedWith.length; // the text names a merge the read lost
+}
+
+// Quoted text is no merge. A line the rule above refuses still passes when
+// every mention of a merge sits in text that goes nowhere a command on the line can run it (a brief handed to
+// `rivet-chat.mjs` is text for another chat, whose own calls pass this hook):
+// - one whole quoted word with nothing for the shell to expand, the value of --title, --body or --comment of a plain
+//   `gh pr|issue create|edit|comment|close|review`, or of -m of a plain `git commit`;
+// - the body of a quoted heredoc (`<<'EOF'`) of a data command, bar tee, a REST or GraphQL call and gh outside pr/issue;
+// and every other command is a data command or one of the fixed programs below, every file the line writes ends .md,
+// .txt or .log, and nothing on it copies or moves a file (the text must not land where a listed script is run or
+// imported from). With that text cut out, the rest must mention no merge at all. The lists are fixed by the owner's
+// monitor: nothing joins them without that word.
+const TEXT_VERBS = new Set(["create", "edit", "comment", "close", "review"]);
+const TEXT_FLAGS = new Set(["--title", "-t", "--body", "-b", "--comment", "-c"]);
+const BESIDE_SCRIPTS = new Set(["scripts/push-queue.mjs", "scripts/work-status.mjs", "scripts/rivet-chat.mjs"]);
+const MOVERS = new Set(["tee", "cp", "mv", "ln", "sort", "uniq"]);
+const TEXT_FILE = /\.(?:md|txt|log)$/;
+const bareName = ({ words, path }) => path === words[0]; // `/tmp/x/gh` could be anything
+// Data commands that write no file but through the shell's own redirects, which the line's `writes` hold. The rest
+// can put text where a listed script runs it: `git log --output=scripts/x.mjs`, `gh release download -O`, `curl -o`.
+const QUIET_HEADS = new Set(["echo", "printf", "cat", "grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "ls", "cd", "pwd", "true", "false", ":", "test", "[", "diff", "jq", "mkdir", "touch", "cut", "tr"]);
+const QUIET_GIT = new Set(["add", "commit", "status", "log", "diff", "show", "fetch", "push", "rev-parse", "branch", "merge-base", "rev-list", "ls-files"]);
+const QUIET_GH = new Set(["pr", "issue", "api", "label", "search", "status"]);
+// A short variable in a word (`$S/brief.md`, `"HEAD:refs/heads/${B}"`): a plain name or path the line itself sets,
+// or nothing. fixedProgram() below holds its value to plain path letters, with no `-` first and no space to split on.
+const SHORT_VAR = /\$(?:[A-Za-z]{1,2}(?![A-Za-z0-9_])|\{[A-Za-z]{1,2}\})/g;
+function quiet(record) {
+  const head = record.words[0];
+  if (QUIET_HEADS.has(head) && head !== "rg" && head !== "printf") return true;
+  // Every other word written out, as the pid rule reads it: an expansion or a glob could be any option
+  // (`git log $LOG_OPTS`). The text values stand in as plain words; a short variable is read both set and empty.
+  // A text option's value that is one substitution (`--body "$(cat <<'EOF' … EOF)"`) is a value too: its commands are
+  // on the line and read like the rest.
+  const text = new Set(textValues(record).map(({ k }) => k));
+  const flag = textFlag(record);
+  // Quoted, so it stays one word (`-m $(echo x --edit)` splits into options), and not after two text options
+  // (`-m -m '--edit'`: the first takes the second as its value, and the word is an option).
+  // An unquoted empty variable is no word to the program (`-m $B -m "$(echo --edit)"`, `-l $B --title "$(echo -e)"`):
+  // the look back to the word before the text option passes over each one.
+  // Read once, left to right, so a long run of variables costs one step a word.
+  const anchor = [0];
+  for (let j = 1; j < record.words.length; j += 1) {
+    anchor.push(!record.spans?.[j] && /^\$(?:[A-Za-z]{1,2}|\{[A-Za-z]{1,2}\})$/.test(record.words[j]) ? anchor[j - 1] : j);
+  }
+  const back = (k) => record.words[anchor[k - 2]] ?? "";
+  const value = (w, k) => k > 1 && flag && !flag(back(k)) && (text.has(k) || (flag(record.words[k - 1]) && record.spans?.[k] && /^[\u0000\u0001]+$/.test(w)));
+  // A short variable stands only as a whole word (`--head "$B"`) or inside a path (`$S/brief.md`): never in an
+  // option (`--$O`, `--${P}=sh`), where its value would pick the option, and never in a verb (`gh issue dev$O`).
+  const held = (w) => /^\$(?:[A-Za-z]{1,2}|\{[A-Za-z]{1,2}\})$/.test(w) || (!w.startsWith("-") && w.includes("/") && /^[A-Za-z0-9_.\/:@-]*$/.test(w.replace(SHORT_VAR, "")));
+  if (record.words.some((w, k) => !value(w, k) && w.replace(SHORT_VAR, "") !== w && !held(w))) return false;
+  if (!["x", ""].every((set) => quietWords(record, record.words.map((w, k) => (value(w, k) ? "x" : w.replace(SHORT_VAR, set)))))) return false;
+  const args = record.words.slice(1);
+  if (head === "git") {
+    // The verb comes first, typed out: a global option runs programs of its own (`git -c core.fsmonitor=…`).
+    if (!QUIET_GIT.has(args[0])) return false;
+    // No form that opens an editor: the editor reads the line's stdin (`git commit --edit <<'EOF'` of `:!` commands).
+    // `git add -e|-p|-i` and `git branch --edit-description` open one too.
+    if (args[0] === "add") return !args.some((a) => /^(?:-[A-Za-z]*[epi]|--[epi])/.test(a));
+    if (args[0] === "branch") return !args.some((a) => /^--e/.test(a));
+    if (args[0] !== "commit") return true;
+    // A commit: a message option, and beside it only these options and paths. A quoted value that starts with `-`
+    // is an option to git when the word before it took another value (`-m -m '--edit'`).
+    const plain = /^(?:-[anqsv]*m?|--(?:message|all|allow-empty|allow-empty-message|amend|no-edit|no-verify|quiet))$/;
+    return args.some((a) => flag?.(a)) && args.every((a, k) => k === 0 || !a.startsWith("-") || plain.test(a));
+  }
+  if (head !== "gh") return true;
+  // gh's editor reads the line's stdin too (`gh pr comment 1 --editor <<'EOF'`): no word that may hold `-e`.
+  // A quoted text value too: any option that takes a value can take the text option as its own
+  // (`gh issue create -l --title '-e'`), and the word after it is then an option.
+  if (args.some((a) => !/^-R./.test(a) && /^-[A-Za-z]*e|^--editor(?:=|$)/.test(a))) return false;
+  // A substituted value cannot be read, so it never follows an option that another option may have taken
+  // (`gh issue create -l --title "$(echo -e)"`), and it never finishes an option.
+  if (args.some((a, k) => /[\u0000\u0001]/.test(a) && (a.startsWith("-") || back(k + 1).startsWith("-")))) return false;
+  // gh finds its command past options (`gh pr --branch b checkout 5`): the command and its verb come first, typed out.
+  const [sub, verb] = ghWords(args);
+  return [sub, verb ?? "x"].every((w) => /^[a-z][a-z-]*$/.test(w));
+}
+function quietWords(record, words) {
+  const head = words[0];
+  const args = words.slice(1);
+  if (head === "git") {
+    // No option that writes a file or runs a program, by any prefix git takes: --output, --open-files-in-pager and
+    // -O, --upload-pack, --receive-pack, --exec, --ext-diff, --textconv. No `ext::` transport, which runs a program.
+    return !args.some((a) => SHELL_CHANGES.test(a) || a.includes("::") || /^(?:--(?:o|u|rec|ex|te)|-O)/.test(a));
+  }
+  // rg's `--pre`, `printf -v`, gh's tree-writing verbs (`pr checkout`, `issue develop`): the pid rule's own read.
+  if (!pidData({ ...record, words })) return false;
+  if (head !== "gh") return true;
+  const [sub, verb] = ghWords(args);
+  return QUIET_GH.has(sub) || (sub === "run" && /^(?:view|list|watch)$/.test(verb ?? ""));
+}
+
+/** A command that cannot run the line's text: a short literal assignment alone, sleep, a listed script, plainAlone(). */
+function fixedProgram(record) {
+  const { words, assigns, wrappers } = record;
+  if (wrappers.length) return false;
+  // One or two letters (`S=…`, `SP=…`): never PATH, IFS or a name a program reads its options from.
+  // The value is a plain name or path, never an option: `O=--output=…` or `O='a --output=…'` would make `git log $O`
+  // write a file.
+  if (!words.length) return assigns.every((a) => /^[A-Za-z]{1,2}=(?:[A-Za-z0-9_.\/:@][A-Za-z0-9_.\/:@-]*)?$/.test(a) && !a.includes("::"));
+  if (assigns.length || !bareName(record)) return false;
+  const [head, ...args] = words;
+  if (head === "sleep") return args.length === 1 && /^\d+$/.test(args[0]);
+  // node's own options come before the script; a `{` or `}` word is a function's body.
+  if (head === "node") return BESIDE_SCRIPTS.has((args[0] ?? "").replace(/^\.\//, "")) && !args.some((a) => a === "{" || a === "}");
+  return plainAlone(record);
+}
+
+/** Says which words of a plain gh pr/issue text call or git commit are the options that take text, or null. */
+function textFlag(record) {
+  const { words } = record;
+  if (!isData(record) || !bareName(record)) return null;
+  if (words[0] === "gh") {
+    const [sub, verb] = ghWords(words.slice(1));
+    return (sub === "pr" || sub === "issue") && TEXT_VERBS.has(verb) ? (w) => TEXT_FLAGS.has(w) : null;
+  }
+  // `-am`; never `-Cm`, `-Fm`, `-tm`, where `m` is the option's value.
+  if (words[0] === "git" && gitWords(words.slice(1))[0] === "commit") return (w) => /^(?:--message|-[aenqsv]*m)$/.test(w);
+  return null;
+}
+
+/** The whole quoted option values of a plain gh pr/issue or git commit call that are text: [{ k, src, start, end }]. */
+function textValues(record) {
+  const { words, spans } = record;
+  const flag = textFlag(record);
+  if (!spans || !flag) return [];
+  const out = [];
+  for (let k = 2; k < words.length; k += 1) {
+    if (spans[k] && !spans[k - 1] && flag(words[k - 1]) && !/[$\u0000\u0001]/.test(words[k])) out.push({ k, ...spans[k] });
+  }
+  return out;
+}
+
+/** Whether the line passes with its quoted text cut out, as the comment above says. */
+function quotedTextOnly(command, commands) {
+  if (ran || bareWrapper || defines || lookup || builtVerb(commands)) return false;
+  if (!commands.every((record) => (isData(record) && quiet(record)) || fixedProgram(record))) return false;
+  if (commands.some(({ words }) => MOVERS.has(words[0]) || (words[0] === "git" && gitWords(words.slice(1))[0] === "mv"))) return false;
+  if (!writes.every((to) => to === "/dev/null" || TEXT_FILE.test(to))) return false;
+  const cuts = [];
+  const skipped = new Map(); // a record → the places of its words that are text
+  for (const record of commands) {
+    const values = textValues(record).filter((value) => value.src === command);
+    if (values.length) skipped.set(record, new Set(values.map(({ k }) => k)));
+    cuts.push(...values);
+  }
+  const bodies = new Set(); // the places in `inputs` of the heredoc bodies that are text
+  for (const doc of literal) {
+    const owner = fed[doc.input];
+    if (doc.src !== command || !owner || "start" in owner || !isData(owner) || callsApi(owner) || !bareName(owner)) continue;
+    if (owner.words[0] === "gh" && !/^(?:pr|issue)$/.test(ghWords(owner.words.slice(1))[0] ?? "")) continue;
+    bodies.add(doc.input);
+    cuts.push(doc);
+  }
+  if (!cuts.length) return false;
+  const rest = without(command, cuts, "");
+  // Arithmetic (`$[…]`, `((…))`, a `${a[…]}` subscript) expands a single-quoted `$(…)` the read takes for data
+  // (pidCalls() has the same refusal): only a plain `${NAME}` passes.
+  const scan = rest.replace(/\\\n/g, "").replace(/\$\{[A-Za-z_]\w*\}/g, "");
+  if (/\$\[|\(\(|\$\{|\$[=~^+#]*(?:[\w\u0080-\uffff]+|[?*@#$!-])?\[/.test(scan)) return false;
+  if (mentions(scan.replace(/['"\\]/g, ""))) return false;
+  if (commands.some((record) => mentions(record.words.filter((_, k) => !skipped.get(record)?.has(k)).join(" ")))) return false;
+  return !fed.some((_, k) => !bodies.has(k) && mentions(inputs[k]));
 }
 
 /** gh's words with its global --repo removed: `gh -R a/b pr merge 3` → [pr, merge, 3]. */
@@ -611,11 +1028,11 @@ function readable(command) {
   // whole hook's, not one per caller.
   if (lastRead?.command === command) {
     // Another line read since (scriptsChrome() on one word) left its own; this line's come back with its commands.
-    ({ inputs, fed, ran, bare: bareWrapper, lookup, writes, grouped, readsIn, pipeAt, defines, literal } = lastRead);
+    ({ inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, readsIn, pipeAt, defines, literal } = lastRead);
     return lastRead.commands;
   }
   const commands = read(command);
-  lastRead = { command, commands, inputs, fed, ran, bare: bareWrapper, lookup, writes, grouped, readsIn, pipeAt, defines, literal };
+  lastRead = { command, commands, inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, readsIn, pipeAt, defines, literal };
   return commands;
 }
 let lastRead = null;
@@ -625,6 +1042,7 @@ function read(command) {
     // A first read collects the line's assignments, so `-P $P` is judged by what P was set to (ownPid()). In it every
     // pgrep counts as a pattern, so a variable set from any pgrep holds one. `P+=…` appends: P is no longer a pid.
     readLeft = MAX_READ;
+    arithLeft = ARITH_LOOK;
     assigned = null;
     const first = parse(command);
     const next = new Map();
@@ -639,6 +1057,7 @@ function read(command) {
     assigned = next;
     resolved = new Map();
     readLeft = MAX_READ;
+    arithLeft = ARITH_LOOK;
     inputs = [];
     fed = [];
     ran = false;
@@ -650,11 +1069,297 @@ function read(command) {
     defines = false;
     literal = [];
     writes = [];
+    writeSpans = [];
     return parse(command);
   } catch (err) {
     if (err instanceof TooDeep) return null;
     throw err;
   }
+}
+
+const HOME_WALK_REASON =
+  "a `find` or `du` rooted at ~, $HOME, your home folder's full path or ~/Library walks into other apps' private data (~/Library/Containers, Group Containers, Mail, Messages, Safari), and macOS puts its app-data privacy alert in front of everything, which blocks robot Chrome's `front` until someone clears it (a disk hunt and two `find ~ -maxdepth 4 -name …` runs raised it). Root it at the folder you mean (`find ~/<folder> …`, `du -sh ~/<folder>`), prune Library (`find ~ -path ~/Library -prune -o -name X -print`; `-not -path '*/Library/*'` only hides the output, find still reads the folders), or use `find ~ -maxdepth 1`. Never click Allow. Memory: none (hard-lines hook; AGENTS.md#workspace-hygiene).";
+// The folders macOS guards behind a privacy prompt (App Data for the two container folders). A walk that reaches
+// inside one, from ~, ~/Library or the folder itself, raises the app-data privacy alert.
+const PROTECTED = ["Library/Containers", "Library/Group Containers", "Library/Mail", "Library/Messages", "Library/Safari"];
+// A root written as the home folder: ~, $HOME, ${HOME}, this user's home path or any user's home under the
+// Mac's users folder (not its Shared folder), as "~" + the rest. `.`, `..` and repeated slashes resolve on the full
+// path first, so `~/../<you>/Library` is still home.
+function homeRoot(word) {
+  const home = homedir().replace(/\/+$/, "");
+  // `$HOME*` expands too (`*` ends the name), but `~*` and `$HOMEX` are other words.
+  const tilde = word.match(/^(?:~(?=\/|$)|\$HOME(?![A-Za-z0-9_])|\$\{HOME\})(.*)$/s);
+  if (tilde && !home) return `~${posix.normalize(`/${tilde[1]}`).replace(/\/+$/, "")}`;
+  const raw = tilde ? `${home}${tilde[1]}` : word.startsWith("/") ? word : null;
+  if (raw === null) return null;
+  const abs = posix.normalize(raw).replace(/\/+$/, "");
+  if (home && (abs === home || abs.startsWith(`${home}/`))) return `~${abs.slice(home.length)}`;
+  if (home && abs.startsWith(home) && /^[*?[]/.test(abs.slice(home.length))) return "~"; // `$HOME*` matches home itself
+  const user = abs.match(/^\/Users\/([^/]+)((?:\/.*)?)$/is);
+  return user && user[1].toLowerCase() !== "shared" ? `~${user[2]}` : null;
+}
+// The words a brace list expands to (`~/{Library,x}` is ~/Library and ~/x), innermost list first. `${HOME}` is a
+// name, not a list, and a `{1..9}` range stands as `*`. Past the cap the innermost lists stand as `*` and the outer
+// ones still expand (`~/{Library,a/{…}}` keeps ~/Library); a word too tangled for the budget counts as ~ itself,
+// which only refuses more.
+const LIST = /\{[^{}]*,[^{}]*\}/g;
+// The home-walk read runs after the parse's own budget, and a hook past its timeout says nothing, so every hard line
+// on the command would go (a 20 KB `du ~/a/a/…` took 30 s). It gets a short clock and a size cap; past either, a
+// find or du whose words name the home folder counts as a walk, which only refuses more.
+const WALK_BUDGET_MS = 250;
+const WALK_MAX_WORDS = 256;
+const WALK_MAX_CHARS = 8192;
+class WalkTooLong extends Error {}
+let walkStop = Infinity;
+// Wider than homeRoot() on purpose: any users-folder path counts, in any case.
+function namesHome(word) {
+  const home = homedir().replace(/\/+$/, "").toLowerCase();
+  const w = word.toLowerCase();
+  // A brace list or range can spell any of these in pieces (`/{U,X}sers/…`), so it counts too.
+  // `[^{}]` stops each try at the next brace, so a word of `{`s stays linear (this runs outside the clock).
+  return /~|\$\{?home|\/users(?:\/|$)|\{[^{}]*(?:,|\.\.)/.test(w) || (home !== "" && w.includes(home));
+}
+// More stars than this in one glob is a backtracking regex (`~/****…x` ran for minutes inside one test, where no
+// clock can stop it), so the read gives up and the fallback above decides. The strings tested are short (a
+// protected folder, or the home folder's own Library paths), so three stars stay cheap.
+const MAX_STARS = 3;
+function walkTick() {
+  if (Date.now() > walkStop) throw new WalkTooLong();
+}
+function braces(word, cap = 64, budget = { left: 512 }) {
+  walkTick();
+  if ((budget.left -= 1) < 0) return ["~"];
+  const w = word.replace(/\$\{HOME\}/g, "$HOME").replace(/\{[^{},]*\.\.[^{},]*\}/g, "*");
+  const lists = w.match(LIST) ?? [];
+  if (lists.reduce((n, l) => n * l.split(",").length, 1) > cap) return braces(w.replace(LIST, "*"), cap, budget);
+  const m = w.match(/^(.*)\{([^{}]*,[^{}]*)\}(.*)$/s);
+  if (!m) return [w];
+  return m[2].split(",").flatMap((alt) => braces(`${m[1]}${alt}${m[3]}`, cap, budget));
+}
+// A shell glob as a whole-string regex (* and ? stay inside one path part, [...] is a class); a glob it cannot
+// read matches nothing, so a stray `[` never throws out of the hook and costs the other rules.
+const NEVER = /(?!)/;
+function globRegex(glob, slash = false, flags = "s") {
+  walkTick();
+  glob = glob.replace(/\*{2,}/g, "*");
+  if ((glob.match(/\*/g) ?? []).length > MAX_STARS) throw new WalkTooLong();
+  let out = "";
+  for (let k = 0; k < glob.length; k += 1) {
+    const c = glob[k];
+    const end = c === "[" ? glob.indexOf("]", k + 2) : -1;
+    if (c === "*") out += slash ? ".*" : "[^/]*";
+    else if (c === "?") out += slash ? "." : "[^/]";
+    else if (end > k) {
+      out += `[${glob.slice(k + 1, end).replace(/^!/, "^").replace(/[\\[]/g, "\\$&")}]`;
+      k = end;
+    } else out += c.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  }
+  try {
+    return new RegExp(`^${out}$`, flags);
+  } catch {
+    return NEVER;
+  }
+}
+// The root reaches inside a protected folder: it is ~ or ~/Library (or a glob naming either), or a protected folder
+// or anything inside one, with each leading part of a glob tried (so ~/Library/*/* counts). The Mac's disk ignores
+// case. `shallow` (find -maxdepth 1, or a find that prunes Library) never goes below the root's own entries or a
+// pruned Library, so ~ and ~/Library themselves are safe there.
+function protectedRoot(root, shallow = false) {
+  const folders = PROTECTED.map((p) => `~/${p}`.toLowerCase());
+  const segs = root.toLowerCase().split("/");
+  for (let i = 1; i <= segs.length; i += 1) {
+    walkTick();
+    const re = globRegex(segs.slice(0, i).join("/"));
+    if (folders.some((p) => re.test(p))) return true;
+  }
+  if (shallow) return false;
+  const whole = globRegex(root.toLowerCase());
+  return whole.test("~") || whole.test("~/library");
+}
+// The find never goes into a protected folder: for each one, a `-path` / `-wholename` (or `-name`) test followed by
+// `-prune` matches it or ~/Library (as find prints it, from this home). `-not -path '*/Library/*'` is not enough:
+// it only hides the output, and find still reads the folders, which is what raises the prompt. A prune counts only
+// at the head of the expression (after global options, `(`, `-type d` and earlier prunes joined by `-o`), where find
+// is sure to run it, and never with `-depth`, which visits a folder's contents before it could prune them. A prune
+// joined to the one before by `-a` (or nothing) runs only when that one matched, so it ends the head.
+const FIND_SKIP = new Set(["(", "-o", "-or", "-a", "-and", "-xdev", "-mount", "-follow"]);
+// Paths are tested as find prints them from `word`, the root as typed (`~/library` prints as typed, though the disk
+// ignores case), so a case-sensitive -path written another way never counts.
+function findPrunes(expr, word) {
+  const home = homedir().replace(/\/+$/, "");
+  const lit = word.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, home).replace(/(.)\/+$/, "$1");
+  const rel = homeRoot(word)?.toLowerCase();
+  if (rel !== "~" && rel !== "~/library") return false;
+  // Only a root spelled plainly earns the prune: the paths below are tested as typed, and a long root that folds
+  // back to ~ (`~/a/../a/..…`) made each test backtrack for seconds.
+  const plain = lit.toLowerCase();
+  if (home === "" || (plain !== home.toLowerCase() && plain !== `${home.toLowerCase()}/library`)) return false;
+  const under = (p) => (rel === "~" ? `${lit}/${p}` : `${lit}${p.slice("Library".length)}`);
+  const tests = [];
+  let needOr = false; // after a prune, only `-o` may come before the next
+  for (let k = 0; k < expr.length; ) {
+    const m = expr[k].match(/^-(i?)(path|wholename|name)$/);
+    // `-o` only straight after a prune: `-type d -o -path ~/Library -prune` matches every folder first.
+    const or = expr[k] === "-o" || expr[k] === "-or";
+    if (needOr !== or) break;
+    if (or) {
+      needOr = false;
+      k += 1;
+    } else if (m && k + 2 < expr.length && expr[k + 2] === "-prune") {
+      needOr = true;
+      // The shell expands a leading ~ or $HOME; any other pattern reaches find as written.
+      const value = m[2] === "name" ? expr[k + 1] : expr[k + 1].replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, home);
+      tests.push({ re: globRegex(value, m[2] !== "name", m[1] ? "is" : "s"), name: m[2] === "name" });
+      k += 3;
+    } else if (expr[k] === "-maxdepth" || expr[k] === "-mindepth" || (expr[k] === "-type" && expr[k + 1] === "d")) k += 2;
+    else if (FIND_SKIP.has(expr[k])) k += 1;
+    else break;
+  }
+  const hit = (path) => tests.some(({ re, name }) => re.test(name ? path.slice(path.lastIndexOf("/") + 1) : path));
+  return PROTECTED.every((p) => hit(under("Library")) || hit(under(p)));
+}
+// find's expression with each -exec / -execdir / -ok / -okdir command (through its `;` or `+`) taken out, so the
+// words of a command it runs are never read as find's own. The `-exec` word itself stays, so a prune after it is
+// not at the head.
+function findExpression(words) {
+  const out = [];
+  for (let k = 0; k < words.length; k += 1) {
+    out.push(words[k]);
+    if (/^-(?:exec|execdir|ok|okdir)$/.test(words[k]))
+      while (k < words.length && words[k] !== ";" && words[k] !== "+") k += 1; // stops on the `;` or `+`
+  }
+  return out;
+}
+/** `find` or `du` whose root walks into a protected folder (see PROTECTED); narrow by design. */
+function walksHome(head, args) {
+  if (head !== "find" && head !== "du") return false;
+  const roots = [];
+  let shallow = () => false;
+  let max = "";
+  if (head === "find") {
+    let k = 0;
+    let depthFirst = false; // BSD find's lead `-d` is `-depth`, which visits a folder's contents before any prune
+    for (; k < args.length; k += 1) {
+      const a = args[k];
+      if (a === "--") {
+        k += 1;
+        break;
+      }
+      const lead = a.match(/^-([HLPEXdsx]*)(f?)(.*)$/s); // bundled leads, `-f` last with its path attached or next
+      if (!lead || a === "-" || (!lead[2] && lead[3])) break;
+      depthFirst ||= lead[1].includes("d");
+      if (lead[2] && lead[3]) roots.push(lead[3]);
+      else if (lead[2] && k + 1 < args.length) roots.push(args[(k += 1)]);
+    }
+    for (; k < args.length && !/^[-(!)]/.test(args[k]); k += 1) roots.push(args[k]);
+    const expr = findExpression(args.slice(k));
+    // A flag's value, "" when absent, "?" when the word stands twice (one may be another test's operand).
+    const at = (flag) => {
+      const i = expr.indexOf(flag);
+      if (i < 0) return "";
+      return i === expr.lastIndexOf(flag) ? expr[i + 1] ?? "" : "?";
+    };
+    // A command find runs on what it finds (`find ~ -maxdepth 1 -exec du -sh {} +`) may walk each one, the root
+    // itself included (the root is no pruned folder), so it gets neither the depth nor the prune exemption.
+    const runs = expr.some((w) => /^-(?:exec|execdir|ok|okdir)$/.test(w));
+    max = runs ? "" : at("-maxdepth");
+    const min = at("-mindepth");
+    // -maxdepth 1 lists the roots' own entries, and a prune at the head stops at Library: either is safe from ~ or
+    // ~/Library, never from inside a protected folder. A -mindepth past Library's own depth (1 from ~, 0 from
+    // ~/Library) skips the test that would prune it.
+    const canPrune = (r) => {
+      const deep = homeRoot(r)?.toLowerCase() === "~" ? 1 : 0;
+      return !depthFirst && !expr.includes("-depth") && (min === "" || (/^\d+$/.test(min) && Number(min) <= deep));
+    };
+    shallow = (r) => !runs && (max === "1" || (canPrune(r) && findPrunes(expr, r)));
+  } else {
+    const end = args.indexOf("--");
+    const opts = end < 0 ? args : args.slice(0, end);
+    for (let k = 0; k < opts.length; k += 1) {
+      if (/^-[BdIt]$/.test(opts[k])) k += 1; // BSD du's options that take a value (-I's mask included)
+      else if (!opts[k].startsWith("-")) roots.push(opts[k]);
+    }
+    if (end >= 0) roots.push(...args.slice(end + 1));
+  }
+  // A glob root is read by the shell before find starts (`~/Library/Messages/*` lists Messages), so no prune makes it
+  // safe. It is judged up to each glob part (what the shell lists there, before any later `..` could hide it) and
+  // whole (where a `..` after the glob lands). With -maxdepth 0 and the glob only in the last part, only the folder
+  // it lists is read (`~/*` reads ~ alone); -maxdepth 0 keeps a plain root from being read at all. Braces are
+  // expanded first (`~/{Library,x}` is ~/Library).
+  const judged = (word) => {
+    const root = homeRoot(word);
+    return root !== null && protectedRoot(root);
+  };
+  return roots.flatMap((r) => braces(r)).some((r) => {
+    const parts = r.split("/");
+    const g = parts.findIndex((p) => /[*?[]/.test(p));
+    if (g < 0) {
+      const root = homeRoot(r);
+      return root !== null && max !== "0" && protectedRoot(root, shallow(r));
+    }
+    if (max === "0" && g === parts.length - 1 && g > 0) {
+      const listed = homeRoot(parts.slice(0, g).join("/"));
+      return listed !== null && protectedRoot(listed, true);
+    }
+    const prefixes = parts.flatMap((p, i) => (/[*?[]/.test(p) ? [parts.slice(0, i + 1).join("/")] : []));
+    return prefixes.some(judged) || judged(r);
+  });
+}
+
+/**
+ * The line read again for glob-name alone, with `names` on: { records, opaque }, or null past the read's limits. The
+ * shared read's state (readable()) comes back as it was, so no other rule sees this one.
+ */
+function nameRecords(command) {
+  const saved = { assigned, resolved };
+  names = true;
+  opaque = false;
+  split = false;
+  try {
+    const records = read(command);
+    return records && { records, opaque, split };
+  } finally {
+    names = false;
+    opaque = false;
+    split = false;
+    ({ assigned, resolved } = saved);
+    lastRead = null;
+    readable(command);
+  }
+}
+
+/**
+ * A command name's characters the shell globs. A `${…}`'s removal pattern (`#`, `##`, `%`, `%%`), `?` message or
+ * offset drops out; its `-`, `=` or `+` word is read in turn; any other form (`${x/a/b}`, `${x^^}`) counts whole.
+ * Nested words past MAX_DEPTH throw, and glob-name refuses.
+ */
+function literalName(text, depth = 0) {
+  if (depth > MAX_DEPTH) throw new TooDeep();
+  let out = "";
+  for (let k = 0; k < text.length; ) {
+    if (!text.startsWith("${", k)) {
+      out += text[k];
+      k += 1;
+      continue;
+    }
+    let open = 1;
+    let j = k + 2;
+    for (; j < text.length && open; j += 1) {
+      if (text.startsWith("${", j)) {
+        open += 1;
+        j += 1;
+      } else if (text[j] === "}") open -= 1;
+    }
+    const inner = text.slice(k + 2, open ? j : j - 1);
+    const param = inner.match(/^[#!]?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])(?:\[[^\]]*\])?/);
+    const rest = param ? inner.slice(param[0].length) : null;
+    const word = rest === null ? null : rest.match(/^:?[-=+]/);
+    if (rest === null || open) out += inner; // not a parameter's shape, or never closed: every character counts
+    else if (word) out += literalName(rest.slice(word[0].length), depth + 1);
+    else if (!/^(?:##?|%%?|:?\?|:[\s\d(]|$)/.test(rest)) out += rest;
+    k = j;
+  }
+  return out;
 }
 
 /** The command line's hard-line breaches: [{ rule, reason }]. */
@@ -669,14 +1374,36 @@ function breaches(command) {
     if (head === "pkill" && (wrappers.includes("xargs") || !onlyOwnChildren(args))) add("pattern-kill", KILL_REASON);
     if (head === "kill") {
       const upstream = [];
-      for (let up = wrappers.includes("xargs") ? from : null; up; up = up.from) upstream.push(up);
+      // A finder upstream writes what its actions print (`find . -exec pgrep -f node ';' | xargs kill`); its `actions`
+      // already hold every record read inside them.
+      for (let up = wrappers.includes("xargs") ? from : null; up; up = up.from) {
+        upstream.push(up);
+        for (const action of up.actions ?? []) upstream.push(action);
+        for (const script of up.fedTo ?? []) for (const fedRecord of script) upstream.push(fedRecord);
+      }
       if (args.some((a) => a.includes(PGREP)) || upstream.some((up) => namesByPattern(up) || up.words[0] === "ps"))
         add("pattern-kill", KILL_REASON);
     }
 
+    // A parse it cannot finish is no breach: it must never throw past the other rules.
+    let walks = false;
+    if ((head === "find" || head === "du") && (args.length > WALK_MAX_WORDS || args.join(" ").length > WALK_MAX_CHARS))
+      walks = args.some(namesHome);
+    else
+      try {
+        if (walkStop === Infinity) walkStop = Date.now() + WALK_BUDGET_MS; // one clock for the whole line
+        walks = walksHome(head, args);
+      } catch (err) {
+        walks = err instanceof WalkTooLong && args.some(namesHome);
+      }
+    if (walks) add("home-walk", HOME_WALK_REASON);
+
     if (head === "gh") {
       const [sub, verb] = ghWords(args);
       if (sub === "pr" && verb === "merge") add("merge-door", mergeReason());
+      // gh finds its command past options (`gh pr --body x merge 42` is the merge command): after an option, any
+      // word `merge` counts.
+      if (sub === "pr" && /^-/.test(verb ?? "") && args.some((a) => a.toLowerCase() === "merge")) add("merge-door", mergeReason());
       if (sub === "api" && asksPut(args) && args.some((a) => MERGE_PATH.test(a))) add("merge-door", mergeReason());
       if (sub === "api" && args.some((a) => /\b(?:mergePullRequest|enablePullRequestAutoMerge)\b/.test(a)))
         add("merge-door", mergeReason());
@@ -692,7 +1419,7 @@ function breaches(command) {
       if (/^(?:volume|system)$/.test(plain[0] ?? "") && plain[1] === "prune") add("docker-prune", PRUNE_REASON);
     }
   }
-  if (!found.has("merge-door") && mergeUnresolved(command, commands)) add("merge-door", `${mergeReason()} ${UNRESOLVED_REASON}`);
+  if (!found.has("merge-door") && mergeUnresolved(command, commands) && !quotedTextOnly(command, commands)) add("merge-door", `${mergeReason()} ${UNRESOLVED_REASON}`);
   return [...found].map(([rule, reason]) => ({ rule, reason }));
 }
 

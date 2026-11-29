@@ -78,15 +78,30 @@ export const signalRepo = (signal: StageSignal): string | undefined => (signal.e
 export const askPrRepo = (ask: Pick<Ask, "repo">, w?: Pick<Worker, "project" | "repo">): NonNullable<Ask["repo"]> =>
   ask.repo ?? w?.project ?? w?.repo ?? NO_REPO;
 
-/** A chat's open asks: its own repo's, else the ones filed under the project it was told (Find more work files by project). */
-export function asksOfChat(w: Pick<Worker, "chat" | "repo" | "project">, asks: readonly Ask[]): Ask[] {
+const NUMBERED = /^a(\d{1,5})-/;
+
+/** The ask a chat's name or its branch's last part numbers: `a1061-signin-switchon` or `dev/a1061-…` is a-11. */
+export function askIdOfChat(w: Pick<Worker, "chat" | "branch">): string | undefined {
+  const n = NUMBERED.exec(w.chat)?.[1] ?? NUMBERED.exec(w.branch?.split("/").at(-1) ?? "")?.[1];
+  return n === undefined ? undefined : `a-${Number(n)}`;
+}
+
+/**
+ * A chat's open asks: its own repo's, else the ones filed under the project it was told (Find more work files by
+ * project). A chat with none by its name has the open ask its name or branch numbers, in its repo or project: a second
+ * chat on an ask (a1061-signin-switchon after a1061-signup-save) is that ask's too (a-12).
+ */
+export function asksOfChat(w: Pick<Worker, "chat" | "repo" | "project" | "branch">, asks: readonly Ask[]): Ask[] {
   const named = asks.filter((ask) => !isFinished(ask.stage) && ask.chat === w.chat);
   const own = named.filter((ask) => (ask.repo ?? NO_REPO) === w.repo);
-  return own.length || !w.project ? own : named.filter((ask) => (ask.repo ?? NO_REPO) === w.project);
+  const byName = own.length || !w.project ? own : named.filter((ask) => (ask.repo ?? NO_REPO) === w.project);
+  if (byName.length) return byName;
+  const id = askIdOfChat(w);
+  return id === undefined ? [] : asks.filter((ask) => ask.id === id && !isFinished(ask.stage) && [w.repo, w.project].includes(ask.repo ?? NO_REPO));
 }
 
 /** The chat's newest open ask, the row its status line reads. */
-export function newestAskOf(w: Pick<Worker, "chat" | "repo" | "project">, asks: readonly Ask[]): Ask | undefined {
+export function newestAskOf(w: Pick<Worker, "chat" | "repo" | "project" | "branch">, asks: readonly Ask[]): Ask | undefined {
   return asksOfChat(w, asks).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
 }
 

@@ -530,3 +530,36 @@ test("say prints the card checker's refusal whole and each of its warnings", asy
     lines: ["out sent upd-1", "err card checker warning: card upd-1: still 1 is 900×1700", "err card checker warning: card upd-1: the ask is long"],
   });
 });
+
+test("his yes before the post's response returns leaves no hold on the answered card; a no, or a yes to another video, leaves it", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "say-early-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const began = new Date("2026-11-27T03:00:00.000Z");
+  const clip = { sha256: "a".repeat(64), type: "video/mp4" };
+  // The server found #42 on the card too; the revision he answered named both.
+  const board = { version: 1, board: { needs: [{ id: "vc-1", pr: 41, ask: "and PR #42", media: { kind: "video", after: clip } }] } };
+  const shown = { pr: 41, ask: "and PR #42", passkey: true, videoSha: clip.sha256 };
+  /** What holds.json holds, and what say printed, after the card was answered while the post's response was on its way. */
+  const early = async (/** @type {any} */ answer) => {
+    const holds = path.join(fs.mkdtempSync(path.join(tmp, "early-")), "holds.json");
+    /** @type {string[]} */
+    const said = [];
+    const net = /** @type {typeof fetch} */ (async (url) => {
+      if (!String(url).endsWith("/api/bridge/say")) return new Response(JSON.stringify(board), { status: 200 });
+      // The hold is still under the provisional id, so the bridge finds nothing of card vc-1 to release.
+      assert.deepEqual(releaseForYes({ itemId: "vc-1", at: "2026-11-27T03:00:01.000Z", ...answer }, { file: holds }), { released: [], kept: [] });
+      return new Response(JSON.stringify({ id: "m1", card: "vc-1" }), { status: 200 });
+    });
+    const sent = await postSay({ text: "Menu redesign: crests", card: true }, { origin: "http://127.0.0.1:1", token: "t", fetch: net, file: holds, now: began, hold: { pr: 41, text: "Menu redesign: crests", video: clip }, out: () => {}, err: (l) => said.push(l) });
+    assert.deepEqual([sent.code, sent.posted], [0, true]);
+    return { held: JSON.parse(fs.readFileSync(holds, "utf8")).map((/** @type {any} */ h) => [h.pr, h.card]), said };
+  };
+  const yes = await early({ decision: "approve", item: shown });
+  assert.deepEqual(yes.held, []);
+  assert.deepEqual(yes.said, ["#41 is not held: the owner's yes on video card vc-1 came while it was posted"]);
+  for (const answer of [{ decision: "choice", choice: "Change it", item: shown }, { decision: "approve", item: { ...shown, videoSha: "b".repeat(64) } }]) {
+    const kept = await early(answer);
+    assert.deepEqual(kept.held, [[41, "vc-1"], [42, "vc-1"]]);
+    assert.deepEqual(kept.said, ["held #41 until the owner's yes on video card vc-1 (holds.json)", "held #42 until the owner's yes on video card vc-1 (holds.json)"]);
+  }
+});

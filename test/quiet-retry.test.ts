@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { PushPayload } from "../src/server/push.js";
-import { DIGEST_GIVE_UP_MS, DIGEST_RETRY_MS, MAX_HELD, QuietStore } from "../src/server/quiet.js";
+import { DIGEST_GIVE_UP_MS, DIGEST_RETRY_MS, MAX_HELD, nextQuietStart, QuietStore } from "../src/server/quiet.js";
+import { DEFAULT_QUIET } from "../src/shared/quiet.js";
 
 const night = new Date("2026-09-28T13:00:00Z");
 const day = new Date("2026-09-28T21:00:00Z");
@@ -62,5 +63,42 @@ describe("quiet retry selection", () => {
     expect(gate.settle(fresh, false, later)).toBe(false);
     expect(gate.releasable(new Date(later.getTime() + DIGEST_RETRY_MS - 1))).toBeNull();
     expect(gate.releasable(new Date(later.getTime() + DIGEST_RETRY_MS))!.keys).toEqual(["fresh-key"]);
+  });
+});
+
+describe("nextQuietStart", () => {
+  // 21:00:30 local.
+  const nine = new Date("2026-11-29T10:00:30Z");
+  const quiet = { ...DEFAULT_QUIET, start: "22:00", end: "07:00" };
+
+  it("is null with quiet hours off, or a window that never starts", () => {
+    expect(nextQuietStart({ ...quiet, enabled: false }, nine)).toBeNull();
+    expect(nextQuietStart({ ...quiet, start: "07:00", end: "07:00" }, nine)).toBeNull();
+    expect(nextQuietStart({ ...quiet, start: "late" }, nine)).toBeNull();
+  });
+
+  it("is now inside quiet hours", () => {
+    const midnight = new Date("2026-11-29T13:00:00Z");
+    expect(nextQuietStart(quiet, midnight)).toBe(midnight.getTime());
+  });
+
+  it("is the next start, to the minute: 21:00 local with a 22:00 start is 60 minutes on", () => {
+    expect(nextQuietStart(quiet, nine)).toBe(Date.parse("2026-11-29T11:00:00Z"));
+    // After the window ends, the start is this evening's.
+    expect(nextQuietStart(quiet, new Date("2026-11-29T21:00:00Z"))).toBe(Date.parse("2026-11-30T11:00:00Z"));
+  });
+
+  it("QuietStore.quietFrom gives it for a held category, null for one that breaks through", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rivet-quiet-from-"));
+    const gate = new QuietStore(dir);
+    try {
+      gate.putSettings(quiet);
+      expect(gate.quietFrom("card", nine)).toBe(Date.parse("2026-11-29T11:00:00Z"));
+      expect(gate.quietFrom("test", nine)).toBeNull();
+      expect(gate.quietFrom("card", nine, "fyi")).toBe(Date.parse("2026-11-29T11:00:00Z"));
+    } finally {
+      gate.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

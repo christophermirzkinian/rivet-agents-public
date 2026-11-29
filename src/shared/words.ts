@@ -159,16 +159,10 @@ export const ALREADY_MERGED = "Already merged; a new answer is a follow-up.";
 export const NO_ANSWERED = "No answered cards in the last 30 days.";
 export const SHOW_DONE = "Show done";
 
-/** A time chip over Answered: `6h`, `24h`; `All` for the whole list. */
-export function answeredChip(hours: number | null): string {
-  return hours === null ? "All" : `${hours}h`;
-}
-
-/** Answered when a chip and Show done leave no rows: none answered in the chip's hours, or each one there done. */
-export function noAnsweredIn(hours: number | null, done: number): string {
-  const span = hours === null ? "the last 30 days" : `the last ${hours} hours`;
-  if (!done) return hours === null ? NO_ANSWERED : `No answered cards in ${span}.`;
-  return done === 1 ? `The one card answered in ${span} is done.` : `All ${done} cards answered in ${span} are done.`;
+/** Answered when Show done leaves no rows: none answered in the last 30 days, or each one there done. */
+export function noAnsweredIn(done: number): string {
+  if (!done) return NO_ANSWERED;
+  return done === 1 ? "The one card answered in the last 30 days is done." : `All ${done} cards answered in the last 30 days are done.`;
 }
 
 /** The band on a reopened card: `Reopened by you at 6:10pm. Your answer was Yes.` */

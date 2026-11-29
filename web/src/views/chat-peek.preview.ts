@@ -1,14 +1,17 @@
 // Dev-only preview of a map row's chat sheet (web/preview/chat-peek.html). A render script may pass a chat's masked
 // screen reads as `__PEEK__` (each read as the server would serve it); without it a small made-up screen shows. Each
 // poll serves the next read, so the screen updates as it would. ?before=1 shows the same reads in the worker sheet's
-// raw log instead. Nothing imports this from the app, so the production build leaves it out.
+// raw log instead. ?pr=1 drops the ask and its cards, so the ticket is filled from its PR's body alone. Nothing imports
+// this from the app, so the production build leaves it out.
 import { logFeed } from "../../../src/shared/log-feed.js";
 import { screenView } from "../../../src/shared/screen-view.js";
 import "../styles.css";
 
 import type { Ask } from "../../../src/shared/asks.js";
 import type { BoardResponse } from "../../../src/shared/board.js";
+import type { OpsResponse, PullRequest } from "../../../src/shared/ops.js";
 import type { WorkersResponse } from "../../../src/shared/workers.js";
+import { opsData } from "../ops-data.js";
 import { app } from "../state.js";
 import { mountShell } from "./shell.js";
 import { openWorkerSheet } from "./worker-sheet.js";
@@ -31,7 +34,8 @@ const fake: PeekPreview = {
   ],
 };
 const data = (globalThis as { __PEEK__?: PeekPreview }).__PEEK__ ?? fake;
-const worker = { id: "w1", name: "Nina", repo: R, chat: data.chat, state: "working", doing: data.doing, lastOutputAt: now.getTime() - 20_000 };
+const worker = { id: "w1", name: "Nina", repo: R, chat: data.chat, branch: data.chat, state: "working", doing: data.doing, lastOutputAt: now.getTime() - 20_000 };
+const fromPr = !!new URLSearchParams(location.search).get("pr");
 
 // The ticket: a made-up ask, its plan card answered with two drawn stills, and an open card with one.
 const sha = (n: string) => n.repeat(64);
@@ -78,11 +82,33 @@ const answeredCards = [
   },
   { card: after, reply: { id: "rp-2", itemId: after.id, itemTitle: after.title, decision: "approve", rev: "r2", at: ago(20), handled: true, item: { id: after.id, title: after.title, kind: "decision" } } },
 ];
+// Its PR, in its second review round, with a body the bridge read: a problem, a plan and one still.
+const pr = {
+  repo: R,
+  number: 8501,
+  title: "Multi crash: callouts move off the race into the top band",
+  url: `https://github.com/${R}/pull/8501`,
+  draft: false,
+  author: "sam",
+  labels: [],
+  headAt: ago(12),
+  updatedAt: ago(12),
+  branch: data.chat,
+  checks: { state: "pending", passed: 9, failed: 0, pending: 3, failing: [] },
+  ticket: {
+    problem: "The callouts sat on the race, so at 320px they covered the cars for a second each.",
+    plan: { lead: "The callouts move into the top band, over the score.", points: ["The band holds two; older ones fade.", "Cars keep the full track on a small screen."] },
+    images: [png("d")],
+    rounds: 2,
+    visual: true,
+  },
+} as PullRequest;
 /** A made-up phone screen per still, drawn as SVG: no real screen, so nothing private. */
 const STILL_ART: Record<string, string> = {
   a: `<rect x="20" y="40" width="260" height="22" rx="6" fill="#34314f"/><rect x="20" y="300" width="120" height="40" rx="8" fill="#ffc53d"/><rect x="160" y="320" width="120" height="40" rx="8" fill="#ffc53d"/>`,
   b: `<rect x="20" y="40" width="260" height="60" rx="8" fill="#ffc53d"/><rect x="20" y="40" width="260" height="22" rx="6" fill="#34314f"/>`,
   c: `<rect x="20" y="40" width="260" height="60" rx="8" fill="#5fe0c0"/><rect x="20" y="40" width="260" height="22" rx="6" fill="#34314f"/>`,
+  d: `<rect x="20" y="40" width="260" height="60" rx="8" fill="#7fa8ff"/><rect x="20" y="40" width="260" height="22" rx="6" fill="#34314f"/>`,
 };
 const still = (key: string) =>
   `data:image/svg+xml;utf8,${encodeURIComponent(
@@ -107,9 +133,10 @@ window.fetch = async (input) => {
   const path = url.pathname;
   if (path === "/api/board") return json(board);
   if (path === "/api/workers") return json(workers);
-  if (path === "/api/asks") return json({ asks: [ask] });
-  if (path === `/api/asks/${ask.id}`) return json(ask);
-  if (path === "/api/answered") return json({ cards: answeredCards, reopened: [] });
+  if (path === "/api/asks") return json({ asks: fromPr ? [] : [ask] });
+  if (path === `/api/asks/${ask.id}` && !fromPr) return json(ask);
+  if (path === "/api/answered") return json({ cards: fromPr ? [] : answeredCards, reopened: [] });
+  if (path === "/api/tickets") return json({ tickets: [] });
   if (path === "/api/status") return json({ board: { version: 1, updatedAt: ago(0) }, bridge: { connected: true, lastSeenAt: ago(0) } });
   if (path === "/api/logs/subscribe") return json({ leaseUntil: new Date(Date.now() + 60_000).toISOString() });
   if (path === "/api/logs/release") return json({ ok: true });
@@ -125,6 +152,9 @@ app.workers = workers;
 app.workersAt = Date.now();
 app.status = { board: { version: 1, updatedAt: ago(0) }, bridge: { connected: true, lastSeenAt: ago(0) } } as never;
 app.tab = "progress";
+// The PR reading as the bridge pushed it a moment ago; /api/ops is not served, so it is kept as the last good one.
+opsData.ops = { now: ago(0), bridge: { connected: true }, github: { at: ago(0), stale: false, prs: [pr], runs: [], runners: null, queue: null, merged: null } } as unknown as OpsResponse;
+opsData.opsAt = { mono: performance.now(), wall: Date.now() };
 mountShell(document.getElementById("app")!);
 if (new URLSearchParams(location.search).get("before")) {
   openWorkerSheet(worker as never);

@@ -4,6 +4,8 @@ import { MAX_CLAUDE_LIMITS } from "../../shared/ops.js";
 import { BACKLOG_LABEL_MAX, BACKLOG_TITLE_MAX, CLOSE_REASONS, MAX_BACKLOG_BUGS, MAX_BACKLOG_CLOSED, MAX_BACKLOG_LABELS, MAX_BACKLOG_OWNER, MAX_BACKLOG_RECENT } from "../../shared/backlog.js";
 import { isKnownRepo } from "../../shared/repos.js";
 import { BRANCH_PATTERN } from "../../shared/workers.js";
+import { IMAGE_TYPES, MEDIA_SHA_PATTERN } from "../../shared/command.js";
+import { TICKET_LEAD_MAX, TICKET_OUTCOME_MAX, TICKET_POINT_MAX, TICKET_POINTS_MAX, TICKET_PROBLEM_MAX } from "../../shared/ticket.js";
 
 // What the bridge may send about GitHub, the Mac, Claude usage and Fly. Every payload is strict,
 // capped in rows and field lengths, and carries names and numbers only: no paths,
@@ -43,6 +45,21 @@ const checksSchema = z
     failed: count,
     pending: count,
     failing: z.array(z.string().max(120)).max(10),
+  })
+  .strict();
+
+const prTicketSchema = z
+  .object({
+    problem: z.string().max(TICKET_PROBLEM_MAX).optional(),
+    plan: z.object({ lead: z.string().max(TICKET_LEAD_MAX), points: z.array(z.string().max(TICKET_POINT_MAX)).max(TICKET_POINTS_MAX) }).strict().optional(),
+    outcome: z.string().max(TICKET_OUTCOME_MAX).optional(),
+    summary: z.string().max(TICKET_OUTCOME_MAX).optional(),
+    images: z
+      .array(z.object({ sha256: z.string().regex(MEDIA_SHA_PATTERN), type: z.enum(IMAGE_TYPES) }).strict())
+      .max(6)
+      .optional(),
+    rounds: z.number().int().positive().max(1000).optional(),
+    visual: z.literal(true).optional(),
   })
   .strict();
 
@@ -89,7 +106,7 @@ const sourceSchema = z
   .strict();
 
 const mergedSchema = z
-  .object({ repo, number: z.number().int().positive().max(1_000_000_000), title, url: githubUrl, mergedAt: iso, mergeSha: z.string().regex(/^[0-9a-f]{40}$/).optional(), author: login, branch: z.string().regex(BRANCH_PATTERN).optional() })
+  .object({ repo, number: z.number().int().positive().max(1_000_000_000), title, url: githubUrl, mergedAt: iso, mergeSha: z.string().regex(/^[0-9a-f]{40}$/).optional(), author: login, branch: z.string().regex(BRANCH_PATTERN).optional(), ticket: prTicketSchema.optional() })
   .strict();
 
 const closedSchema = z.object({ repo, number: z.number().int().positive().max(1_000_000_000), closedAt: iso }).strict();
@@ -102,6 +119,8 @@ export const githubSnapshotSchema = z
     at: iso,
     prs: z.array(prSchema).max(MAX_PRS),
     prsComplete: z.boolean().optional(),
+    /** Open PRs left out to fit the size (none held), counted; absent when none were. */
+    prsNotShown: z.number().int().positive().max(MAX_PRS).optional(),
     runs: z.array(runSchema).max(MAX_RUNS),
     runners: z
       .object({
@@ -122,7 +141,9 @@ export const githubSnapshotSchema = z
     ciTypicalMin: z.number().int().positive().max(24 * 60).optional(),
     sources: z.object({ prs: sourceSchema, runs: sourceSchema, merged: sourceSchema, runners: sourceSchema, queue: sourceSchema }).strict(),
   })
-  .strict();
+  .strict()
+  // A list with PRs left out is never the whole list: closing and clearing read prsComplete.
+  .refine((snapshot) => snapshot.prsNotShown === undefined || snapshot.prsComplete === false, { message: "prsNotShown needs prsComplete false", path: ["prsNotShown"] });
 
 const backlogIssue = z
   .object({

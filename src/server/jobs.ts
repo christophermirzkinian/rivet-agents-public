@@ -14,6 +14,7 @@ import {
   lastRunTimes,
   MAX_ACTIVE_JOBS,
   MAX_TASK_RUNS_A_DAY,
+  MISSED_RUN_PREFIX,
   nextRunTime,
   limitOther,
   otherPlan,
@@ -186,6 +187,26 @@ export class JobsStore {
     const runColumns = new Set((this.db.prepare("PRAGMA table_info(job_runs)").all() as { name: string }[]).map((column) => column.name));
     if (!runColumns.has("plan_limit")) this.db.exec("ALTER TABLE job_runs ADD COLUMN plan_limit TEXT");
     if (!runColumns.has("look_limit")) this.db.exec("ALTER TABLE job_runs ADD COLUMN look_limit TEXT");
+    // `swept` is set only by the sweep on a run time it found missed: a reported run can't set it by its id. Rows from
+    // before the column are marked by the sweep's own line, in one transaction with the column so none is left unmarked.
+    // The column is read inside that transaction on every open, so a second store opening the same file at once never
+    // adds `swept` twice; a failed rollback (SQLite may have ended the transaction itself) never hides the first error.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const swept = (this.db.prepare("PRAGMA table_info(job_runs)").all() as { name: string }[]).some((column) => column.name === "swept");
+      if (!swept) {
+        this.db.exec("ALTER TABLE job_runs ADD COLUMN swept INTEGER NOT NULL DEFAULT 0");
+        this.db.exec("UPDATE job_runs SET swept = 1 WHERE id LIKE 'missed-%' AND result = 'missed' AND manual = 0 AND line LIKE 'did not run at %'");
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // No transaction left to roll back.
+      }
+      throw error;
+    }
     const cardColumns = new Set((this.db.prepare("PRAGMA table_info(job_cards)").all() as { name: string }[]).map((column) => column.name));
     if (!cardColumns.has("kind")) this.db.exec("ALTER TABLE job_cards ADD COLUMN kind TEXT");
   }
@@ -288,13 +309,14 @@ export class JobsStore {
 
   /**
    * Task runs started today, across every job (a deleted one's too), and look checks' chats. A skipped run
-   * and a run time the sweep found missed (its id `missed-…`) never started; a started run that never reported did.
+   * and a run time the sweep found missed (the row it marks `swept`, never a reported run's id) never started; a started
+   * run that never reported did.
    */
   tasksToday(now: Date): number {
     const today = zoneClock(now).day;
     const since = new Date(now.getTime() - 2 * 86_400_000).toISOString();
     const rows = [
-      ...(this.db.prepare("SELECT at FROM job_runs WHERE kind = 'task' AND result <> 'skipped' AND id NOT LIKE 'missed-%' AND at >= ?").all(since) as { at: string }[]),
+      ...(this.db.prepare("SELECT at FROM job_runs WHERE kind = 'task' AND result <> 'skipped' AND swept = 0 AND at >= ?").all(since) as { at: string }[]),
       ...(this.db.prepare("SELECT at FROM job_looks WHERE at >= ?").all(since) as { at: string }[]),
     ];
     return rows.filter((row) => zoneClock(new Date(row.at)).day === today).length;
@@ -314,10 +336,10 @@ export class JobsStore {
     return true;
   }
 
-  private insertRun(job: Stored, run: { id: string; at: Date; result: RunResult; manual?: boolean; finishedAt?: Date; line?: string; action?: string }): void {
+  private insertRun(job: Stored, run: { id: string; at: Date; result: RunResult; manual?: boolean; finishedAt?: Date; line?: string; action?: string; swept?: boolean }): void {
     this.db
-      .prepare("INSERT INTO job_runs (job_id, id, kind, at, finished_at, result, manual, line, action) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(job.id, run.id, job.spec.kind, run.at.toISOString(), run.finishedAt?.toISOString() ?? null, run.result, run.manual ? 1 : 0, run.line ?? null, run.action ?? null);
+      .prepare("INSERT INTO job_runs (job_id, id, kind, at, finished_at, result, manual, line, action, swept) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(job.id, run.id, job.spec.kind, run.at.toISOString(), run.finishedAt?.toISOString() ?? null, run.result, run.manual ? 1 : 0, run.line ?? null, run.action ?? null, run.swept ? 1 : 0);
   }
 
   /**
@@ -527,7 +549,7 @@ export class JobsStore {
         merge(outcome, this.settle(job, run.id, now));
       }
       if (before.getTime() < Date.parse(job.activeSince)) continue;
-      const id = `missed-${before.getTime()}`;
+      const id = `${MISSED_RUN_PREFIX}${before.getTime()}`;
       if (this.run(job.id, id)) continue;
       const from = before.getTime() - RUN_EARLY_MS;
       const to = newest.getTime() - RUN_EARLY_MS;
@@ -537,7 +559,7 @@ export class JobsStore {
         return Date.parse(run.at) < to && last >= from;
       });
       if (ran) continue;
-      this.insertRun(job, { id, at: before, result: "missed", finishedAt: now, line: `did not run at ${dayTimeWords(before)}: the Mac was asleep or the run never started` });
+      this.insertRun(job, { id, at: before, result: "missed", finishedAt: now, swept: true, line: `did not run at ${dayTimeWords(before)}: the Mac was asleep or the run never started` });
       merge(outcome, this.settle(job, id, now));
     }
     return outcome;

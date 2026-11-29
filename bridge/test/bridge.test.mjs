@@ -7,7 +7,8 @@ import { mock, test } from "node:test";
 import { createCommandFamily } from "../lib/actions/command.mjs";
 import { actionTable } from "../lib/actions/index.mjs";
 import { backoffDelay, createBridge, opsPickupDetail, runLoop, UNAUTHORIZED_MS } from "../lib/bridge.mjs";
-import { releaseForYes } from "../lib/card-holds.mjs";
+import { holdForCard, holdReopened, releaseForYes } from "../lib/card-holds.mjs";
+import { readHolds } from "../lib/holds-file.mjs";
 import { readMergeHolds } from "../lib/merge-holds.mjs";
 import { StateStore } from "../lib/state.mjs";
 import { reply } from "./fixtures.mjs";
@@ -112,6 +113,7 @@ function harness(opts = {}) {
       return new Response("{}", { status: 200 });
     }
     if (url === `${ORIGIN}/api/bridge/events` && opts.events) return opts.events(init);
+    if (url === `${ORIGIN}/api/board` && opts.board) return opts.board();
     throw new Error(`unexpected fetch ${url}`);
   };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rivet-bridge-"));
@@ -132,6 +134,7 @@ function harness(opts = {}) {
     holdWaitMs: 0,
     ...(opts.actions ? { actions: opts.actions } : {}),
     ...(opts.releaseCardHold ? { releaseCardHold: opts.releaseCardHold } : {}),
+    ...(opts.holdReopenedCard ? { holdReopenedCard: opts.holdReopenedCard } : {}),
   });
   return { workerPuts, bridge, lists: () => lists, calls, sent, started, starts, acks, actionAcks, lateAskAcks, reopenAcks, logs, state };
 }
@@ -243,6 +246,11 @@ test("his yes to a version of the card that showed another video or did not name
     / PR #22 is still held: his yes answered another video of card vc-1; the hold waits for his answer on the card as it is now\. PR #23 is still held: the version of card vc-1 he answered did not name it; the hold waits for his answer on the card as it is now\.$/,
   );
   assert.doesNotMatch(h.sent[0].line, /unhold/);
+  // An entry of a write still on its way is not "another video": he answered the card as it is.
+  fs.writeFileSync(file, JSON.stringify([{ ...onB, write: "w-x", pending: true }]));
+  const racing = harness({ releaseCardHold: (/** @type {any} */ r) => releaseForYes(r, { file }) });
+  assert.equal(await racing.bridge.processReply(old), "delivered");
+  assert.match(racing.sent[0].line, / PR #22 is still held: a write to card vc-1 with another video has not landed yet; its hold goes if the write is refused, and otherwise waits for his answer on that video\.$/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -851,6 +859,57 @@ test("a Reopen is the bridge's own sentence, typed into the card's running chat 
   assert.equal(lost.reopenAcks.length, 1);
   assert.equal(lost.reopenAcks[0].delivered, false);
   assert.equal(lost.state.get("reopen-o_4"), undefined);
+});
+
+test("a Reopen of a video card puts back the merge hold the owner's yes released, before anyone is told; the next yes releases it", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rivet-reopen-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "holds.json");
+  const video = "a".repeat(64);
+  const card = { id: "vc-1", pr: 41, media: { kind: "video", after: { sha256: video, type: "video/mp4" } } };
+  const yes = (/** @type {string} */ at) => releaseForYes({ itemId: "vc-1", at, decision: "approve", item: { pr: 41, videoSha: video, passkey: true } }, { file }).released;
+  holdForCard(card, { file, now: new Date("2026-11-27T03:00:00.000Z") });
+  assert.deepEqual(yes("2026-11-27T03:05:00.000Z"), [41]);
+  const reopen = (/** @type {string} */ id, /** @type {string} */ itemId = "vc-1") =>
+    `event: reopen\nid: ${id}\ndata: ${JSON.stringify({ id, itemId, title: "Menu redesign", repo: "example-org/example-repo", at: "2026-11-27T03:10:00.000Z", earlier: { replyId: "r_1", decision: "approve" } })}\n\n`;
+  const holdReopenedCard = (/** @type {string} */ id, /** @type {any} */ c, /** @type {Date} */ at, /** @type {number | undefined} */ version) => holdReopened(id, c, { file, now: at, version });
+  const board = () => new Response(JSON.stringify({ version: 4, board: { needs: [card, { id: "plan-1", ask: "A plan" }] } }), { status: 200 });
+
+  const h = harness({ events: sseResponse([reopen("o_1"), reopen("o_2", "plan-1"), reopen("o_3", "gone-1")]), board, holdReopenedCard });
+  await h.bridge.connectOnce();
+  assert.deepEqual(h.reopenAcks.map((a) => a.delivered), [true, true, true]);
+  assert.deepEqual(readHolds(file).holds.map((x) => [x.pr, x.card, x.since, x.video, x.version]), [[41, "vc-1", "2026-11-27T03:10:00.000Z", video, 4]]);
+  assert.ok(h.logs.some((l) => l.startsWith("reopen-held") && l.includes("41")));
+  // A card that has left the board with no yes of his on record: nothing to hold from, and the log says so.
+  assert.ok(h.logs.some((l) => l.startsWith("reopen-no-hold") && l.includes("gone-1")));
+  // The yes that was taken back does not release it again; the new one does.
+  assert.deepEqual(yes("2026-11-27T03:05:00.000Z"), []);
+  assert.deepEqual(yes("2026-11-27T03:11:00.000Z"), [41]);
+  // The same reopen offered again after that yes (its first delivery failed) holds nothing: the yes came since.
+  const again = harness({ events: sseResponse([reopen("o_1")]), board, holdReopenedCard });
+  await again.bridge.connectOnce();
+  assert.deepEqual(again.reopenAcks.map((a) => a.delivered), [true]);
+  assert.deepEqual(readHolds(file).holds, []);
+
+  // The card has left the board: the PR is held from the yes that was taken back, until the next yes or an unhold by hand.
+  const goneFile = path.join(dir, "gone.json");
+  holdForCard(card, { file: goneFile, now: new Date("2026-11-27T03:00:00.000Z") });
+  releaseForYes({ itemId: "vc-1", at: "2026-11-27T03:05:00.000Z", decision: "approve", item: { pr: 41, videoSha: video, passkey: true } }, { file: goneFile });
+  const gone = harness({ events: sseResponse([reopen("o_5")]), board: () => new Response(JSON.stringify({ version: 5, board: { needs: [] } }), { status: 200 }), holdReopenedCard: (id, c, at, version) => holdReopened(id, c, { file: goneFile, now: at, version }) });
+  await gone.bridge.connectOnce();
+  assert.deepEqual(gone.reopenAcks.map((a) => a.delivered), [true]);
+  assert.deepEqual(readHolds(goneFile).holds.map((x) => [x.pr, x.card, x.since, x.video]), [[41, "vc-1", "2026-11-27T03:10:00.000Z", video]]);
+  assert.ok(gone.logs.some((l) => l.startsWith("reopen-held") && l.includes("gone")));
+
+  // The board cannot be read, or the hold cannot be written: nothing is typed and nothing is acked as delivered.
+  for (const o of [{ board: () => new Response("{}", { status: 503 }), holdReopenedCard }, { board: () => new Response("{}", { status: 200 }), holdReopenedCard }, { board, holdReopenedCard: () => { throw new Error("holds.json is malformed; fix it by hand"); } }]) {
+    const down = harness({ events: sseResponse([reopen("o_9")]), ...o });
+    await down.bridge.connectOnce();
+    assert.deepEqual(down.reopenAcks.map((a) => a.delivered), [false]);
+    assert.equal(down.sent.length, 0);
+    assert.equal(down.state.get("reopen-o_9"), undefined);
+  }
+  assert.deepEqual(readHolds(file).holds, []);
 });
 test("a late question sent again under the same id is acked as delivered and not typed twice", async () => {
   const event = `event: late-ask\nid: l_9\ndata: ${JSON.stringify({ id: "l_9", kind: "ask", key: "a-9", dueAt: "2026-10-24T08:00:00.000Z" })}\n\n`;

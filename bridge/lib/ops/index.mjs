@@ -17,6 +17,8 @@ import { defaultRepo } from "../../../src/shared/repos.ts";
 // failed on a GitHub hiccup (./false-alarm.mjs).
 
 export const OPS_INTERVAL_MS = 60_000;
+import { prImages } from "./pr-ticket.mjs";
+import { readToken } from "../config.mjs";
 export const FLY_INTERVAL_MS = 5 * 60_000;
 const UNAUTHORIZED_MS = 5 * 60_000;
 const HTTP_TIMEOUT_MS = 15_000;
@@ -39,6 +41,37 @@ export function runOpsLoop(deps) {
   const cache = emptyGithubCache();
   const flyCache = emptyFlyCache();
   const patchCache = ancestryCache();
+  // PR stills by URL, and the board token their upload takes (the media store's door), read once from the Keychain.
+  /** @type {Map<string, { sha256: string, type: string, checkedAt?: number } | null>} */
+  const stills = new Map();
+  /** @type {Promise<string | null> | null} */
+  let boardToken = null;
+  const putStill = async (/** @type {string} */ sha256, /** @type {string} */ type, /** @type {Buffer} */ bytes) => {
+    boardToken ??= readToken(deps.exec, "RIVET_BOARD_TOKEN").catch((err) => {
+      boardToken = null;
+      throw err;
+    });
+    const res = await deps.fetch(`${origin}/api/bridge/media/${sha256}`, {
+      redirect: "error",
+      signal: AbortSignal.timeout(60_000),
+      method: "PUT",
+      headers: { authorization: `Bearer ${await boardToken}`, "content-type": type },
+      body: bytes,
+    });
+    await res.body?.cancel().catch(() => {});
+    if (!res.ok) throw new Error(`media upload ${res.status}`);
+  };
+  const stillThere = async (/** @type {string} */ sha256) => {
+    const res = await deps.fetch(`${origin}/api/bridge/media/${sha256}`, {
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+      headers: { authorization: `Bearer ${deps.token}`, range: "bytes=0-0" },
+    });
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 404) return false;
+    if (!res.ok) throw new Error(`media check ${res.status}`);
+    return true;
+  };
   /** The latest Codex rows and when they were read; the codex-usage loop sends them. */
   let codex = { rows: /** @type {Awaited<ReturnType<typeof collectCodex>>} */ ([]), at: 0 };
   const nowMs = () => (deps.now ?? (() => new Date()))().getTime();
@@ -91,6 +124,9 @@ export function runOpsLoop(deps) {
     every("github", OPS_INTERVAL_MS, async () => {
       const snapshot = await collectGithub({ exec: deps.exec, ghBin: deps.ghBin, now: deps.now, cache, log, holdsFile: deps.holdsFile === undefined ? HOLDS_FILE : deps.holdsFile });
       if (deps.falseAlarm) snapshot.runs = await deps.falseAlarm.cycle(snapshot.runs);
+      await prImages([...snapshot.prs, ...(snapshot.merged ?? [])], { exec: deps.exec, ghBin: deps.ghBin, cache: stills, put: putStill, exists: stillThere, log }).catch((/** @type {unknown} */ err) =>
+        log("ops-pr-still-failed", { error: err instanceof Error ? err.message.slice(0, 120) : "error" }),
+      );
       await call("/api/bridge/ops/github", "PUT", snapshot);
     }),
     every("backlog", BACKLOG_INTERVAL_MS, async () => {

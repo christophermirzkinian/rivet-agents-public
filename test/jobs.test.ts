@@ -970,6 +970,67 @@ describe("JobsStore", () => {
     expect(store.tasksToday(new Date(woke.getTime() + 4 * HOUR))).toBe(1);
   });
 
+  it("refuses a reported run in the server's missed-run id form, at start, finish and a chat's report", () => {
+    const missed = `missed-${SAT_7AM.getTime()}`;
+    expect(runReportSchema.safeParse({ run: missed, state: "start" }).success).toBe(false);
+    expect(runReportSchema.safeParse({ run: missed, state: "skipped" }).success).toBe(false);
+    expect(taskReportSchema.safeParse({ run: missed, state: "green", line: "done" }).success).toBe(false);
+    expect(runReportSchema.safeParse({ run: "run-missed-1234", state: "start" }).success).toBe(true);
+  });
+
+  it("counts a started run whose id is in the missed-run form, so no id skips the day's task runs", () => {
+    for (let n = 0; n < MAX_TASK_RUNS_A_DAY + 1; n += 1) store.create(`j-m000000${n}`, task({ name: `task ${n}` }), SAT_7AM);
+    for (let n = 0; n < MAX_TASK_RUNS_A_DAY; n += 1) {
+      expect(store.start(`j-m000000${n}`, { run: `missed-${SAT_7AM.getTime() + n}`, state: "start", usage: 10 }, SAT_7AM)?.go).toBe(true);
+    }
+    expect(store.tasksToday(SAT_7AM)).toBe(MAX_TASK_RUNS_A_DAY);
+    expect(store.start(`j-m000000${MAX_TASK_RUNS_A_DAY}`, { run: `missed-${SAT_7AM.getTime() + 99}`, state: "start", usage: 10 }, SAT_7AM)).toEqual({
+      go: false,
+      note: `${MAX_TASK_RUNS_A_DAY} task runs today already`,
+    });
+  });
+
+  it("marks the sweep's missed rows from before the swept column, and only those, when the store opens", () => {
+    const evening = new Date("2026-10-24T11:00:00.000Z");
+    store.create("j-s0000000", task({ when: { every: "hours", hours: 4, minute: 0 } }), evening);
+    store.create("j-s0000001", task({ name: "other" }), evening);
+    const woke = new Date("2026-10-24T17:01:00.000Z");
+    expect(store.sweep(woke).fresh).toHaveLength(1);
+    expect(store.start("j-s0000001", { run: `missed-${woke.getTime()}`, state: "start", usage: 10 }, woke)?.go).toBe(true);
+    store.close();
+    const db = new DatabaseSync(join(dir, "rivet.sqlite"));
+    try {
+      db.exec("ALTER TABLE job_runs DROP COLUMN swept");
+    } finally {
+      db.close();
+    }
+    store = new JobsStore(dir);
+    expect(store.tasksToday(woke)).toBe(1);
+  });
+
+  it("marks old rows only when it adds the swept column: a reopen, or a second store on the same file, changes none", () => {
+    const evening = new Date("2026-10-24T11:00:00.000Z");
+    store.create("j-s0000002", task(), evening);
+    const woke = new Date("2026-10-24T17:01:00.000Z");
+    expect(store.start("j-s0000002", { run: "run-00000001", state: "start", usage: 10 }, woke)?.go).toBe(true);
+    store.close();
+    // A row in the sweep's old form but not marked: only the one-off backfill may mark it, never a later open.
+    const db = new DatabaseSync(join(dir, "rivet.sqlite"));
+    try {
+      db.prepare("UPDATE job_runs SET id = ?, result = 'missed', line = 'did not run at 4am' WHERE job_id = ?").run(`missed-${woke.getTime()}`, "j-s0000002");
+    } finally {
+      db.close();
+    }
+    store = new JobsStore(dir);
+    const second = new JobsStore(dir);
+    try {
+      expect(second.tasksToday(woke)).toBe(1);
+    } finally {
+      second.close();
+    }
+    expect(store.tasksToday(woke)).toBe(1);
+  });
+
   it("keeps a job being deleted, holding its place and running nothing, and puts it back as it was when the Mac fails", () => {
     for (let n = 0; n < 10; n += 1) store.create(`j-0000000${n}`, check({ name: `job ${n}` }), SAT_7AM);
     store.setState("j-00000001", "paused", SAT_7AM);

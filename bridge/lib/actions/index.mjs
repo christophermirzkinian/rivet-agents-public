@@ -1,3 +1,4 @@
+import { talk } from "../talk/index.mjs";
 import { command } from "./command.mjs";
 import { home } from "./home.mjs";
 import { issue } from "./issue.mjs";
@@ -24,7 +25,7 @@ import { logs } from "./logs.mjs";
  */
 
 /** @type {readonly ActionFamily[]} */
-export const ACTION_FAMILIES = Object.freeze([command, logs, home, issue]);
+export const ACTION_FAMILIES = Object.freeze([command, logs, home, issue, talk]);
 
 const BUILT_IN = new Set(["reply", "reopen", "late-ask"]);
 

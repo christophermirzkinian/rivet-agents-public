@@ -1024,6 +1024,23 @@ describe("thread routes", () => {
     ]);
   });
 
+  it("gives a second card naming an ask by askId to that ask's thread, as strongly as the card the ask keeps", () => {
+    const repo = "example-org/example-repo";
+    const ask = (id: string, extra: Partial<Ask>) => ({ id, ...extra }) as unknown as Ask;
+    const named = { summary: { id: "named", title: "Named", lastAt: iso(0) }, links: threadLinks([ask("a1", { cardId: "card-x" })], []) };
+    const byPr = { summary: { id: "by-pr", title: "By PR", lastAt: iso(60_000) }, links: threadLinks([ask("a2", { prs: [335] })], []) };
+    expect(named.links.asks).toEqual(["a1"]);
+    const answer = (id: string, rev: string, extra: Record<string, unknown> = {}) => ({ itemId: id, rev, item: { id, title: id, kind: "approval", ...extra } }) as Pick<Reply, "itemId" | "rev" | "item">;
+    // Card y follows ask a1 though the ask keeps card x; it is on the newer thread's PR too, and still the named thread's.
+    const cards = [{ id: "card-y", rev: "r2", repo, askId: "a1", pr: 335 }];
+    expect(cardThreads([named, byPr], cards, () => [answer("card-y", "r1", { askId: "a1", pr: 335 })])).toEqual([{ card: "card-y", thread: "named", title: "Named", round: 2 }]);
+    // Without its askId it is the PR's thread's, as before.
+    expect(cardThreads([named, byPr], [{ id: "card-y", rev: "r2", repo, pr: 335 }], () => []).map((link) => link.thread)).toEqual(["by-pr"]);
+    // The thread's Your OK finds it too.
+    const live = { openPrs: new Set<string>(), merged: new Map(), chats: new Set<string>(), cards: [{ id: "card-y", repo, askId: "a1" }] };
+    expect(statusFacts(ask("a1", { cardId: "card-x" }), [], live).card).toEqual({ id: "card-y" });
+  });
+
   it("links the cards every ask in a thread names, not just the newest ask's", () => {
     const ask = (id: string, extra: Partial<Ask>) => ({ id, ...extra }) as unknown as Ask;
     const links = threadLinks([ask("newer", { cardId: "card-x", prs: [335] }), ask("older", { cardId: "card-w", chat: "build-pace" })], []);

@@ -74,7 +74,7 @@ export interface LiveState {
   /** prKey of every PR GitHub lists as open. */
   openPrs: ReadonlySet<string>;
   merged: ReadonlyMap<string, MergedPr>;
-  cards: readonly { id?: string; repo: string; pr?: number; chat?: string }[];
+  cards: readonly { id?: string; askId?: string; repo: string; pr?: number; chat?: string }[];
   /** `<repo>\n<chat>`, lower case, of every open chat. */
   chats: ReadonlySet<string>;
 }
@@ -84,7 +84,7 @@ export const NO_LIVE_STATE: LiveState = { openPrs: new Set(), merged: new Map(),
 export function liveState(input: {
   openPrs: readonly { repo: string; number: number }[];
   merged: readonly MergedPr[];
-  cards: readonly { id?: string; repo?: string; pr?: number; chat?: string }[];
+  cards: readonly { id?: string; askId?: string; repo?: string; pr?: number; chat?: string }[];
   chats: readonly { repo: string; chat: string }[];
 }): LiveState {
   return {
@@ -132,10 +132,17 @@ function mentions(said: Mentions): { refs: PrRef[]; namesChat: (chat: string) =>
   return { refs: said.refs, namesChat: (chat) => idLike(chat) && said.words.has(chat.toLowerCase()) };
 }
 
-export type CardItem = { id?: string; repo?: string; pr?: number; chat?: string };
+/** A card as ownership sees it: its id, the ask it names (`askId`), its PR and its chat. */
+export type CardItem = { id?: string; askId?: string; repo?: string; pr?: number; chat?: string };
 
-/** What a thread links cards by: its ask's card, its PRs and its chats, and what its messages name (`said`). */
+/**
+ * What a thread links cards by: its asks (a card naming one by `askId`), its ask's card, its PRs and its chats, and
+ * what its messages name (`said`).
+ */
 export interface ThreadLinks {
+  asks?: string[];
+  /** A card filed in another conversation (2026-10-09), a say card too: naming one of `asks` makes it none of this thread's. */
+  filedElsewhere?: (card: string) => boolean;
   ids: string[];
   prs: { repo: string; number: number }[];
   chats: { repo: string; chat: string }[];
@@ -155,6 +162,7 @@ export function threadLinks(asks: readonly Ask[], stored: readonly StoredStep[],
     for (const chat of threadChats(undefined, stored)) chats.set(chatKey(chat.repo, chat.chat), chat);
   }
   return {
+    asks: asks.map((ask) => ask.id),
     ids: [...new Set(asks.flatMap((ask) => (ask.cardId !== undefined ? [ask.cardId] : [])))],
     prs: [...prs.values()],
     chats: [...chats.values()],
@@ -163,9 +171,9 @@ export function threadLinks(asks: readonly Ask[], stored: readonly StoredStep[],
 }
 
 /**
- * How strongly a card (or the card an answer was for) is the thread's: 5 its ask names it, 4 one of its PRs, 3 one of
- * its chats, 2 a PR its messages name, 1 a chat its messages name, 0 not. A thread that only mentions a PR or chat never
- * outranks one whose ask or Rivet's steps link it.
+ * How strongly a card (or the card an answer was for) is the thread's: 5 its ask names it or it names one of its asks
+ * (`askId`, unless it is filed in another conversation), 4 one of its PRs, 3 one of its chats, 2 a PR its messages name, 1 a chat its messages name, 0 not. A thread
+ * that only mentions a PR or chat never outranks one whose ask or Rivet's steps link it.
  */
 function cardMatch(links: ThreadLinks): (item: CardItem) => number {
   const keys = new Set(links.prs.map((pr) => prKey(pr.repo, pr.number)));
@@ -173,6 +181,7 @@ function cardMatch(links: ThreadLinks): (item: CardItem) => number {
   const { refs, namesChat } = mentions(links.said ?? NO_MENTIONS);
   return (item) => {
     if (item.id !== undefined && links.ids.includes(item.id)) return 5;
+    if (item.askId !== undefined && links.asks?.includes(item.askId) && !(item.id !== undefined && links.filedElsewhere?.(item.id))) return 5;
     if (item.pr !== undefined && keys.has(prKey(item.repo ?? NO_REPO, item.pr))) return 4;
     if (item.chat !== undefined && chatKeys.has(chatKey(item.repo ?? NO_REPO, item.chat))) return 3;
     if (item.pr !== undefined && refs.some((ref) => namesPr(ref, { repo: item.repo ?? NO_REPO, number: item.pr! }))) return 2;

@@ -1,0 +1,256 @@
+/* The Opus build of Talk: a pill over the foot of Chat, and a sheet over Chat when open. Big type, plain panels. */
+.talk-open {
+  position: fixed;
+  right: 14px;
+  bottom: calc(env(safe-area-inset-bottom) + 84px);
+  z-index: 40;
+  min-height: var(--tap-big);
+  padding: 0 22px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #1a1400;
+  font: 700 var(--fs-xl) / 1 var(--font);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.talk-pane {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: calc(env(safe-area-inset-top) + 10px) 14px calc(env(safe-area-inset-bottom) + 12px);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+}
+
+.talk-pane[hidden],
+.talk-open[hidden],
+.talk-pane [hidden] {
+  display: none !important;
+}
+
+.talk-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.talk-title {
+  flex: 1;
+  margin: 0;
+  font-size: calc(22px * var(--text-scale));
+  font-weight: 800;
+}
+
+.talk-chip {
+  min-height: var(--tap);
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font: 600 var(--fs-l) / 1 var(--font);
+}
+
+.talk-voices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.talk-voice {
+  min-height: var(--tap);
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  font: 500 var(--fs-l) / 1.2 var(--font);
+}
+
+.talk-voice[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #1a1400;
+  font-weight: 700;
+}
+
+.talk-lines {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.talk-line {
+  max-width: 86%;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  font-size: calc(18px * var(--text-scale));
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.talk-you {
+  align-self: flex-end;
+  background: #3a3560;
+}
+
+.talk-rivet {
+  align-self: flex-start;
+  background: var(--panel);
+}
+
+.talk-streaming::after {
+  content: " …";
+  color: var(--accent);
+  font-weight: 800;
+  font-size: 1.25em;
+}
+
+.talk-unsent {
+  opacity: 0.6;
+}
+
+.talk-offline {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--no) 22%, var(--panel));
+  font-size: var(--fs-xl);
+  font-weight: 600;
+}
+
+.talk-card {
+  padding: 14px;
+  border-radius: var(--radius);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.talk-card-title {
+  margin: 0 0 6px;
+  font-size: calc(19px * var(--text-scale));
+  font-weight: 700;
+}
+
+.talk-card-points {
+  margin: 0 0 12px;
+  padding-left: 20px;
+  font-size: var(--fs-xl);
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.talk-card-buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.talk-card-buttons button,
+.talk-send,
+.talk-call,
+.talk-wrap,
+.talk-end {
+  flex: 1;
+  min-height: var(--tap-big);
+  border: 0;
+  border-radius: 14px;
+  font: 700 var(--fs-xl) / 1 var(--font);
+}
+
+.talk-card-ask,
+.talk-call {
+  background: var(--accent);
+  color: #1a1400;
+}
+
+.talk-card-not-now,
+.talk-wrap,
+.talk-send {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+
+.talk-card-buttons .talk-card-not-now {
+  background: #3a3560;
+}
+
+.talk-send {
+  flex: 0 0 auto;
+  padding: 0 18px;
+}
+
+.talk-card-state {
+  margin: 0;
+  color: var(--dim);
+  font-size: var(--fs-l);
+}
+
+.talk-actions,
+.talk-foot {
+  display: flex;
+  gap: 8px;
+}
+
+.talk-input {
+  flex: 1;
+  min-height: var(--tap-big);
+  max-height: 120px;
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--text);
+  font: 400 calc(17px * var(--text-scale)) / 1.35 var(--font);
+  resize: none;
+}
+
+.talk-callbar {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.talk-call-status {
+  margin: 0;
+  text-align: center;
+  font-size: calc(24px * var(--text-scale));
+  font-weight: 800;
+  color: var(--mint);
+}
+
+.talk-pane[data-call="speaking"] .talk-call-status {
+  color: var(--accent);
+}
+
+.talk-pane[data-call="sending"] .talk-call-status {
+  color: var(--muted);
+}
+
+.talk-end {
+  min-height: 56px;
+  background: var(--no);
+  color: #fff;
+}
+
+.talk-in-call .talk-actions {
+  display: none;
+}
+
+.talk-muted {
+  margin: 0;
+  color: var(--dim);
+  font-size: var(--fs-l);
+}

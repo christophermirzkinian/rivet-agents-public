@@ -66,7 +66,7 @@ function job(id: string, extra: Partial<BridgeSchedule> = {}): BridgeSchedule {
 
 const github = (at: number, extra: Partial<GithubSnapshot> = {}): GithubSnapshot =>
   ({ at: iso(at), prs: [{ number: 1 }], runs: [], runners: null, queue: null, merged: null, closed: null, ...extra }) as unknown as GithubSnapshot;
-const fly = (at: number, apps: string[] = ["rivet"]): FlySnapshot => ({ at: iso(at), apps: apps.map((app) => ({ app })), source: null }) as unknown as FlySnapshot;
+const fly = (at: number, apps: string[] = ["rivet"]): FlySnapshot => ({ at: iso(at), apps: apps.map((app) => ({ app, releases: [] })), source: null }) as unknown as FlySnapshot;
 const backlog = (at: number, repos: string[] = ["a/b"]): StoredBacklog => ({ at: iso(at), repos: repos.map((repo) => ({ repo, at: iso(at) })) }) as unknown as StoredBacklog;
 const limit = (percent: number, kind = "weekly_all"): ClaudeLimit => ({ kind, label: "Week", percent, severity: "normal", resetsAt: null, active: true });
 const usage = (at: number, limits: ClaudeLimit[] = [limit(40)]): ClaudeUsageSnapshot => ({ at: iso(at), limits });

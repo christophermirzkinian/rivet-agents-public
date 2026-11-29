@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest";
 import { answeredAsk, answeredDone, answeredShown, cardFromReply, DONE_ASK_STAGES, prKey, type AnsweredCard, type DoneFacts } from "../src/shared/answered.js";
 import type { Ask } from "../src/shared/asks.js";
 import type { Reply, ServedNeed } from "../src/shared/board.js";
-import { answeredChip, askDone, NO_ANSWERED, noAnsweredIn, youSaidCalledOff, youSaidUnderWay } from "../src/shared/words.js";
+import { askDone, NO_ANSWERED, noAnsweredIn, youSaidCalledOff, youSaidUnderWay } from "../src/shared/words.js";
 
-// Show done on Cards › Answered: which answered cards are finished, and what a chip keeps.
+// Show done on Cards › Answered: which answered cards are finished, and what Show done keeps.
 
 const NOW = Date.parse("2026-10-26T08:00:00.000Z");
 const NONE: DoneFacts = { merged: new Set(), finishedCards: new Set() };
@@ -56,36 +56,29 @@ describe("answeredDone", () => {
 
 describe("answeredShown", () => {
   const list = [entry("new", {}, {}, 1), { ...entry("done", {}, {}, 5), done: true as const }, entry("day", {}, {}, 20), entry("two", {}, {}, 30), entry("old", {}, {}, 72)];
-  const ids = (window: Parameters<typeof answeredShown>[1], done: boolean) => answeredShown(list, window, done, NOW).map((one) => one.card.id);
+  const ids = (done: boolean) => answeredShown(list, done).map((one) => one.card.id);
 
-  it("keeps the answers inside the chip's hours, All every one", () => {
-    expect(ids(6, true)).toEqual(["new", "done"]);
-    expect(ids(24, true)).toEqual(["new", "done", "day"]);
-    expect(ids(48, true)).toEqual(["new", "done", "day", "two"]);
-    expect(ids(null, true)).toEqual(["new", "done", "day", "two", "old"]);
+  it("keeps every answer the list holds with Show done on", () => {
+    expect(ids(true)).toEqual(["new", "done", "day", "two", "old"]);
   });
 
   it("drops the finished ones while Show done is off", () => {
-    expect(ids(6, false)).toEqual(["new"]);
-    expect(ids(null, false)).toEqual(["new", "day", "two", "old"]);
+    expect(ids(false)).toEqual(["new", "day", "two", "old"]);
   });
 
-  it("keeps a card whose ask is under way whatever the chip, until its ask closes", () => {
+  it("keeps a card whose ask is under way, however old, until its ask closes", () => {
     const ask = { id: "a-1", stage: "building" as const, stageAt: "2026-10-26T07:00:00.000Z" };
     const building: AnsweredCard = { ...entry("building", {}, {}, 72), ask: { state: "underWay", ...ask } };
-    const closed: AnsweredCard = { ...entry("closed", {}, {}, 72), ask: { state: "done", ...ask, stage: "shipped" } };
-    expect(answeredShown([...list, building, closed], 24, true, NOW).map((one) => one.card.id)).toEqual(["new", "done", "day", "building"]);
-    expect(answeredShown([building], 6, false, NOW)).toEqual([building]);
+    expect(answeredShown([building], false)).toEqual([building]);
   });
 });
 
 describe("Answered words", () => {
-  it("labels the chips 6h to All, and says why no row is left", () => {
-    expect([6, 12, 24, 48, null].map(answeredChip)).toEqual(["6h", "12h", "24h", "48h", "All"]);
-    expect(noAnsweredIn(null, 0)).toBe(NO_ANSWERED);
-    expect(noAnsweredIn(24, 0)).toBe("No answered cards in the last 24 hours.");
-    expect(noAnsweredIn(6, 1)).toBe("The one card answered in the last 6 hours is done.");
-    expect(noAnsweredIn(null, 3)).toBe("All 3 cards answered in the last 30 days are done.");
+  it("says why no row is left, over the last 30 days", () => {
+    expect(noAnsweredIn(0)).toBe(NO_ANSWERED);
+    expect(NO_ANSWERED).toBe("No answered cards in the last 30 days.");
+    expect(noAnsweredIn(1)).toBe("The one card answered in the last 30 days is done.");
+    expect(noAnsweredIn(3)).toBe("All 3 cards answered in the last 30 days are done.");
   });
 
   it("says an answered card under way, done and called off", () => {

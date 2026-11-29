@@ -25,6 +25,7 @@ import type { AuditEntry } from "../../shared/command.js";
 import { doneCardPoster, doneItems } from "../asks/done-card.js";
 import { decodeSegment, hasBearer, HttpError, json, readJson, requireBearer } from "../httputil.js";
 import { ASK_DONE_MEDIA, parseRedacted } from "../redact.js";
+import { askProject } from "../short-titles.js";
 import type { Store } from "../store.js";
 import type { Router } from "./router.js";
 import { APP_NAME } from "../../shared/names.js";
@@ -60,7 +61,8 @@ export function register(router: Router): void {
     const last = asks.at(-1);
     // The app's list wears short titles; the CLI's pages through every ask do not, so they queue none.
     const at = now();
-    const rows = all ? asks.map(listRow) : asks.map((ask) => ({ ...listRow(ask), short: titles.of(ask.words, undefined, at) }));
+    const pins = all ? new Map() : store.boxPins();
+    const rows = all ? asks.map(listRow) : asks.map((ask) => ({ ...listRow(ask), short: titles.of(ask.words, undefined, at, askProject(ask, pins)) }));
     const body: AsksResponse = { asks: rows, ...(all && last && asks.length === limit ? { next: `${last.createdAt},${last.id}` } : {}) };
     json(response, 200, body);
   });

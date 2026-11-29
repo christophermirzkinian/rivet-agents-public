@@ -849,7 +849,7 @@ test("three stale versions in a row fail and leave the board file alone", async 
   b.done();
 });
 
-test("--if-match and --replace push the file as it is, with no read and no merge", async () => {
+test("--if-match and --replace push the file as it is, with no merge: the read is only for a video card the server holds", async () => {
   const b = boardFile({ needs: [need("mine")] });
   const text = fs.readFileSync(b.file, "utf8");
   serve(40, { needs: [need("theirs")] });
@@ -858,7 +858,10 @@ test("--if-match and --replace push the file as it is, with no read and no merge
   assert.equal(pinned.code, 0, pinned.stderr);
   assert.deepEqual(
     boardCalls(from).map((c) => [c.method, c.ifMatch, c.body]),
-    [["PUT", "40", text]],
+    [
+      ["GET", undefined, ""],
+      ["PUT", "40", text],
+    ],
   );
   serve(50, { needs: [need("theirs")] });
   from = seen.length;
@@ -867,7 +870,10 @@ test("--if-match and --replace push the file as it is, with no read and no merge
   assert.equal(replaced.stdout, "version 51\n");
   assert.deepEqual(
     boardCalls(from).map((c) => [c.method, c.ifMatch, c.body]),
-    [["PUT", undefined, text]],
+    [
+      ["GET", undefined, ""],
+      ["PUT", undefined, text],
+    ],
   );
   assert.equal(fs.readFileSync(b.file, "utf8"), text);
   const both = await run([b.file, "--replace", "--if-match", "1"]);

@@ -2,7 +2,7 @@ import { DECISION, GOT_IT } from "../../shared/answers.js";
 import { doneCardText, MAX_DONE_ITEM, MAX_DONE_ITEMS, type Ask } from "../../shared/asks.js";
 import { ID_PATTERN, type Media } from "../../shared/board.js";
 import type { RouteDeps } from "../routes/router.js";
-import type { ShortTitles } from "../short-titles.js";
+import { askProject, type ShortTitles } from "../short-titles.js";
 import type { Store } from "../store.js";
 
 // The card an ask's move into done posts: one Got it, no push, no PR, once per ask. It reads on its own: what was
@@ -20,7 +20,7 @@ export interface DoneDetails {
 export type AskDone = (before: Ask, after: Ask, details?: string | DoneDetails) => void;
 
 export interface DoneCardDeps {
-  store: Pick<Store, "answeredCards">;
+  store: Pick<Store, "answeredCards" | "boxPins">;
   addUpdate: RouteDeps["addUpdate"];
   titles: Pick<ShortTitles, "of">;
   logger: Pick<Console, "error">;
@@ -34,7 +34,7 @@ export function doneCardPoster({ store, addUpdate, titles, logger, now }: DoneCa
     try {
       // An answered card has left the board, so its answer is what says it was posted.
       if (store.answeredCards([id]).size) return;
-      const card = doneCard(after, titles.of(after.words, undefined, now()), details);
+      const card = doneCard(after, titles.of(after.words, undefined, now(), askProject(after, store.boxPins())), details);
       let added = addUpdate(card, { progress: true, silent: true });
       // A still or clip the board refuses (never uploaded, say) must not cost the owner the card: it goes without it.
       if (added.status !== 200 && added.status !== 409 && card.media !== undefined) {

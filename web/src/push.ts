@@ -323,6 +323,85 @@ export async function workerRefresh(
     typeof data.chat === "string" ? (await refreshChat()) && openChat() === data.chat : await refreshBoard();
   if (!shown || typeof data.id !== "string" || document.visibilityState !== "visible" || (covered() && !onTopShows(data))) return;
   navigator.serviceWorker?.controller?.postMessage({ type: "refresh-ack", id: data.id });
+  // An acked card push is held back on Android, and kept to ring later (sw-logic.js rivetHeld): it rings in 5 minutes
+  // if still unanswered, or sooner when the page goes hidden. On WebKit it already showed, and the worker holds nothing.
+  if (typeof data.card === "string") holdTimer(data.card);
+}
+
+/** How long a held card waits on screen before it rings anyway (sw-logic.js HELD_WAIT_MS). */
+export const HELD_WAIT_MS = 5 * 60_000;
+/** The page's timers for cards the worker holds, by card. */
+const heldTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** The cards waiting on the owner with their revs, as the board last read; main.ts sets it. */
+let readWaiting: () => readonly { id: string; rev: string }[] = () => [];
+/**
+ * Reads the board from the server again, true once it did. A held card rings only off a board read just now, so one
+ * answered on another device since the last poll, or while the polls failed, never rings.
+ */
+let readBoard: () => Promise<boolean> = async () => true;
+
+export function heldWaiting(read: () => readonly { id: string; rev: string }[], board?: () => Promise<boolean>): void {
+  readWaiting = read;
+  if (board) readBoard = board;
+}
+
+function holdTimer(card: string): void {
+  const earlier = heldTimers.get(card);
+  if (earlier) clearTimeout(earlier);
+  const timer = setTimeout(() => {
+    void readBoard()
+      .catch(() => false)
+      .then((read) => {
+        // A newer push for the card restarted its timer meanwhile: that one rings it.
+        if (heldTimers.get(card) !== timer) return;
+        heldTimers.delete(card);
+        // No board from the server: it waits another round rather than ring off an old one.
+        if (read) syncHeld([card]);
+        else holdTimer(card);
+      });
+  }, HELD_WAIT_MS);
+  heldTimers.set(card, timer);
+  holdsStarted++;
+}
+/** Timers started, so a read that lands late knows whether a card was held since it began. */
+let holdsStarted = 0;
+
+/**
+ * As the page goes hidden: every held card still waiting rings now, once the board is read again. A read that lands
+ * with the page back on screen, after a card was held again since, rings only the cards held before it went hidden
+ * and not held again (a page loaded since holds none of its own, so it rings them all); a read that fails starts
+ * their 5 minutes again.
+ */
+export function ringHeldNow(): void {
+  const cards = [...heldTimers.keys()];
+  const started = holdsStarted;
+  for (const timer of heldTimers.values()) clearTimeout(timer);
+  heldTimers.clear();
+  void readBoard()
+    .catch(() => false)
+    .then((read) => {
+      const due = cards.filter((card) => !heldTimers.has(card));
+      if (!read) for (const card of due) holdTimer(card);
+      else if (document.visibilityState === "hidden" || holdsStarted === started) syncHeld("all");
+      else syncHeld(due);
+    });
+}
+
+/**
+ * Tells the worker which cards still wait at which rev, so a held card answered here or on another device, or changed,
+ * is dropped unrung; `ring` names the held cards due to ring now ("all" as the page goes hidden). A held ring follows
+ * the app's push switch: with pushes turned off on this device, or notifications not allowed, nothing rings.
+ */
+export function syncHeld(ring: readonly string[] | "all" = []): void {
+  const worker = navigator.serviceWorker?.controller;
+  if (ring === "all") {
+    for (const timer of heldTimers.values()) clearTimeout(timer);
+    heldTimers.clear();
+  }
+  if (!worker) return;
+  const muted = turnedOff() || typeof Notification === "undefined" || Notification.permission !== "granted";
+  const waiting = readWaiting().map(({ id, rev }) => ({ id, rev }));
+  worker.postMessage({ type: "held", waiting, ring: ring === "all" ? "all" : [...ring], muted });
 }
 
 /**
@@ -376,5 +455,8 @@ export async function closeAnswered(
     }
   } catch {
     // No service worker or no notifications here: nothing is showing to close.
+  } finally {
+    // A card held to ring later goes too, once it no longer waits at its rev.
+    syncHeld();
   }
 }

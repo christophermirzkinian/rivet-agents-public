@@ -32,6 +32,12 @@ self.addEventListener("message", (event) => {
     if (ack) ack();
     return;
   }
+  // The page's cards still waiting, and which held ones are due to ring (null: all, as it goes hidden).
+  if (data && data.type === "held" && Array.isArray(data.waiting)) {
+    const ring = Array.isArray(data.ring) ? data.ring : data.ring === "all" ? null : [];
+    if (self.caches) event.waitUntil(ringHeld(data.waiting, ring, data.muted === true));
+    return;
+  }
   if (!data || data.type !== "viewing" || !event.source) return;
   viewing.set(event.source.id, {
     tab: typeof data.tab === "string" ? data.tab : null,
@@ -65,7 +71,13 @@ self.addEventListener("push", (event) => {
         if (plan.refresh.includes(client.id)) client.postMessage({ type: "refresh", id: id, card: payload.card, chat: typeof payload.conversation === "string" ? payload.conversation : payload.chat });
       }
       const redrawn = acked ? await acked : false;
-      if (redrawn && plan.action === "skip") return;
+      const held = self.rivetHeld;
+      if (redrawn && plan.action === "skip") {
+        // Kept to ring later if he leaves it unanswered (sw-logic.js rivetHeld); with no storage it never rings, as before.
+        if (self.caches && held.holdable(payload, plan.action, self.navigator.userAgent)) await held.holdPush(self.caches, payload, Date.now()).catch(() => undefined);
+        return;
+      }
+      if (self.caches && typeof payload.card === "string") await held.unhold(self.caches, payload.card).catch(() => undefined);
       const maxActions = self.Notification && typeof self.Notification.maxActions === "number" ? self.Notification.maxActions : undefined;
       await self.registration.showNotification(payload.title || "Rivet Agents", self.rivetPush.notificationOptions(payload, redrawn, maxActions));
     })(),
@@ -94,6 +106,17 @@ self.addEventListener("notificationclick", (event) => {
     })(),
   );
 });
+
+// Rings each held card still waiting at its rev that is due, once; drops the rest (sw-logic.js heldPlan).
+async function ringHeld(waiting, ring, muted) {
+  try {
+    const due = await self.rivetHeld.settleHeld(self.caches, waiting, ring, Date.now(), muted);
+    const maxActions = self.Notification && typeof self.Notification.maxActions === "number" ? self.Notification.maxActions : undefined;
+    for (const payload of due) await self.registration.showNotification(payload.title || "Rivet Agents", self.rivetPush.notificationOptions(payload, false, maxActions));
+  } catch {
+    // No storage here: nothing was held.
+  }
+}
 
 // An open window is told which card or tab to show, otherwise a new one opens at the path.
 async function openApp(path) {

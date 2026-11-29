@@ -634,6 +634,8 @@ export interface ReplyItem {
   title: string;
   kind: string;
   ask?: string;
+  /** The ask id the card was posted with (`--ask-id`), when it had one. */
+  askId?: string;
   /** The selected option's detail as shown when the owner answered. */
   choiceDetail?: string;
   steps?: string[];

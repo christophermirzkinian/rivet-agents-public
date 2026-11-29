@@ -1,10 +1,10 @@
 import "./answered.css";
 
-import { ANSWERED_WINDOWS, answeredShown, cardFromReply, DEFAULT_ANSWERED_WINDOW, keptPastWindow, type AnsweredCard, type AnsweredResponse, type AnsweredWindow } from "../../../src/shared/answered.js";
+import { answeredShown, cardFromReply, type AnsweredCard, type AnsweredResponse } from "../../../src/shared/answered.js";
 import type { Decision, Reply, ServedNeed } from "../../../src/shared/board.js";
 import { dayHeading } from "../../../src/shared/when.js";
 import { localDay } from "../day.js";
-import { answeredChip, askDone, CHAT_TOLD, noAnsweredIn, REOPEN, reopenedBand, SEND_AGAIN, SHOW_DONE, YES, youAnswered, youSaidCalledOff, youSaidUnderWay, type ChatTold } from "../../../src/shared/words.js";
+import { askDone, CHAT_TOLD, noAnsweredIn, REOPEN, reopenedBand, SEND_AGAIN, SHOW_DONE, YES, youAnswered, youSaidCalledOff, youSaidUnderWay, type ChatTold } from "../../../src/shared/words.js";
 import * as api from "../api.js";
 import { answerState } from "../answer-state.js";
 import { button, h } from "../dom.js";
@@ -16,8 +16,8 @@ import { flash } from "./toast.js";
 // Cards › Answered:
 // every card he answered in the last 30 days, newest first and grouped by day, each with Reopen; and the band on a
 // reopened card back on the open deck. The list is the server's (GET /api/answered); the phone and the computer read it.
-// Over it, time chips (6h to All, 24h at first) and Show done, off at first, which hides the cards whose work is finished
-// (answeredDone); both stay on the device, and Answered N counts the rows they leave.
+// Over it, Show done, off at first, which hides the cards whose work is finished (answeredDone); it stays on the device,
+// and Answered N counts the rows it leaves.
 
 /** A reopened card's band keeps asking the server how its chat's notice is going this often while it is on its way; a failed read is tried again after as long. */
 const AGAIN_MS = 10_000;
@@ -30,8 +30,6 @@ let readRev = -1;
 let reading = false;
 /** The next read while a chat is being told, so its band turns without another redraw, or after a read failed. */
 let againTimer: ReturnType<typeof setTimeout> | null = null;
-/** The redraw when the oldest row the chip shows passes out of its hours. */
-let expiryTimer: ReturnType<typeof setTimeout> | null = null;
 /**
  * The answer a search hit asked for: its card's row is lit, and scrolled to once. An answer the list does not hold (its
  * card open again, an update's, or older than 30 days) is shown as a row of its own, without Reopen.
@@ -40,10 +38,8 @@ let found: { reply: Reply; scrolled: boolean } | null = null;
 /** Cards whose Reopen, or reopens whose Send again, is on its way. */
 const busy = new Set<string>();
 
-const WINDOW_KEY = "rivet.answered.window";
 const DONE_KEY = "rivet.answered.done";
-/** The chip and Show done as last read or picked; undefined reads them from the device. */
-let windowPicked: AnsweredWindow | undefined;
+/** Show done as last read or picked; undefined reads it from the device. */
 let doneShown: boolean | undefined;
 
 function saved(key: string): string | null {
@@ -62,27 +58,10 @@ function save(key: string, value: string): void {
   }
 }
 
-/** The time chip picked on this device; 24h until one is. */
-export function answeredWindow(): AnsweredWindow {
-  if (windowPicked === undefined) {
-    // By index: the All chip's hours are null, which `find` could not tell from no match.
-    const at = ANSWERED_WINDOWS.findIndex((hours) => String(hours ?? "all") === saved(WINDOW_KEY));
-    windowPicked = at < 0 ? DEFAULT_ANSWERED_WINDOW : ANSWERED_WINDOWS[at]!;
-  }
-  return windowPicked;
-}
-
 /** Whether Show done is on on this device; off until it is turned on. */
 export function showDone(): boolean {
   if (doneShown === undefined) doneShown = saved(DONE_KEY) === "1";
   return doneShown;
-}
-
-function pickWindow(hours: AnsweredWindow): void {
-  windowPicked = hours;
-  found = null;
-  save(WINDOW_KEY, String(hours ?? "all"));
-  changed();
 }
 
 function toggleDone(): void {
@@ -92,9 +71,8 @@ function toggleDone(): void {
   changed();
 }
 
-/** Forgets the chip and Show done as read, so the next read comes from the device (tests). */
+/** Forgets Show done as read, so the next read comes from the device (tests). */
 export function resetAnsweredFilters(): void {
-  windowPicked = undefined;
   doneShown = undefined;
 }
 
@@ -104,8 +82,6 @@ onSessionReset(() => {
   reading = false;
   if (againTimer) clearTimeout(againTimer);
   againTimer = null;
-  if (expiryTimer) clearTimeout(expiryTimer);
-  expiryTimer = null;
   found = null;
   busy.clear();
 });
@@ -150,7 +126,7 @@ async function readAnswered(): Promise<void> {
   }
 }
 
-/** Answered N on the switch: the rows the chip and Show done leave; null until the list has loaded once. Drawing it reads the list when that is due. */
+/** Answered N on the switch: the rows Show done leaves; null until the list has loaded once. Drawing it reads the list when that is due. */
 export function answeredCount(): number | null {
   readIfStale();
   return data ? entries().length : null;
@@ -268,13 +244,9 @@ function row(entry: AnsweredCard, reopens: boolean): HTMLElement {
   );
 }
 
-/** The list's answers the chip and Show done keep, with a search hit's answer in its place by time whatever they keep. */
+/** The list's answers Show done keeps, with a search hit's answer in its place by time whatever it keeps. */
 function entries(): AnsweredCard[] {
-  const now = Date.now();
-  const window = answeredWindow();
-  const cards = answeredShown(data?.cards ?? [], window, showDone(), now);
-  // Done rows too: the empty line counts them.
-  redrawAtExpiry(showDone() ? cards : answeredShown(data?.cards ?? [], window, true, now), window, now);
+  const cards = answeredShown(data?.cards ?? [], showDone());
   const reply = found?.reply;
   if (!reply || cards.some((entry) => entry.reply.id === reply.id)) return cards;
   const at = cards.findIndex((entry) => entry.reply.at < reply.at);
@@ -282,49 +254,23 @@ function entries(): AnsweredCard[] {
   return at < 0 ? [...cards, extra] : [...cards.slice(0, at), extra, ...cards.slice(at)];
 }
 
-/**
- * Redraws once the oldest of the chip's rows is older than its hours, so the list, its count and the empty line drop it
- * unprompted. An under-way row never ages out (`keptPastWindow`), so it sets no timer: an expiry already past would redraw at once, again and again.
- */
-function redrawAtExpiry(cards: readonly AnsweredCard[], window: AnsweredWindow, now: number): void {
-  if (expiryTimer) clearTimeout(expiryTimer);
-  expiryTimer = null;
-  const ageing = cards.filter((entry) => !keptPastWindow(entry));
-  if (window === null || !ageing.length) return;
-  const ends = Math.min(...ageing.map((entry) => Date.parse(entry.reply.at))) + window * 3600_000;
-  expiryTimer = setTimeout(() => ((expiryTimer = null), changed()), Math.max(ends - now + 1, 0));
-}
-
 /** Whether Reopen is offered: on the list's own answers, not on a search hit's answer it does not hold. */
 function reopens(entry: AnsweredCard): boolean {
   return data?.cards.includes(entry) ?? false;
 }
 
-/** The line where no row is left: none answered in the chip's hours, or each one there done while Show done is off. */
+/** The line where no row is left: none answered in the last 30 days, or each one there done while Show done is off. */
 function noneLine(): string {
-  const window = answeredWindow();
-  const done = showDone() ? 0 : answeredShown(data?.cards ?? [], window, true, Date.now()).filter((entry) => entry.done).length;
-  return noAnsweredIn(window, done);
+  const done = showDone() ? 0 : (data?.cards ?? []).filter((entry) => entry.done).length;
+  return noAnsweredIn(done);
 }
 
-/** The time chips and Show done over the list. */
+/** Show done over the list. */
 function filters(): HTMLElement {
-  const picked = answeredWindow();
   const done = showDone();
   return h(
     "div",
     { class: "ans-filters" },
-    h(
-      "div",
-      { class: "ans-chips", attrs: { role: "group", "aria-label": "Answered in the last" } },
-      ...ANSWERED_WINDOWS.map((hours) =>
-        h(
-          "button",
-          { class: `ans-chip${hours === picked ? " on" : ""}`, attrs: { type: "button", "aria-pressed": String(hours === picked), "data-window": String(hours ?? "all"), "data-use": hours === null ? "answered.window.all" : `answered.window.${hours}h` }, on: { click: () => pickWindow(hours) } },
-          answeredChip(hours),
-        ),
-      ),
-    ),
     h(
       "button",
       { class: `ans-done${done ? " on" : ""}`, attrs: { type: "button", role: "switch", "aria-checked": String(done), "data-use": "answered.show-done" }, on: { click: toggleDone } },
@@ -334,7 +280,7 @@ function filters(): HTMLElement {
   );
 }
 
-/** Decide › Answered: the chips and Show done, then the rows they keep, newest first and grouped by local day. */
+/** Decide › Answered: Show done, then the rows they keep, newest first and grouped by local day. */
 export function answeredList(): HTMLElement {
   if (!data) return h("section", { class: "ans", attrs: { "aria-label": "Answered", "aria-busy": "true" } });
   const all = entries();

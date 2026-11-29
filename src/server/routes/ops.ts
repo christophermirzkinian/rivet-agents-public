@@ -1,5 +1,5 @@
 import { HttpError, json, readJson, requireBearer } from "../httputil.js";
-import { FLY_FIELDS, GITHUB_FIELDS, parseRedacted } from "../redact.js";
+import { FLY_FIELDS, GITHUB_FIELDS, GITHUB_MEDIA, parseRedacted } from "../redact.js";
 import * as costs from "./costs.js";
 import {
   ackSchema,
@@ -16,6 +16,7 @@ import { doneCardPoster } from "../asks/done-card.js";
 import { BehavioursStore } from "../behaviours.js";
 import { createOps } from "../ops/service.js";
 import { NEWS_MS } from "../../shared/short-titles.js";
+import { repoTitleProject } from "../../shared/workshops.js";
 import type { Router } from "./router.js";
 
 // Ops: the PR / CI / deploy board, app status, Mac health, Claude usage, the timeline, search history and briefings.
@@ -62,7 +63,7 @@ export function register(router: Router): void {
       ...day,
       events: day.events.map((event) =>
         (event.kind === "merged" || event.kind === "shipped") && event.at !== null && at.getTime() - Date.parse(event.at) <= NEWS_MS
-          ? { ...event, short: titles.of(event.title.replace(/\s*\(#\d+\)\s*$/, ""), undefined, at) }
+          ? { ...event, short: titles.of(event.title.replace(/\s*\(#\d+\)\s*$/, ""), undefined, at, repoTitleProject(event.repo)) }
           : event,
       ),
     }));
@@ -83,7 +84,7 @@ export function register(router: Router): void {
 
   router.on("PUT", "/api/bridge/ops/github", async ({ request, response }) => {
     requireBearer(request, config.bridgeTokenDigest);
-    const parsed = parseRedacted(githubSnapshotSchema, await readJson(request, OPS_MAX_BYTES), undefined, GITHUB_FIELDS);
+    const parsed = parseRedacted(githubSnapshotSchema, await readJson(request, OPS_MAX_BYTES), GITHUB_MEDIA, GITHUB_FIELDS);
     if (!parsed.success) {
       json(response, 400, { error: "invalid github snapshot", issues: parsed.error.issues.slice(0, 20) });
       return;

@@ -294,6 +294,8 @@ export function registerConversations(
     else {
       const card: CardItem & { id: string } = {
         id: reply.itemId,
+        // A card that names its ask belongs to that ask's conversation, though the ask keeps another card.
+        ...(reply.item.askId ? { askId: reply.item.askId } : {}),
         ...(reply.item.repo ? { repo: reply.item.repo } : {}),
         ...(reply.item.pr !== undefined ? { pr: reply.item.pr } : {}),
         // Rivet's chat is no sign of an ask's ownership.
@@ -337,10 +339,10 @@ export function registerConversations(
    * and its answer starts one (the writer is told, so it never happens silently). A private repo's card joins only an
    * app-only conversation, as its answer would.
    */
-  function placeCard(need: Pick<Need, "id" | "repo" | "pr" | "chat" | "replyTo">): { thread: string; via: string } | null {
+  function placeCard(need: Pick<Need, "id" | "askId" | "repo" | "pr" | "chat" | "replyTo">): { thread: string; via: string } | null {
     // Rivet's chat is no sign of an ask's ownership either.
     const chat = need.chat && !MIXED_CHATS.has(need.chat.toLowerCase()) ? need.chat : undefined;
-    const card: CardItem & { id: string } = { id: need.id, ...(need.repo ? { repo: need.repo } : {}), ...(need.pr !== undefined ? { pr: need.pr } : {}), ...(chat ? { chat } : {}) };
+    const card: CardItem & { id: string } = { id: need.id, ...(need.askId ? { askId: need.askId } : {}), ...(need.repo ? { repo: need.repo } : {}), ...(need.pr !== undefined ? { pr: need.pr } : {}), ...(chat ? { chat } : {}) };
     const { owner } = threads.summaries(undefined, card);
     const fits = (id: string | null | undefined) => (id && !ownsNoCard(id) ? id : null);
     const replyTo = typeof need.replyTo === "string" ? need.replyTo : null;

@@ -1118,3 +1118,53 @@ button.desk.is-rivet:focus-visible {
   outline: 3px solid var(--no);
   outline-offset: 3px;
 }
+
+/* Drag a row into its box (a-12): the lifted row follows the finger, its seat dims, and the box or project chip
+   under it wears a dashed gold outline and a soft glow; never a thick coloured edge. */
+.desk-agent {
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+.desk-agent.is-lifted {
+  opacity: 0.35;
+}
+
+/* While a row is lifted the page neither bounces nor pulls down to refresh. */
+html.is-desk-drag,
+html.is-desk-drag body,
+.is-dragging {
+  overscroll-behavior: none;
+  touch-action: none;
+}
+
+.desk-agent.desk-drag-ghost {
+  position: fixed;
+  z-index: 60;
+  margin: 0;
+  padding: 7px 12px;
+  border-radius: 16px;
+  background: var(--panel-2);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  scale: 1.03;
+  transition: scale 0.15s ease-out;
+}
+
+.desk.is-project.is-drop,
+.desk-slot.is-drop::before {
+  outline: 2px dashed var(--accent);
+  outline-offset: 3px;
+  box-shadow: 0 0 22px rgba(255, 197, 61, 0.3);
+}
+
+.desk-slot.is-drop {
+  color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .desk-agent.desk-drag-ghost {
+    scale: none;
+    transition: none;
+  }
+}

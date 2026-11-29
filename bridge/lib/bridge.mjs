@@ -56,8 +56,9 @@ const OVERTAKABLE = new Set(["reply"]);
  * (actions/logs.mjs) and never types into a chat. Queued, a held reply would keep it past its lease. A Home button
  * never types into a chat either, and the page waits only seconds for it: queued behind a held reply it would be
  * dropped late with Home Assistant reachable. The home family keeps its own presses in order (actions/home.mjs).
+ * A talk's line is answered at once and never types into a chat (talk/index.mjs).
  */
-const UNQUEUED = new Set(["logs.subscribe", "logs.unsubscribe", "home-control"]);
+const UNQUEUED = new Set(["logs.subscribe", "logs.unsubscribe", "home-control", "talk.line", "talk.wrap", "talk.end"]);
 /** The events this file handles itself; the rest go to an action family (actions/index.mjs). */
 const BUILT_IN_EVENTS = new Set(["reply", "reopen", "late-ask", "ops-pickup"]);
 /** Chat lines in a row that may pass the same waiting card answer. */
@@ -84,6 +85,7 @@ export function backoffDelay(attempt, random = Math.random) {
  *   prHolds?: (repo: string, pr: number) => Promise<string[]>,
  *   actions?: readonly import("./actions/index.mjs").ActionFamily[],
  *   releaseCardHold?: (reply: Reply) => { released: number[], kept: { pr: number, card: string, why?: string }[] },
+ *   holdReopenedCard?: (id: string, card: unknown, at: Date, version?: number) => { pr: number, added: boolean }[],
  *   onConnected?: () => void,
  * }} BridgeDeps
  */
@@ -457,6 +459,8 @@ export function createBridge(deps) {
                   ? ` PR #${pr} is still held: the version of card ${card} he answered did not name it; the hold waits for his answer on the card as it is now.`
                   : why === "video"
                     ? ` PR #${pr} is still held: his yes answered another video of card ${card}; the hold waits for his answer on the card as it is now.`
+                    : why === "write"
+                      ? ` PR #${pr} is still held: a write to card ${card} with another video has not landed yet; its hold goes if the write is refused, and otherwise waits for his answer on that video.`
                     : ` PR #${pr} is still held: his yes answered an earlier video of card ${card}; the hold waits for his answer on the new one.`;
       } catch (err) {
         log("card-hold-release-failed", { id: reply.id, itemId: reply.itemId, error: short(err) });
@@ -646,6 +650,23 @@ export function createBridge(deps) {
       body = { delivered: true, confirmed: seen.delivery?.confirmed === true };
     } else {
       try {
+        // His yes released the card's merge hold; reopened, that yes no longer stands, so the hold goes back before
+        // anyone is told. A hold that cannot be placed is no delivery: the next connection offers it again.
+        if (deps.holdReopenedCard) {
+          const res = await fetchFn(`${origin}/api/board`, { headers: auth, redirect: "error", signal: AbortSignal.timeout(TIMEOUTS.http) });
+          if (!res.ok) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(`board read for the reopened card's hold: http ${res.status}`);
+          }
+          const doc = /** @type {any} */ (await res.json());
+          if (!Array.isArray(doc?.board?.needs)) throw new Error("board read for the reopened card's hold: no needs list");
+          const need = doc.board.needs.find((/** @type {any} */ n) => n?.id === r.itemId);
+          // A card that has left the board is held from his last yes to it (card-holds.mjs holdReopened).
+          const held = deps.holdReopenedCard(r.itemId, need, new Date(r.at), typeof doc.version === "number" ? doc.version : undefined).filter((h) => h.added).map((h) => h.pr);
+          if (held.length) log("reopen-held", { id, item: r.itemId, prs: held, ...(need ? {} : { card: "gone" }) });
+          // Gone, and no yes of his on record to hold from (or he has answered again since): on the record, not silent.
+          else if (!need) log("reopen-no-hold", { id, item: r.itemId, card: "gone" });
+        }
         const found = routeOf(await listTerminals(), r.chat, r.repo);
         if (!found) {
           nowhere = true;

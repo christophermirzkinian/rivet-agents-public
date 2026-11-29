@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { AsksResponse } from "../src/shared/asks.js";
 import { fallbackTitle, MAX_SHORT_TITLE, shownTitle } from "../src/shared/short-titles.js";
-import { shortHash, ShortTitles } from "../src/server/short-titles.js";
+import { askProject, shortHash, ShortTitles } from "../src/server/short-titles.js";
+import { APP_NAME } from "../src/shared/names.js";
+import { PROJECTS, repoTitleProject, titleProject } from "../src/shared/workshops.js";
 import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, startServer, type TestServer } from "./helpers.js";
 
 // Two long rows, as a board shows them.
@@ -80,6 +82,38 @@ describe("the short-title store", () => {
     titles.of(`${DOING}, now green`, "rivet-short-titles");
     expect(titles.pending(10)).toHaveLength(1);
     titles.close();
+  });
+
+  it("names a row under its project, and names it again when the row moves box", () => {
+    const titles = new ShortTitles(dir);
+    titles.of(DOING, "a1061-signin", new Date(), "Rivet Software");
+    const [row] = titles.pending(10);
+    expect(row!.text).toBe(`Project: Rivet Software\nChat: a1061-signin\n${DOING}`);
+    titles.put(row!.hash, "Rivet Software: sign-in");
+    titles.of(DOING, "a1061-signin", new Date(), "Rivet Agents");
+    expect(titles.pending(10).map((one) => one.text)).toEqual([`Project: Rivet Agents\nChat: a1061-signin\n${DOING}`]);
+    expect(titles.of(DOING, "a1061-signin", new Date(), "Rivet Software")).toBe("Rivet Software: sign-in");
+    titles.close();
+  });
+
+  it("sends a Project line only when the box says something: a pin, a side box, or a repo other than the default", () => {
+    const MS = "example-org/example-repo";
+    const BEAM = "example-org/other-repo";
+    // Names come from the project table, so the test holds whatever a build calls its projects.
+    const AGENTS = titleProject("rivet");
+    expect(AGENTS).toBe(APP_NAME);
+    expect(repoTitleProject(MS)).toBeUndefined();
+    expect(repoTitleProject(MS, "nardi")).toBe(PROJECTS.nardi);
+    expect(repoTitleProject(MS, "rivet")).toBe(AGENTS);
+    expect(repoTitleProject("example-org/other-repo")).toBe(PROJECTS.bakery);
+    expect(repoTitleProject(undefined)).toBeUndefined();
+
+    // An ask's chat is pinned under its worktree's repo, not the repo its PRs land in.
+    const ask = { id: "a-12", repo: BEAM, chat: "gamma-art" } as const;
+    expect(askProject(ask, new Map([[`${MS}\nbeam-art`, "rivet"]]))).toBe(AGENTS);
+    expect(askProject(ask, new Map([[`${MS}\nbeam-art`, "rivet"], [`${BEAM}\nbeam-art`, "toys"]]))).toBe(PROJECTS.toys);
+    expect(askProject({ ...ask, chat: undefined }, new Map([[`${MS}\na1102-drag`, "rivet"]]))).toBe(AGENTS);
+    expect(askProject({ ...ask, repo: undefined }, new Map())).toBeUndefined();
   });
 
   it("keys on the whole of the words, though Haiku reads only their start", () => {

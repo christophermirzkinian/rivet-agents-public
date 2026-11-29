@@ -8,6 +8,7 @@ import type { CardBook } from "../../shared/ops-cards.js";
 import type { HomeSnapshot } from "../../shared/home.js";
 import type { OwnedItem } from "../../shared/ops-owned.js";
 import type { OwnerHold } from "../../shared/owner-holds.js";
+import type { TicketRecord } from "../../shared/ticket.js";
 import type { PickupState } from "./pickup.js";
 import type { PushCategory, PushPayload } from "../push.js";
 import type { LateLog } from "./late.js";
@@ -132,6 +133,8 @@ interface Snapshots {
   pickup: PickupState;
   /** Your own holds, as rivet hold records them: the one source of an Ops hold card (shared/owner-holds.ts). */
   ownerHolds: OwnerHold[];
+  /** The tickets chats set from their briefs, `rivet ticket set` (routes/tickets.ts). */
+  tickets: TicketRecord[];
 }
 
 export class OpsStore {

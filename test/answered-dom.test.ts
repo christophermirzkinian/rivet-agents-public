@@ -156,8 +156,6 @@ beforeEach(() => {
   stubCanvas();
   localStorage.clear();
   localStorage.setItem("rivet.installHint", "dismissed");
-  // The whole list, as before the time chips; the chips' own tests start from a fresh device.
-  localStorage.setItem("rivet.answered.window", "all");
   resetAnsweredFilters();
   const now = Date.now();
   needs = [{ id: "open-1", kind: "approval", title: "Card open-1", ask: "Ask open-1", rev: "open-1-1" }];
@@ -338,13 +336,11 @@ describe("Cards › Answered", () => {
   });
 });
 
-describe("Cards › Answered: time chips and Show done", () => {
-  const chip = (window: string) => document.querySelector<HTMLButtonElement>(`.ans-chip[data-window="${window}"]`)!;
+describe("Cards › Answered: Show done", () => {
   const doneSwitch = () => document.querySelector<HTMLButtonElement>(".ans-done")!;
   const ids = () => rows().map((one) => one.dataset.card);
 
   beforeEach(() => {
-    localStorage.removeItem("rivet.answered.window");
     resetAnsweredFilters();
     const now = Date.now();
     answered = [
@@ -356,25 +352,28 @@ describe("Cards › Answered: time chips and Show done", () => {
     ];
   });
 
-  it("opens on 24h with Show done off, and Answered N counts the rows they leave", async () => {
+  it("opens on the whole list with Show done off, and Answered N counts the rows it leaves", async () => {
     await signIn();
     await toAnswered();
-    expect(chip("24").getAttribute("aria-pressed")).toBe("true");
     expect(doneSwitch().getAttribute("aria-checked")).toBe("false");
-    expect(ids()).toEqual(["pear", "cache"]);
-    expect(seg("done").textContent).toBe(answeredTab(2));
+    expect(ids()).toEqual(["pear", "cache", "maple"]);
+    expect(seg("done").textContent).toBe(answeredTab(3));
   });
 
-  it("a chip keeps the answers inside its hours, All the whole list, and Show done brings the finished ones back", async () => {
+  it("shows no time chips, and an old saved chip still shows the whole list", async () => {
+    localStorage.setItem("rivet.answered.window", "6");
+    resetAnsweredFilters();
     await signIn();
     await toAnswered();
-    chip("6").click();
-    await settle();
-    expect(ids()).toEqual(["pear"]);
-    expect(seg("done").textContent).toBe(answeredTab(1));
-    chip("all").click();
-    await settle();
+    expect(document.querySelector(".ans-chip")).toBeNull();
+    expect(document.querySelector(".ans-chips")).toBeNull();
     expect(ids()).toEqual(["pear", "cache", "maple"]);
+    expect(seg("done").textContent).toBe(answeredTab(3));
+  });
+
+  it("Show done brings the finished ones back", async () => {
+    await signIn();
+    await toAnswered();
     doneSwitch().click();
     await settle();
     expect(doneSwitch().getAttribute("aria-checked")).toBe("true");
@@ -382,74 +381,52 @@ describe("Cards › Answered: time chips and Show done", () => {
     expect(seg("done").textContent).toBe(answeredTab(5));
   });
 
-  it("the chip and Show done are remembered on the device", async () => {
+  it("Show done is remembered on the device", async () => {
     await signIn();
     await toAnswered();
-    chip("48").click();
-    await settle();
     doneSwitch().click();
     await settle();
-    expect(localStorage.getItem("rivet.answered.window")).toBe("48");
     expect(localStorage.getItem("rivet.answered.done")).toBe("1");
     resetAnsweredFilters();
     await signIn();
     await toAnswered();
-    expect(chip("48").getAttribute("aria-pressed")).toBe("true");
-    expect(ids()).toEqual(["banner", "pear", "cache", "banana"]);
+    expect(doneSwitch().getAttribute("aria-checked")).toBe("true");
+    expect(ids()).toEqual(["banner", "pear", "cache", "banana", "maple"]);
   });
 
-  it("picking a chip or Show done lets go of a search hit they would not keep", async () => {
+  it("toggling Show done lets go of a search hit it would not keep", async () => {
     await signIn();
-    showAnswered(answered[4]!.reply);
-    await settle();
-    expect(ids()).toEqual(["pear", "cache", "maple"]);
-    chip("6").click();
-    await settle();
-    expect(ids()).toEqual(["pear"]);
     showAnswered(answered[0]!.reply);
     await settle();
-    expect(ids()).toEqual(["banner", "pear"]);
+    expect(ids()).toEqual(["banner", "pear", "cache", "maple"]);
     doneSwitch().click();
     doneSwitch().click();
     await settle();
-    expect(ids()).toEqual(["pear"]);
-  });
-
-  it("with nothing else changing, a row goes once its answer is older than the chip's hours", async () => {
-    await signIn();
-    await toAnswered();
-    chip("6").click();
-    await settle();
-    expect(ids()).toEqual(["pear"]);
-    const start = Date.now();
-    vi.spyOn(Date, "now").mockImplementation(() => start + 5 * HOUR);
-    await settle(5 * HOUR);
-    expect(ids()).toEqual([]);
-    expect(seg("done").textContent).toBe(answeredTab(0));
+    expect(ids()).toEqual(["pear", "cache", "maple"]);
   });
 
   it("a card whose work finished meanwhile leaves within a minute, though no poll changed", async () => {
     await signIn();
     await toAnswered();
-    expect(ids()).toEqual(["pear", "cache"]);
+    expect(ids()).toEqual(["pear", "cache", "maple"]);
     answered = answered.map((one) => (one.card.id === "pear" ? { ...one, done: true } : one));
     await settle(61_000);
-    expect(ids()).toEqual(["cache"]);
-    expect(seg("done").textContent).toBe(answeredTab(1));
+    expect(ids()).toEqual(["cache", "maple"]);
+    expect(seg("done").textContent).toBe(answeredTab(2));
   });
 
-  it("says why no row is left: none in the chip's hours, or each one there done", async () => {
+  it("says why no row is left: none in the last 30 days, or each one there done", async () => {
     answered = [{ ...entry("banner", Date.now() - 40 * 60_000), done: true }];
     await signIn();
     await toAnswered();
-    chip("6").click();
-    await settle();
-    expect(document.querySelector(".ans-empty")?.textContent).toBe(noAnsweredIn(6, 1));
+    expect(document.querySelector(".ans-empty")?.textContent).toBe(noAnsweredIn(1));
+    expect(noAnsweredIn(1)).toBe("The one card answered in the last 30 days is done.");
     expect(seg("done").textContent).toBe(answeredTab(0));
     answered = [];
     await signIn();
     await toAnswered();
-    expect(document.querySelector(".ans-empty")?.textContent).toBe(noAnsweredIn(6, 0));
+    expect(document.querySelector(".ans-empty")?.textContent).toBe(NO_ANSWERED);
+    expect(NO_ANSWERED).toBe("No answered cards in the last 30 days.");
   });
 });
 
@@ -485,7 +462,7 @@ describe("Cards › an answered card whose ask is open", () => {
     expect(band()).not.toBeNull();
   });
 
-  it("answered days ago, it stays on Answered's default chip with Reopen while its ask is under way, and sets no redraw loop", async () => {
+  it("answered days ago, it stays on Answered with Reopen while its ask is under way, and sets no redraw loop", async () => {
     const OLD = new Date(Date.now() - 72 * 3600_000).toISOString();
     answered = answered.map((one) => (one.card.id === "pear" ? { ...one, reply: { ...one.reply, at: OLD } } : one));
     await signIn();
@@ -536,7 +513,7 @@ describe("Cards › Answered on the computer", () => {
     );
   });
 
-  it("the switch sits in the middle pane, and Answered keeps its Reopen, its chips and Show done there", async () => {
+  it("the switch sits in the middle pane, and Answered keeps its Reopen and Show done there", async () => {
     await signIn();
     const pane = root.querySelector<HTMLElement>(".view.decide-pane");
     expect(pane?.querySelector(".decide-segs")).not.toBeNull();
@@ -545,7 +522,6 @@ describe("Cards › Answered on the computer", () => {
     await toAnswered();
     expect(side()).toBe("done");
     expect(pane?.querySelectorAll(".ans-row").length).toBe(3);
-    expect(pane?.querySelector(".ans-chip")).not.toBeNull();
     expect(pane?.querySelector(".ans-done")).not.toBeNull();
     await reopenRow("pear");
     expect(againPosts).toEqual([{ id: "pear", rev: "pear-1" }]);

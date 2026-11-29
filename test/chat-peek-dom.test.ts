@@ -454,9 +454,12 @@ describe("the chat sheet as a ticket", () => {
     await settle();
     await settle();
     const text = document.querySelector('.peek-pane[data-pane="ticket"]')!.textContent;
-    expect(text).toContain("No ask is linked to this chat.");
-    expect(text).toContain("No plan card for this yet.");
-    expect(text).toContain("No pictures on its cards yet.");
+    expect(text).toContain("No description yet: no ask is linked, and no ticket was set from its brief.");
+    expect(text).toContain("No plan yet: no plan card, no ticket from its brief, and no PR.");
+    expect(text).toContain("No pictures yet: none on its cards, and no PR.");
+    // Unfinished, it has no Outcome to fill yet.
+    const outcome = [...document.querySelectorAll<HTMLElement>(".peek-h")].find((head) => head.textContent!.startsWith("Outcome"))!;
+    expect(outcome.closest<HTMLElement>("section")!.hidden).toBe(true);
     expect(document.querySelector<HTMLElement>(".peek-meta")!.hidden).toBe(true);
     expect(document.body.textContent).not.toMatch(/\blive\b|refund/i);
   });
@@ -529,7 +532,7 @@ describe("the ticket's Description: every ask, record or PR the row is about", (
     const sources = [...second!.querySelector(".peek-sources")!.children].map((el) => el.getAttribute("data-use"));
     expect(sources).toEqual(["desks.chat.open-line", "desks.chat.pr-link"]);
     expect(second!.querySelector<HTMLAnchorElement>('a[data-use="desks.chat.pr-link"]')!.getAttribute("href")).toBe(`https://github.com/${MS}/pull/21`);
-    expect(ticket().querySelectorAll(".peek-box")[1]!.textContent).toContain("No plan card");
+    expect(ticket().textContent).toContain("No plan yet: no plan card or ticket from its brief, and its PR has no Plan section.");
     closeTallSheet();
     await new Promise((resolve) => setTimeout(resolve, 450));
 
@@ -623,7 +626,56 @@ describe("the ticket's Description: every ask, record or PR the row is about", (
     openChatPeek(live, () => facts({ worker: live, prs: [{ number: 34, repo: MS }] }));
     await settle();
     await settle();
-    expect([...description().children].map((el) => el.className)).toEqual(["peek-sources"]);
+    expect([...description().children].map((el) => el.className)).toEqual(["peek-empty", "peek-sources"]);
+    expect(description().textContent).toContain("its PR has no Problem or Why section");
     expect(description().textContent).not.toContain("Its own words");
+  });
+});
+
+describe("the ticket filled from its PR and its brief", () => {
+  const pane = () => document.querySelector<HTMLElement>('.peek-pane[data-pane="ticket"]')!;
+  const section = (name: string) => [...pane().querySelectorAll<HTMLElement>(".peek-h")].find((head) => head.textContent!.toLowerCase().startsWith(name))!;
+  const steps = () => [...pane().querySelectorAll<HTMLElement>(".peek-step")].map((step) => `${step.textContent!.replace("✓", "")}:${step.dataset.state}`);
+  const pr = (ticket: Record<string, unknown>, checks = "pending") =>
+    ({ repo: MS, number: 7321, title: "#7321 Calls move off the race", url: `https://github.com/${MS}/pull/7321`, draft: false, author: "x", labels: [], headAt: null, updatedAt: "", checks: { state: checks, passed: 0, failed: 0, pending: 1, failing: [] }, ticket }) as never;
+
+  it("takes Description, Solution and Pictures from the PR's body, says so, and shows one step per review round", async () => {
+    reads = [logs([])];
+    const filled = pr({ problem: "Calls covered the cars.", plan: { lead: "Calls go to the top band.", points: ["Two at most."] }, images: [{ sha256: "d".repeat(64), type: "image/png" }], rounds: 2 });
+    openChatPeek(worker, () => facts({ pr: filled }));
+    await settle();
+    await settle();
+    expect(pane().textContent).toContain("Calls covered the cars.");
+    expect(pane().textContent).toContain("Calls go to the top band.");
+    expect(pane().textContent).toContain("Two at most.");
+    expect(section("solution").textContent).toContain("from the PR");
+    expect(section("pictures").textContent).toContain("from its cards and PR");
+    expect(pane().querySelector<HTMLImageElement>(`img[src="/media/${"d".repeat(64)}"]`)).not.toBeNull();
+    expect(section("progress").textContent).toContain("now");
+    expect(steps()).toEqual(["Planned:done", "Built:done", "Review 1:done", "Review 2:now", "CI:now", "Merged:todo", "Deployed:todo", "Checked on the site:todo"]);
+    expect(pane().querySelectorAll('[aria-current="step"]')).toHaveLength(1);
+    expect(section("outcome").closest<HTMLElement>("section")!.hidden).toBe(true);
+    expect(document.body.textContent).not.toMatch(/\blive\b|refund/i);
+  });
+
+  it("takes a ticket set from its brief over the PR's plan, and says it is from the brief", async () => {
+    reads = [logs([])];
+    const ticket = { repo: MS, chat: worker.chat, problem: "The brief's problem.", plan: { lead: "The brief's plan.", points: [] }, at: "" };
+    openChatPeek(worker, () => facts({ prs: [], ticket }));
+    await settle();
+    await settle();
+    expect(pane().textContent).toContain("The brief's problem.");
+    expect(pane().textContent).toContain("The brief's plan.");
+    expect(section("solution").textContent).toContain("from the brief");
+  });
+
+  it("once merged and out, shows the Outcome from its merged title when nothing else says it, and every step done but the check", async () => {
+    reads = [logs([])];
+    openChatPeek(worker, () => facts({ shipped: { title: "#7321 Calls move off the race", deployed: true } }));
+    await settle();
+    await settle();
+    expect(section("outcome").closest<HTMLElement>("section")!.hidden).toBe(false);
+    expect(pane().textContent).toContain("Calls move off the race");
+    expect(steps().slice(-3)).toEqual(["Merged:done", "Deployed:done", "Checked on the site:now"]);
   });
 });

@@ -33,9 +33,10 @@ export const FEATURES_HEADER = "x-rivet-bridge-features";
  * `ops-pickup`: the bridge types the auto pick-up's rivet fix ask into the monitor chat; an older one would drop it.
  * `home-control`: the bridge runs the Home page's buttons; an older one would drop them.
  * `ask-soon`: the bridge types the Promise keeper's warning before an ask's time; an older one would type it as late.
+ * `talk-fable`, `talk-opus`: the bridge has that Talk build's runner (shared/talk.ts talkFeature); with one that does not, a line of that build is stored and said to be unsent.
  * `code-answer`: the bridge reads how an answer was made; an older one would act on a code-made one, or relay it as the owner's own.
  */
-const KNOWN_FEATURES = ["image", "chat-window", "long-chat", "images", "files", "reply-images", "card-merge", "dismiss", "choice-detail", "ask-late", "changes", "reopen", "ops-pickup", "home-control", "ask-soon", "code-answer"] as const;
+const KNOWN_FEATURES = ["image", "chat-window", "long-chat", "images", "files", "reply-images", "card-merge", "dismiss", "choice-detail", "ask-late", "changes", "reopen", "ops-pickup", "home-control", "ask-soon", "code-answer", "talk-fable", "talk-opus"] as const;
 export type BridgeFeature = (typeof KNOWN_FEATURES)[number];
 
 /** A comma list of [a-z-]+ tokens; anything else is no features at all. Unknown tokens are dropped. */

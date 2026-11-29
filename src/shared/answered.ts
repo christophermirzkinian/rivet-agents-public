@@ -43,12 +43,6 @@ export function answeredAsk(reply: Pick<Reply, "decision">, ask: Pick<Ask, "id" 
   return { state: stage === "parked" ? "calledOff" : "done", id, stage, stageAt, ...(note ? { note } : {}) };
 }
 
-/** The time chips over Answered: the hours of answers each keeps; null keeps all the list holds (30 days). */
-export const ANSWERED_WINDOWS = [6, 12, 24, 48, null] as const;
-export type AnsweredWindow = (typeof ANSWERED_WINDOWS)[number];
-/** Answered opens on 24h until a chip is picked on the device. */
-export const DEFAULT_ANSWERED_WINDOW: AnsweredWindow = 24;
-
 /** A PR as `answeredDone` looks it up: `<owner/repo>#<number>`, the repo in lower case. */
 export function prKey(repo: string | undefined, pr: number): string {
   return `${(repo ?? NO_REPO).toLowerCase()}#${pr}`;
@@ -82,20 +76,11 @@ export function answeredDone({ card, reply }: Pick<AnsweredCard, "card" | "reply
 }
 
 /**
- * An answered card whose ask is under way stays on Answered whatever the chip, until its ask closes: Under way left the
- * cards sheet for Answered.
+ * The answered rows Show done keeps: every one the list holds (30 days), the done ones only with Show done on. An
+ * under-way card is never done, so it stays until its ask closes.
  */
-export function keptPastWindow(entry: Pick<AnsweredCard, "ask">): boolean {
-  return entry.ask?.state === "underWay";
-}
-
-/**
- * The answered rows a chip and Show done keep at `now`: answered inside the chip's hours, or under way (`keptPastWindow`),
- * and not done unless Show done is on.
- */
-export function answeredShown<T extends Pick<AnsweredCard, "reply" | "done" | "ask">>(cards: readonly T[], window: AnsweredWindow, showDone: boolean, now: number): T[] {
-  const since = window === null ? -Infinity : now - window * 3600_000;
-  return cards.filter((entry) => (keptPastWindow(entry) || Date.parse(entry.reply.at) >= since) && (showDone || !entry.done));
+export function answeredShown<T extends Pick<AnsweredCard, "done">>(cards: readonly T[], showDone: boolean): T[] {
+  return cards.filter((entry) => showDone || !entry.done);
 }
 
 /**

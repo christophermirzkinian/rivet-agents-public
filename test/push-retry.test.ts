@@ -119,6 +119,37 @@ describe("failed immediate pushes", () => {
     expect(await push.notify(payload, "card")).toMatchObject({ skipped: "no-subscriptions" });
     expect(gate.heldCount()).toBe(0);
   });
+
+  it("stamps a card push with when quiet hours next begin, never a test or card-less one", async () => {
+    gate.putSettings(DEFAULT_QUIET);
+    // 21:00:30 local; quiet hours start at 22:00.
+    now = new Date("2026-11-29T10:00:30Z");
+    answer = () => 201;
+    const card = { ...payload, card: "retry", rev: "r1" };
+    expect(await push.notify(card, "card")).toEqual({ sent: 1, removed: 0 });
+    expect(attempts.at(-1)?.quietAt).toBe(Date.parse("2026-11-29T11:00:00Z"));
+    await push.notify({ ...payload, tag: "rivet-chat", chat: "rivet" }, "card");
+    expect(attempts.at(-1)).not.toHaveProperty("quietAt");
+    await push.sendTest();
+    expect(attempts.at(-1)).not.toHaveProperty("quietAt");
+    gate.putSettings({ ...DEFAULT_QUIET, enabled: false });
+    await push.notify({ ...card, tag: "retry-card-2" }, "card");
+    expect(attempts.at(-1)).not.toHaveProperty("quietAt");
+    expect(attempts).toHaveLength(4);
+  });
+
+  it("stamps a failed card push's retry too", async () => {
+    gate.putSettings(DEFAULT_QUIET);
+    // 21:57 local; quiet hours start at 22:00.
+    now = new Date("2026-11-29T10:57:00Z");
+    answer = () => 503;
+    await push.notify({ ...payload, card: "retry", rev: "r1" }, "card");
+    expect(gate.heldCount()).toBe(1);
+    answer = () => 201;
+    now = new Date("2026-11-29T10:58:00Z");
+    expect(await push.flushHeld()).toMatchObject({ sent: 1 });
+    expect(attempts.at(-1)).toMatchObject({ card: "retry", quietAt: Date.parse("2026-11-29T11:00:00Z") });
+  });
 });
 
 it("retries the failed say route notification after its 201 response", async () => {

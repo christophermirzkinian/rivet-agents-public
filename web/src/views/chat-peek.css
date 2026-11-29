@@ -89,6 +89,7 @@
 
 .peek-strip[hidden],
 .peek-meta[hidden],
+.peek-buckets[hidden],
 .peek-pane[hidden],
 .peek-thread[hidden],
 .peek-tab-n[hidden] {
@@ -270,6 +271,66 @@
 .peek-points {
   margin: 0;
   padding-left: 20px;
+}
+
+.peek-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.peek-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: var(--fs-l);
+  font-weight: 700;
+}
+
+.peek-step-mark {
+  box-sizing: border-box;
+  width: 15px;
+  height: 15px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+
+.peek-step[data-state="done"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.peek-step[data-state="done"] .peek-step-mark {
+  width: auto;
+  height: auto;
+  border: 0;
+  border-radius: 0;
+  color: var(--yes);
+  font-size: var(--fs-l);
+  font-weight: 800;
+  line-height: 1;
+}
+
+.peek-step[data-state="now"] {
+  color: var(--text);
+}
+
+.peek-step[data-state="now"] .peek-step-mark {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.peek-step[data-state="todo"] {
+  font-weight: 600;
 }
 
 .peek-points li + li {
@@ -635,4 +696,25 @@
   .peek-dot {
     animation: none;
   }
+}
+
+/* Bucket (a-12): the box its row sits in, and a tap moves it. The one it is in wears gold text and a gold tick. */
+.peek-buckets {
+  display: grid;
+  gap: 8px;
+}
+
+.peek-bucket {
+  min-height: var(--tap);
+  cursor: pointer;
+}
+
+.peek-bucket[aria-pressed="true"] {
+  background: var(--panel-2);
+  border-color: var(--dim);
+  color: var(--accent);
+}
+
+.peek-bucket[aria-pressed="true"]::before {
+  content: "✓";
 }

@@ -5,6 +5,7 @@ import { isMergeHoldLabel } from "../merge-holds.mjs";
 import { allHolds, currentTexts, holdLines, labelKey, videoWaitOnly } from "../pr-holds.mjs";
 import { redactDeep, redactKeepingLines, shapeText } from "../redact-cut.mjs";
 import { clip, count, iso, parseJson } from "./common.mjs";
+import { prTicket } from "./pr-ticket.mjs";
 
 // Read-only GitHub collection for the Ops tab: open PRs with their checks, recent
 // main runs, runner load, the queue and 14 days of merged PRs. Every call is `gh`
@@ -49,10 +50,11 @@ export const PR_QUERY = `query($owner: String!, $name: String!, $cursor: String)
     pullRequests(states: OPEN, first: ${PR_PAGE_SIZE}, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title url isDraft updatedAt body headRefName isCrossRepository
+        number title url isDraft updatedAt body headRefName isCrossRepository changedFiles
+        files(first: 100) { nodes { path changeType } }
         author { login }
         labels(first: 20) { nodes { name } }
-        comments(last: ${PR_COMMENTS}) { nodes { authorAssociation body createdAt updatedAt } }
+        comments(last: ${PR_COMMENTS}) { nodes { authorAssociation author { login } body createdAt updatedAt } }
         reviews(last: ${PR_COMMENTS}) { nodes { authorAssociation body submittedAt } }
         commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) { nodes {
           __typename
@@ -197,9 +199,19 @@ export function parsePullRequests(repo, stdout) {
       ...(typeof commit?.oid === "string" && /^[0-9a-f]{40}$/.test(commit.oid) ? { headSha: commit.oid } : {}),
       ...textHold(n, Array.isArray(n.labels?.nodes) ? n.labels.nodes.map((/** @type {any} */ l) => String(l?.name ?? "")) : []),
       checks: checksSummary(Array.isArray(contexts) ? contexts : []),
+      ...ticketOf(n),
     });
   }
   return out;
+}
+
+/** The PR's ticket from its body, comments and changed paths (pr-ticket.mjs); nothing when it has none. @param {any} n */
+export function ticketOf(n) {
+  const comments = (Array.isArray(n.comments?.nodes) ? n.comments.nodes : []).map((/** @type {any} */ c) => ({ body: c?.body, association: c?.authorAssociation, login: c?.author?.login }));
+  const files = (Array.isArray(n.files?.nodes) ? n.files.nodes : []).map((/** @type {any} */ f) => f?.path).filter((path) => typeof path === "string");
+  const author = typeof n.author?.login === "string" ? n.author.login : undefined;
+  const ticket = prTicket(n.body, comments, files, { ...(author ? { author } : {}), ...(Number.isInteger(n.changedFiles) ? { changedFiles: n.changedFiles } : {}) });
+  return Object.keys(ticket).length ? { ticket } : {};
 }
 
 /**
@@ -402,10 +414,178 @@ export function emptyGithubCache() {
     jobs: new Map(),
     /** The answers of the queue's conditional reads (conditional-gh.mjs). @type {import("../conditional-gh.mjs").EtagStore} */
     etags: new Map(),
+    /** Each PR's ticket by `${repo}#${number}`, kept from its open reading or read once after it merged; null when it had none. @type {Map<string, any>} */
+    tickets: new Map(),
   };
 }
 
-const short = (/** @type {string} */ repo) => repo.split("/")[1] ?? repo;
+/** One PR's body, comments and changed paths, the fields PR_QUERY reads for a ticket, for a PR that merged. */
+export const PR_TICKET_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      body changedFiles
+      files(first: 100) { nodes { path } }
+      author { login }
+      comments(last: ${PR_COMMENTS}) { nodes { authorAssociation author { login } body } }
+    }
+  }
+}`;
+/** Merged PRs whose bodies one refresh reads, newest first; the rest wait for the next. */
+export const MERGED_TICKET_READS = 5;
+/** The newest merged PRs that carry a ticket: about a day of merges in a busy repo. */
+export const MERGED_TICKETS = 50;
+/**
+ * The snapshot's size with its tickets, under the OPS_MAX_BYTES (512 KiB, src/server/ops/schema.ts) past which the
+ * server refuses its PUT.
+ */
+export const SNAPSHOT_BYTES_MAX = 480 * 1024;
+const MAX_TICKETS_KEPT = MERGED_TICKETS + MAX_PRS;
+/** A still's ref at its longest, as prImages (pr-ticket.mjs) puts it on the ticket in place of its URL after the bound. */
+const IMAGE_REF_BYTES = Buffer.byteLength(`${JSON.stringify({ sha256: "0".repeat(64), type: "image/jpeg" })},`);
+
+/**
+ * Keeps each open PR's ticket, and puts each of the newest merged PRs' on it: the one kept from its open reading, else
+ * its body read once. A read that fails is tried at the next refresh.
+ * @param {any[]} merged @param {any[]} open the open PRs as parsed this pass
+ * @param {Map<string, any>} tickets @param {(args: string[]) => Promise<string>} gh @param {(event: string, data?: object) => void} log
+ */
+export async function mergedTickets(merged, open, tickets, gh, log) {
+  for (const pr of open) {
+    if (pr.ticket) tickets.set(`${pr.repo}#${pr.number}`, pr.ticket);
+    else tickets.delete(`${pr.repo}#${pr.number}`);
+  }
+  let reads = 0;
+  for (const [i, pr] of merged.entries()) {
+    // The merged list is the cache's own across refreshes, so one that has dropped past the newest loses its ticket here.
+    if (i >= MERGED_TICKETS) {
+      delete pr.ticket;
+      continue;
+    }
+    const key = `${pr.repo}#${pr.number}`;
+    if (!tickets.has(key) && reads < MERGED_TICKET_READS) {
+      reads += 1;
+      try {
+        const [owner, name] = pr.repo.split("/");
+        const doc = parseJson(await gh(["api", "graphql", "-f", `query=${PR_TICKET_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${pr.number}`]), "gh");
+        const node = doc?.data?.repository?.pullRequest;
+        if (doc?.errors?.length || !node) throw new Error("gh returned no pull request");
+        tickets.set(key, ticketOf(node).ticket ?? null);
+      } catch (err) {
+        log("ops-github-merged-ticket-failed", { pr: pr.number, error: err instanceof Error ? err.message.slice(0, 200) : "error" });
+      }
+    }
+    const ticket = tickets.get(key);
+    if (ticket) pr.ticket = ticket;
+  }
+  while (tickets.size > MAX_TICKETS_KEPT) tickets.delete(/** @type {string} */ (tickets.keys().next().value));
+}
+
+/**
+ * The snapshot as it is sent, at most SNAPSHOT_BYTES_MAX: each ticket that does not fit keeps only its `visual` flag,
+ * and one with no tickets still over the size loses its oldest merged rows. The room left goes to the tickets the map
+ * shows first: the repo owner's open PRs (ready, then drafts, as a chat's PR waiting on review or the owner often is),
+ * then the merged newest first, then everyone else's open PRs, so others' PRs can't crowd out the owner's tickets. A
+ * ticket's stills count at their refs' size, as prImages sends them. Still over with no merged rows left, the open PRs
+ * shed what is only shown (failing check names, then long titles), oldest first; still over, the oldest PRs that hold
+ * nothing are left out, and the snapshot says how many (`prsNotShown`, `prsComplete` false) and the log which. A hold is
+ * never shed and a held PR never left out: a hold is what stops a merge.
+ * @template {{ prs: any[], merged: any[] | null }} S @param {S} snapshot
+ * @param {(event: string, data?: object) => void} [log] @returns {S}
+ */
+export function boundTickets(snapshot, log = () => {}) {
+  const bare = (/** @type {any} */ pr) => {
+    const { ticket, ...rest } = pr;
+    return ticket?.visual ? { ...rest, ticket: { visual: true } } : rest;
+  };
+  const sized = (/** @type {unknown} */ value) => Buffer.byteLength(JSON.stringify(value));
+  const prs = snapshot.prs.map(bare);
+  const merged = snapshot.merged ? snapshot.merged.map(bare) : snapshot.merged;
+  let left = SNAPSHOT_BYTES_MAX - sized({ ...snapshot, prs, merged });
+  while (left < 0 && merged?.length) {
+    const oldest = merged.pop();
+    left += sized(oldest) + (merged.length ? 1 : 0);
+  }
+  if (left < 0) return boundOpen(snapshot, prs, merged, left, sized, log);
+  const cost = (/** @type {any} */ ticket) =>
+    Buffer.byteLength(`,"ticket":${JSON.stringify(ticket)}`) +
+    (ticket.imageUrls?.length ? Buffer.byteLength(`,"images":[]`) + ticket.imageUrls.length * IMAGE_REF_BYTES : 0) -
+    (ticket.visual ? Buffer.byteLength(`"ticket":{"visual":true}`) : 0);
+  const fit = (/** @type {any[]} */ list, /** @type {number} */ i, /** @type {any} */ pr) => {
+    if (!pr.ticket) return;
+    const size = cost(pr.ticket);
+    if (size > left) return;
+    left -= size;
+    list[i] = pr;
+  };
+  const owners = (/** @type {any} */ pr) => pr.author === String(pr.repo ?? "").split("/")[0];
+  snapshot.prs.forEach((pr, i) => !pr.draft && owners(pr) && fit(prs, i, pr));
+  snapshot.prs.forEach((pr, i) => pr.draft && owners(pr) && fit(prs, i, pr));
+  merged?.forEach((_, i) => fit(merged, i, snapshot.merged?.[i]));
+  snapshot.prs.forEach((pr, i) => !pr.draft && !owners(pr) && fit(prs, i, pr));
+  snapshot.prs.forEach((pr, i) => pr.draft && !owners(pr) && fit(prs, i, pr));
+  return { ...snapshot, prs, merged };
+}
+
+/** A title's length, in characters, once open PRs shed their long text to fit. */
+export const SHED_TITLE_CHARS = 80;
+/** Room kept for `"prsNotShown":N` and `prsComplete` turning false when open PRs are left out. */
+const NOT_SHOWN_BYTES = 40;
+
+/**
+ * Whether a PR holds anything a merge reads: a hold line, hold lines, or a merge-hold label. A label redaction changed
+ * may have been a hold label as written (the one-tap verdict says so when it read it), so it counts as one.
+ * @param {any} pr
+ */
+function holdsMerge(pr) {
+  const labels = Array.isArray(pr.labels) ? pr.labels : [];
+  const reasons = Array.isArray(pr.oneTap?.reasons) ? pr.oneTap.reasons : [];
+  return Boolean(pr.hold) || (Array.isArray(pr.holds) && pr.holds.length > 0) || labels.some((/** @type {string} */ l) => isMergeHoldLabel(l) || String(l).includes("[redacted]")) || reasons.some((/** @type {string} */ r) => /hold label/i.test(String(r))) || /\bheld:/i.test(String(pr.shepherd?.reason ?? ""));
+}
+
+/** Failures the PR has no name for, which the server will not let be dismissed (ops-dismiss.ts). @param {any} pr */
+function unnamedFailures(pr) {
+  return Number(pr.checks?.failed ?? 0) > (Array.isArray(pr.checks?.failing) ? pr.checks.failing.length : 0);
+}
+
+/**
+ * boundTickets past the size with no merged rows left: no tickets (there is no room for them), the open PRs' long titles
+ * cut oldest first, then the oldest PRs that hold nothing left out. Every hold stays. Failing check names stay whole: the
+ * server's dismissal reads them.
+ * @template {{ prs: any[], merged: any[] | null }} S @param {S} snapshot @param {any[]} prs bare @param {any[] | null} merged
+ * @param {number} left below 0 @param {(value: unknown) => number} sized @param {(event: string, data?: object) => void} log
+ * @returns {S}
+ */
+function boundOpen(snapshot, prs, merged, left, sized, log) {
+  const oldest = prs.map((_, i) => i).sort((a, b) => String(prs[a].updatedAt ?? "").localeCompare(String(prs[b].updatedAt ?? "")) || a - b);
+  const shed = (/** @type {number} */ i, /** @type {any} */ next) => {
+    left += sized(prs[i]) - sized(next);
+    prs[i] = next;
+  };
+  for (const i of oldest) {
+    if (left >= 0) break;
+    const chars = [...String(prs[i].title ?? "")];
+    if (chars.length > SHED_TITLE_CHARS) shed(i, { ...prs[i], title: `${chars.slice(0, SHED_TITLE_CHARS - 1).join("")}…` });
+  }
+  /** @type {Set<number>} */
+  const out = new Set();
+  if (left < 0) left -= NOT_SHOWN_BYTES;
+  for (const i of oldest) {
+    if (left >= 0) break;
+    if (holdsMerge(prs[i]) || unnamedFailures(prs[i])) continue;
+    out.add(i);
+    left += sized(prs[i]) + 1;
+  }
+  if (!out.size) {
+    if (left < 0) log("ops-github-snapshot-over", { bytesOver: -left, held: prs.filter(holdsMerge).length });
+    return { ...snapshot, prs, merged };
+  }
+  const notShown = [...out].map((i) => prs[i].number);
+  log("ops-github-prs-not-shown", { count: notShown.length, prs: notShown });
+  if (left < 0) log("ops-github-snapshot-over", { bytesOver: -left, held: prs.filter(holdsMerge).length });
+  return { ...snapshot, prs: prs.filter((_, i) => !out.has(i)), prsComplete: false, prsNotShown: notShown.length, merged };
+}
+
+const short =(/** @type {string} */ repo) => repo.split("/")[1] ?? repo;
 
 /**
  * Records one try at a source: the fresh value on success, the last good one on failure.
@@ -664,8 +844,9 @@ export async function collectGithub(deps) {
   cache.runners = remember(cache.runners, runners, at);
 
   const allPrs = repos.flatMap((repo) => cache.prs.get(repo)?.value ?? []);
+  await mergedTickets(merged ?? [], allPrs, cache.tickets, gh, log);
   // The last step before the PUT: whatever a field above let through unredacted, this pass catches.
-  return redactDeep({
+  return boundTickets(redactDeep({
     at,
     prs: allPrs.slice(0, MAX_PRS).map(withProgress),
     prsComplete: allPrs.length <= MAX_PRS && repos.every((repo) => cache.prs.get(repo)?.complete === true),
@@ -682,5 +863,5 @@ export async function collectGithub(deps) {
       runners: sourceState([[main, cache.runners]]),
       queue: sourceState([[main, cache.queue]]),
     },
-  }, PATTERNED);
+  }, PATTERNED), log);
 }

@@ -51,6 +51,8 @@ export interface RouteDeps {
     card: { id: string } & Record<string, unknown>,
     options?: { progress?: boolean; replaces?: RegExp; check?: boolean; sent?: { id: string } & Partial<Need>; silent?: boolean },
   ): { status: number; error?: string; warnings?: string[] };
+  /** Rivet's line under a card as `rivet card note` puts one (none when the card has left the board), and in its conversation. */
+  noteCard(id: string, text: string): void;
   /** Makes the wait cards again after a write outside the board (asks/waits.ts). */
   refreshWaits(): void;
   /** Tells the board which ids are your own chat lines, so an update card answering one is refused (an outcome). */

@@ -85,6 +85,9 @@ const NO_MEDIA: MediaAt = () => false;
 export const BOARD_MEDIA: MediaAt = (path) => path[0] === "needs" && path[1] === "media" && path.at(-1) === "sha256";
 /** An ask's move to done: the `sha256` of each file in its Done card's `doneMedia`. */
 export const ASK_DONE_MEDIA: MediaAt = (path) => path[0] === "doneMedia" && path.at(-1) === "sha256";
+/** The GitHub snapshot's: the `sha256` of each still on an open or merged PR's ticket. */
+export const GITHUB_MEDIA: MediaAt = (path) =>
+  path.length === 4 && (path[0] === "prs" || path[0] === "merged") && path[1] === "ticket" && path[2] === "images" && path[3] === "sha256";
 /** Say's: its photos, its video and its PDF's sha256. */
 export const SAY_MEDIA: MediaAt = (path) =>
   (path.length === 1 && (path[0] === "images" || path[0] === "video")) || (path.length === 2 && path[0] === "files" && path[1] === "sha256");

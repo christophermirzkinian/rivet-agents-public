@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { askMoves, stageSignal, type PullRequest, type StageReadings } from "../src/shared/ask-stages.js";
+import { askIdOfChat, askMoves, asksOfChat, stageSignal, type PullRequest, type StageReadings } from "../src/shared/ask-stages.js";
 import type { Ask } from "../src/shared/asks.js";
 import type { PushQueueRow, Worker } from "../src/shared/workers.js";
 import { syncAskStages } from "../src/server/asks/stages.js";
@@ -179,5 +179,25 @@ describe("syncAskStages", () => {
     store.addAsk(ask("a", { stage: "review" }));
     syncAskStages(store, [worker("c1")], reading(), NOW);
     expect(store.listAsks({ limit: 10, doneSince: NOW.toISOString() })[0]).toMatchObject({ stage: "review", version: 1 });
+  });
+});
+
+describe("asksOfChat by the ask id a chat's name or branch carries", () => {
+  const signin = ask("a-11", { chat: "a1061-signup-save", stage: "review", prs: [9241] });
+
+  it("links a1061-… by its name, dev/a1061-… by its branch, and reads a-11 once", () => {
+    expect(askIdOfChat({ chat: "a1061-signin-switchon" })).toBe("a-11");
+    expect(askIdOfChat({ chat: "fix-it", branch: "dev/a01061-fix-it" })).toBe("a-11");
+    expect(askIdOfChat({ chat: "fix-6686", branch: "dev/fix-6686" })).toBeUndefined();
+    expect(asksOfChat(worker("a1061-signin-switchon"), [signin]).map((one) => one.id)).toEqual(["a-11"]);
+    expect(asksOfChat(worker("fix-it", { branch: "dev/a1061-fix-it" }), [signin]).map((one) => one.id)).toEqual(["a-11"]);
+  });
+
+  it("lets a chat's exact name win, and links no done ask or one in another repo", () => {
+    const own = ask("a-10", { chat: "a1061-signin-switchon" });
+    expect(asksOfChat(worker("a1061-signin-switchon"), [signin, own]).map((one) => one.id)).toEqual(["a-10"]);
+    expect(asksOfChat(worker("a1061-signin-switchon"), [{ ...signin, stage: "done" }])).toEqual([]);
+    expect(asksOfChat(worker("a1061-signin-switchon"), [{ ...signin, repo: "example-org/other-repo" }])).toEqual([]);
+    expect(asksOfChat(worker("a1061-signin-switchon", { project: "example-org/other-repo" }), [{ ...signin, repo: "example-org/other-repo" }])).toHaveLength(1);
   });
 });

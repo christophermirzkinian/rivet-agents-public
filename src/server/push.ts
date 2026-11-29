@@ -68,6 +68,11 @@ export interface PushPayload {
   /** The notification's buttons, and what each answering one sends. */
   actions?: PushAction[];
   answers?: Partial<Record<PushActionId, PushAnswer>>;
+  /**
+   * Set on send, never held: when quiet hours next begin (epoch ms). A card push the phone held back for the card on
+   * screen rings later only before then (web/public/sw-logic.js heldPlan).
+   */
+  quietAt?: number;
 }
 
 /** Needs you: sound and vibration. FYI: a silent notification at low urgency that never breaks quiet hours. */
@@ -140,6 +145,8 @@ export interface HeldBatch {
   /** Exact rows selected; a breakthrough retry can leave quiet pushes between them. */
   ids: number[];
   payloads: PushPayload[];
+  /** Each payload's retry category, in order; null for one held through quiet hours, which never breaks through. */
+  categories?: (RetryCategory | null)[];
   /** The keys of the held pushes in the batch; a push held without one has none. */
   keys: string[];
   /** The keyed held pushes' text, by key, for a digest reword hook. */
@@ -158,6 +165,8 @@ export interface HeldBody {
 
 export interface PushGate {
   holds(category: PushCategory, now: Date, level: PushLevel): boolean;
+  /** When quiet hours next hold this push's category, in epoch ms; null when they never do. */
+  quietFrom?(category: PushCategory, now: Date, level: PushLevel): number | null;
   /**
    * Holds a push, recording `key` and adding `unsent` to the digest in the same step; nothing when the key is already recorded.
    * Returns the keys of older held pushes pruned for room, which are never sent.
@@ -520,7 +529,12 @@ export class PushService {
     } catch (error) {
       this.logger.error(`[push] digest lead failed: ${error instanceof Error ? error.message : "error"}`);
     }
-    const report = await this.send(digestPayload(batch.payloads, batch.dropped, batch.unsent, needs));
+    const digest = digestPayload(batch.payloads, batch.dropped, batch.unsent, needs);
+    // A digest of one card is that card's push, and a phone may hold it to ring later: it carries when quiet hours begin,
+    // by its own category.
+    const category = batch.payloads.length === 1 ? (batch.categories?.[0] ?? "card") : "card";
+    const quietAt = typeof digest.card === "string" ? (gate.quietFrom?.(category, this.now(), digest.level ?? CATEGORY_LEVELS.card) ?? null) : null;
+    const report = await this.send(quietAt === null ? digest : { ...digest, quietAt });
     const delivered = report.sent > 0;
     const gaveUp = gate.settle(batch, delivered, this.now());
     if (gaveUp) this.logger.error("[push] gave up on the quiet-hours digest after repeated failures");
@@ -591,7 +605,8 @@ export class PushService {
       }
       await this.flushHeld();
     }
-    const report = await this.send(withUnsent(leveled, unsent));
+    const quietAt = typeof leveled.card === "string" && category !== "test" ? (this.gate?.quietFrom?.(category, this.now(), leveled.level) ?? null) : null;
+    const report = await this.send(withUnsent(quietAt === null ? leveled : { ...leveled, quietAt }, unsent));
     // Cards (chat lines included) have no outbox of their own. Keep a failed immediate push for the durable digest retry.
     // A partial success needs no replay, and removed phones must not leave a stale ping.
     if (this.gate && category === "card" && report.sent === 0 && !report.skipped && this.store.countPushSubscriptions() > 0) {
