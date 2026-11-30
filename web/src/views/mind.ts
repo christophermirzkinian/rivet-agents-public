@@ -9,6 +9,7 @@ import * as api from "../api.js";
 import { agentName, hostedPage } from "../cloud-agent.js";
 import { h, keepFocus } from "../dom.js";
 import { onSessionReset, sameSession } from "../session.js";
+import { infoTip } from "./info-tip.js";
 import { readingFrame, readingNotes, type Reading } from "./reading.js";
 import { loadMindSetup, mindSetupReading, openMindSetup, paintMindSetup } from "./mind-setup.js";
 import { textScale } from "./chat-text-size.js";
@@ -98,7 +99,7 @@ const words = new Map<string, MindNodeResponse>();
 /** The list's open sections: a new map from the Mac replaces the page, not what was open. */
 const openSections = new Set<string>();
 
-const fmt = (n: number) => n.toLocaleString("en-AU");
+const fmt = (n: number) => n.toLocaleString(undefined);
 
 let root: HTMLElement | null = null;
 let page: Page | null = null;

@@ -85,9 +85,9 @@ const answeredCards = [
 // Its PR, in its second review round, with a body the bridge read: a problem, a plan and one still.
 const pr = {
   repo: R,
-  number: 8501,
-  title: "Multi crash: callouts move off the race into the top band",
-  url: `https://github.com/${R}/pull/8501`,
+  number: 41,
+  title: "Callouts move to the top band",
+  url: `https://github.com/${R}/pull/41`,
   draft: false,
   author: "sam",
   labels: [],

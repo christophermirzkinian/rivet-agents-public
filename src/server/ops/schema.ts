@@ -80,6 +80,7 @@ const prSchema = z
     hold: z.string().max(200).optional(),
     holds: z.array(z.string().max(200)).max(20).optional(),
     ciStartedAt: iso.optional(),
+    ticket: prTicketSchema.optional(),
   })
   .strict();
 

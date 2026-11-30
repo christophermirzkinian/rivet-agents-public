@@ -242,7 +242,7 @@ export function kanban(input: KanbanInput): KanbanCard[] {
     const prCards = input.cards.filter((need) => need.pr !== undefined && numbers.has(need.pr) && sameRepo(need.repo ?? NO_REPO));
     const card = one.cards[0] ?? prCards[0];
     const waitingCards = [...new Set([...one.cards, ...prCards])];
-    // A hold in its body or a hold label, as Ops reads it.
+    // A holds-file entry or a hold label, as Ops reads it.
     const holds = openPrs.flatMap((pr) => {
       const hold = holdOf(pr);
       return hold ? [{ pr, hold }] : [];

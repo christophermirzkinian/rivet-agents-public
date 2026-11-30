@@ -35,7 +35,17 @@ describe("voiceSettings", () => {
     toggle.click();
     expect(autoSpeak()).toBe(true);
     expect(toggle.textContent).toBe("Read new messages aloud: On");
-    expect(panel.querySelector(".voice-engine")!.textContent).toMatch(/your phone's own speech engine/);
+    // The engine there is goes in Voice's (i); only "none here" is a state said on the page.
+    expect(panel.querySelector(".voice-engine")).toBeNull();
     expect(panel.querySelector(".voice-budget")).toBeNull();
+    expect(panel.textContent).not.toContain("Read aloud starts off");
+    const tip = panel.querySelector<HTMLButtonElement>(".panel-title .info-tip")!;
+    tip.click();
+    expect([...document.querySelectorAll(".info-pop p")].map((p) => p.textContent)).toEqual([
+      expect.stringMatching(/^Read aloud starts off\. On, Chat reads each new message from .+ in an English voice when the phone has one: your phone's own English first, then any other English it has\.$/),
+      "Voice typing: your phone's own speech engine, as you speak.",
+    ]);
+    tip.click();
+    expect(document.querySelector(".info-pop")).toBeNull();
   });
 });

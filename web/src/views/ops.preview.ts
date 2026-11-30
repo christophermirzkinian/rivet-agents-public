@@ -120,7 +120,7 @@ const github: GithubSnapshot = {
     {
       repo: MS,
       number: 2177,
-      title: "Ops board, briefings, search and quiet hours",
+      title: "Lane list: filters",
       url: pr(2177),
       draft: true,
       author: "sam",
@@ -186,7 +186,7 @@ const github: GithubSnapshot = {
     {
       repo: MS,
       number: 3960,
-      title: "Tests: spawned servers count as ready only on their own listening line",
+      title: "Tests: a slow start is retried once",
       url: pr(3960),
       draft: false,
       author: "sam",
@@ -294,8 +294,8 @@ const github: GithubSnapshot = {
 const merged = [
   { repo: MS, number: 2160, title: "Ops: phases 2-4", url: pr(2160), mergedAt: ago(200), author: "sam" },
   { repo: MS, number: 3338, mergeSha: "a".repeat(40), title: "Replies send from the lock screen", url: pr(3338), mergedAt: ago(40), author: "sam" },
-  { repo: MS, number: 3326, mergeSha: "b".repeat(40), title: "The opening splash glows and turns while it loads", url: pr(3326), mergedAt: ago(320), author: "sam" },
-  { repo: MS, number: 3300, mergeSha: "c".repeat(40), title: "Chat threads, open inbox and thread timeline", url: pr(3300), mergedAt: ago(1700), author: "sam" },
+  { repo: MS, number: 3326, mergeSha: "b".repeat(40), title: "Loading: a softer spinner", url: pr(3326), mergedAt: ago(320), author: "sam" },
+  { repo: MS, number: 3300, mergeSha: "c".repeat(40), title: "Inbox: unread first", url: pr(3300), mergedAt: ago(1700), author: "sam" },
   { repo: MS, number: 2150, title: "Field Notes toolbar", url: pr(2150), mergedAt: ago(1500), author: "sam" },
   { repo: OTHER, number: 31, title: "Menu: lunch plates", url: `https://github.com/${OTHER}/pull/31`, mergedAt: ago(3000), author: "sam" },
 ];
@@ -512,7 +512,6 @@ const workers: WorkersResponse = {
 };
 
 const history: SearchItem[] = [
-  { kind: "briefing", key: "briefing:old", title: "Evening briefing", detail: "Paper Trail down 12 minutes", at: ago(2900), open: { type: "tab", tab: "agents" } },
 ];
 
 const reply = (id: string, itemTitle: string, decision: Reply["decision"], minutes: number, extra: Partial<Reply> = {}): Reply => ({

@@ -34,6 +34,15 @@ let root: HTMLElement;
 let fetched: string[];
 const legend = () => [...root.querySelectorAll<HTMLElement>(".trend-legend li")].map((li) => [li.querySelector(".trend-name")?.textContent, li.querySelector(".trend-value")?.textContent]);
 const note = () => root.querySelector(".trend-note")?.textContent ?? null;
+/** What an (i) holds: opened with a tap, closed with another. */
+const tipOf = (button: Element | null | undefined) => {
+  (button as HTMLElement).click();
+  const lines = [...document.querySelectorAll(".info-pop p")].map((p) => p.textContent);
+  (button as HTMLElement).click();
+  expect(document.querySelector(".info-pop")).toBeNull();
+  return lines;
+};
+const headline = () => root.querySelector(".trend .ops-sec-line")?.textContent?.trim();
 const pill = (label: string) => [...root.querySelectorAll<HTMLButtonElement>(".trend .ops-filter-btn")].find((b) => b.textContent === label)!;
 const plot = () => root.querySelector<HTMLElement>(".trend-plot")!;
 const lines = () => root.querySelectorAll(".trend-plot path.trend-line").length;
@@ -85,7 +94,10 @@ describe("Machines trend", () => {
     const trend = root.querySelector<HTMLElement>('[data-section="trend"]')!;
     expect(root.querySelector('[data-section="boxes"]')!.compareDocumentPosition(trend) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(pill("CPU").getAttribute("aria-pressed")).toBe("true");
-    expect(root.querySelector(".trend .ops-sec-line")?.textContent).toBe("CPU in use: 100% = every core busy");
+    expect(headline()).toBe("CPU in use");
+    expect(tipOf(root.querySelector(".trend .ops-sec-line .info-tip"))).toEqual(["100% = every core busy."]);
+    expect(tipOf(root.querySelector(".trend .ops-sec-title .info-tip"))).toEqual(["The Mac sends readings every 5 minutes.", "Drag to scroll · pinch to zoom · tap for values."]);
+    expect(root.querySelector(".trend-hint")).toBeNull();
     expect(pill("24h").getAttribute("aria-pressed")).toBe("true");
     expect(lines()).toBe(3);
     // The laptop's last reading, not a zero for the half hour it has been quiet.
@@ -105,7 +117,8 @@ describe("Machines trend", () => {
     expect(base()).toBe(46);
     pill("Load").click();
     expect(pill("Load").getAttribute("aria-pressed")).toBe("true");
-    expect(root.querySelector(".trend .ops-sec-line")?.textContent).toBe("Load: 100% = a job per core; above it, jobs wait");
+    expect(headline()).toBe("Load");
+    expect(tipOf(root.querySelector(".trend .ops-sec-line .info-tip"))).toEqual(["100% = a job per core; above it, jobs wait."]);
     expect(legend()).toEqual([
       ["This Mac", "90%"],
       ["Laptop", "1186%"],

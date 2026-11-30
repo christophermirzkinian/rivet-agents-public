@@ -1,4 +1,4 @@
 // @vitest-environment happy-dom
 import { talkContract } from "./talk-contract.js";
 
-talkContract("fable");
+talkContract("fable", { built: true });

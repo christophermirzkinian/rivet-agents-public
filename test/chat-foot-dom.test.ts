@@ -108,8 +108,10 @@ const height = () => {
 
 /** A scroller as a browser keeps it: as tall as what is in it, its scroll held between the top and the foot. */
 function layOut(): void {
+  // Never below the scroller's own height, as no browser reports it lower: a Chat shorter than the screen reads as
+  // tall as the screen, and only the thread's own box tells how much is drawn.
   const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
-    return scrolls(this) && !unseen(this) ? height() : 0;
+    return scrolls(this) && !unseen(this) ? Math.max(height(), SHOWN) : 0;
   });
   const client = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
     return scrolls(this) && !unseen(this) ? SHOWN : 0;
@@ -128,7 +130,11 @@ function layOut(): void {
     const at = perMessage && this.closest(".chat-thread") ? laidOut().get(this) : undefined;
     return at ? span(HEAD + at[0] - top, HEAD + at[1] - top) : span(0, 0);
   });
-  restore = [() => scrollHeight.mockRestore(), () => client.mockRestore(), () => read.mockRestore(), () => write.mockRestore(), () => rect.mockRestore()];
+  // The thread's own laid-out height: what is drawn, which a short Chat's scrollHeight does not tell.
+  const offset = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("chat-thread") && !unseen(this) ? height() : 0;
+  });
+  restore = [() => offset.mockRestore(), () => scrollHeight.mockRestore(), () => client.mockRestore(), () => read.mockRestore(), () => write.mockRestore(), () => rect.mockRestore()];
 }
 
 const scroller = () => root.querySelector<HTMLElement>(".chat-scroll")!;
@@ -137,6 +143,12 @@ const gap = () => height() - top - SHOWN;
 const line = (id: string) => root.querySelector<HTMLElement>(`.chat-msg[data-id="${id}"]`)!;
 /** How far below the scroller's top it stands. */
 const shownTop = (el: HTMLElement) => el.getBoundingClientRect().top - scroller().getBoundingClientRect().top;
+/** A touch event on the scroller: its first finger at `y` px down the screen and `x` across, any others after it. */
+const touch = (type: "touchstart" | "touchmove", y: number, x = 100, others: { identifier: number; clientX: number; clientY: number }[] = []) => {
+  const event = new Event(type);
+  Object.defineProperty(event, "touches", { value: [{ identifier: 1, clientX: x, clientY: y }, ...others] });
+  scroller().dispatchEvent(event);
+};
 /** The owner scrolls to `to`: the browser moves it, then tells the page. */
 const scrollTo = (box: HTMLElement, to: number) => {
   top = to;
@@ -498,18 +510,18 @@ describe("the chat opens on its newest message when the thread grows after it sc
     await settle();
     expect(before()).toBe(1);
     // One drag asks once, failing or not: its other touch events ask nothing.
-    scroller().dispatchEvent(new Event("touchstart"));
-    scroller().dispatchEvent(new Event("touchmove"));
+    touch("touchstart", 100);
+    touch("touchmove", 130);
     await settle();
     expect(before()).toBe(2);
-    scroller().dispatchEvent(new Event("touchmove"));
+    touch("touchmove", 160);
     await settle();
-    scroller().dispatchEvent(new Event("touchmove"));
+    touch("touchmove", 190);
     await settle();
     expect(before()).toBe(2);
     failing = false;
-    scroller().dispatchEvent(new Event("touchstart"));
-    scroller().dispatchEvent(new Event("touchmove"));
+    touch("touchstart", 100);
+    touch("touchmove", 130);
     await settle();
     await settle();
     // That page lands, Chat is still short, so the last page comes by itself.

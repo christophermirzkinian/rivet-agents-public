@@ -1,4 +1,5 @@
 import { h } from "../dom.js";
+import { infoTip } from "./info-tip.js";
 import { openSheet } from "./sheet.js";
 
 // The desktop's keyboard help, opened with "?".
@@ -51,7 +52,14 @@ export function mount(el: HTMLElement): void {
         h(
           "section",
           { class: "shortcuts-group" },
-          h("h3", { class: "shortcuts-title" }, title),
+          h(
+            "h3",
+            { class: "shortcuts-title" },
+            title,
+            ...(title === "Panes"
+              ? [" ", infoTip("resizing panes", ["Drag a pane's inner edge to resize it; double-click the edge to reset. The layout is kept on this device."])]
+              : []),
+          ),
           h(
             "dl",
             { class: "shortcuts-list" },
@@ -62,7 +70,6 @@ export function mount(el: HTMLElement): void {
           ),
         ),
       ),
-      h("p", { class: "shortcuts-note" }, "Drag a pane's inner edge to resize it; double-click the edge to reset. The layout is kept on this device."),
     ),
   );
 }

@@ -12,6 +12,7 @@ import { app, changed, sameSession, signedOut, subscribe } from "../state.js";
 import type { BehaviourSection } from "../../../src/shared/behaviours.js";
 import { behavioursPanel, loadBehaviours } from "./behaviours.js";
 import { closeModels, loadModels, modelSettings } from "./model-settings.js";
+import { infoTip } from "./info-tip.js";
 import { flash } from "./toast.js";
 import { voiceSettings } from "./voice-settings.js";
 
@@ -140,7 +141,7 @@ const PUSH_TEXT: Record<PushState, string> = {
   unsupported: "This browser can't show notifications.",
   unconfigured: "Push is not set up on the server yet.",
   denied: `Notifications are blocked. Turn them on in Settings for ${APP_NAME}.`,
-  off: "Get a ping when a new card lands.",
+  off: "Off.",
   get on() {
     return `On. ${RIVET_NAME} pings you when a new card lands.`;
   },
@@ -152,9 +153,14 @@ function notifications(): HTMLElement {
   return h(
     "section",
     { class: "panel box notify" },
-    h("h3", { class: "panel-title" }, "Notifications on this phone"),
+    h(
+      "h3",
+      { class: "panel-title" },
+      "Notifications on this phone",
+      " ",
+      infoTip("notifications", [state === "off" ? "Get a ping when a new card lands." : "", state === "on" || state === "off" ? "Needs you: sound. FYI: quiet." : ""]),
+    ),
     h("p", { class: "panel-text" }, state ? PUSH_TEXT[state] : "Checking…"),
-    state === "on" || state === "off" ? h("p", { class: "panel-text push-levels" }, "Needs you: sound. FYI: quiet.") : null,
     state === "off" ? button("Turn on notifications", () => runPush(enablePush, "Notifications are on.", "on"), "primary big", pushBusy, "settings.push.on") : null,
     state === "on"
       ? h(

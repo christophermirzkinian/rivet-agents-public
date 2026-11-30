@@ -73,7 +73,7 @@ function github(extra: Partial<GithubSnapshot> = {}): GithubSnapshot {
       {
         repo: MS,
         number: 2177,
-        title: "Rivet v2: Ops board",
+        title: "Blue tiles",
         url: "https://github.com/example-org/example-repo/pull/2177",
         draft: true,
         author: "example-org",
@@ -2149,7 +2149,7 @@ it("calls a runner retired once it has read offline in a row for over a week", (
 it("validates SHA release evidence and carries it through the timeline without leaking failed-release proof", () => {
   const mergeSha = "a".repeat(40);
   const sha = "b".repeat(12);
-  const merged = [{ repo: MS, number: 3524, title: "Rivet: accurate patch notes", url: `https://github.com/${MS}/pull/3524`, mergedAt: "2026-09-27T02:00:00.000Z", author: "owner", mergeSha }];
+  const merged = [{ repo: MS, number: 3524, title: "Blue tiles: spacing", url: `https://github.com/${MS}/pull/3524`, mergedAt: "2026-09-27T02:00:00.000Z", author: "owner", mergeSha }];
   expect(githubSnapshotSchema.safeParse(github({ merged })).success).toBe(true);
   expect(githubSnapshotSchema.safeParse(github({ merged: [{ ...merged[0]!, mergeSha: "bad" }] })).success).toBe(false);
   const fly = { ...FLY, apps: [{ ...FLY.apps[0]!, app: "rivet-agents", releases: [

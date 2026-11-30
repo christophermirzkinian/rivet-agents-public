@@ -137,7 +137,7 @@ test("unhold clears the file and the board, releases its own comment and leaves 
   assert.ok(!mac.gh.some((c) => c.args.includes("ready")));
 });
 
-test("unhold names every hold still in force", async () => {
+test("unhold names every hold still in force, and a hold line in the PR text is none", async () => {
   const mac = fakeMac({
     pr: { labels: [{ name: "do-not-merge" }] },
     comments: [{ id: 8, login: "pat", url: `${URL_OF}#issuecomment-8`, body: "hold: not yet, says Pat" }],
@@ -146,5 +146,6 @@ test("unhold names every hold still in force", async () => {
   assert.equal(r.code, 1, r.stdout);
   const shown = `${r.stdout}${r.stderr}`;
   assert.match(shown, /label do-not-merge/);
-  assert.match(shown, /issuecomment-8: .*not yet, says Pat/);
+  // Only a hold label or a holds.json entry holds a merge: words in the PR text hold nothing, so none is named.
+  assert.doesNotMatch(shown, /issuecomment-8|not yet, says Pat/);
 });

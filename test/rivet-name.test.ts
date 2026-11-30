@@ -119,7 +119,7 @@ describe("the Rivet name", () => {
     const item = {
       kind: "card" as const,
       key: "c1",
-      title: "#511 Rivet Ops: a hold card",
+      title: "#511 Rivet Ops: a quiet badge",
       open: { type: "card" as const, id: "c1" },
     };
     expect(rankSearch([item], "Rivet Ops", Date.now())).toEqual([item]);

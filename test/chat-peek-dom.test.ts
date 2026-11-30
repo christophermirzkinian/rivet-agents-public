@@ -637,7 +637,7 @@ describe("the ticket filled from its PR and its brief", () => {
   const section = (name: string) => [...pane().querySelectorAll<HTMLElement>(".peek-h")].find((head) => head.textContent!.toLowerCase().startsWith(name))!;
   const steps = () => [...pane().querySelectorAll<HTMLElement>(".peek-step")].map((step) => `${step.textContent!.replace("✓", "")}:${step.dataset.state}`);
   const pr = (ticket: Record<string, unknown>, checks = "pending") =>
-    ({ repo: MS, number: 7321, title: "#7321 Calls move off the race", url: `https://github.com/${MS}/pull/7321`, draft: false, author: "x", labels: [], headAt: null, updatedAt: "", checks: { state: checks, passed: 0, failed: 0, pending: 1, failing: [] }, ticket }) as never;
+    ({ repo: MS, number: 21, title: "#21 Notes stay in view", url: `https://github.com/${MS}/pull/21`, draft: false, author: "x", labels: [], headAt: null, updatedAt: "", checks: { state: checks, passed: 0, failed: 0, pending: 1, failing: [] }, ticket }) as never;
 
   it("takes Description, Solution and Pictures from the PR's body, says so, and shows one step per review round", async () => {
     reads = [logs([])];
@@ -671,11 +671,11 @@ describe("the ticket filled from its PR and its brief", () => {
 
   it("once merged and out, shows the Outcome from its merged title when nothing else says it, and every step done but the check", async () => {
     reads = [logs([])];
-    openChatPeek(worker, () => facts({ shipped: { title: "#7321 Calls move off the race", deployed: true } }));
+    openChatPeek(worker, () => facts({ shipped: { title: "#21 Notes stay in view", deployed: true } }));
     await settle();
     await settle();
     expect(section("outcome").closest<HTMLElement>("section")!.hidden).toBe(false);
-    expect(pane().textContent).toContain("Calls move off the race");
+    expect(pane().textContent).toContain("Notes stay in view");
     expect(steps().slice(-3)).toEqual(["Merged:done", "Deployed:done", "Checked on the site:now"]);
   });
 });

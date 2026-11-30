@@ -13,7 +13,6 @@ import { app, changed, go, navStamp } from "../state.js";
 import { useTap } from "../usage.js";
 import { showAnswered } from "./answered.js";
 import { comingRowRepo, shownComing } from "./board.js";
-import { openBriefingHistory } from "./briefing-history.js";
 import { setComingFilter } from "./coming-filter.js";
 import { showCard, showList } from "./feed.js";
 import { focusSection } from "./ops.js";
@@ -121,7 +120,6 @@ const KIND_LABEL: Record<string, string> = {
   },
   pr: "Pull request",
   timeline: "Timeline",
-  briefing: "Briefing",
 };
 
 const KIND_TONE: Record<string, string> = { card: "bad", pr: "info", worker: "warn", timeline: "info" };
@@ -140,8 +138,6 @@ export function openTarget(target: SearchTarget): void {
   closeSheet();
   if (target.type === "card") {
     showCard(target.id);
-  } else if (target.type === "briefing") {
-    openBriefingHistory(target.id);
   } else if (target.type === "tab") {
     if (target.tab === "feed") {
       if (target.section === "coming") setComingFilter("all");

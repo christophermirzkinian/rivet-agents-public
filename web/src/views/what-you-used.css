@@ -32,8 +32,7 @@
   color: var(--text);
 }
 
-.used-sum,
-.used-foot {
+.used-sum {
   margin: 0 4px;
   font-size: calc(15px * var(--text-scale));
   color: var(--muted);
@@ -45,10 +44,6 @@
 
 .used-sum.is-warn {
   color: var(--no);
-}
-
-.used-foot {
-  font-size: calc(14px * var(--text-scale));
 }
 
 .used-rows {

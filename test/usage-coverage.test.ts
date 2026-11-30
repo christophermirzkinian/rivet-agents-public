@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
+import { TALK_USE } from "../src/shared/talk.js";
 import { USAGE_BY_ID, USAGE_IDS, type UsageIdKind } from "../src/shared/usage-ids.js";
 
 // What you used: every control in the app carries its registry id, and every id in the registry is
@@ -121,6 +122,11 @@ for (const file of files) {
       written.set(node.text, (written.get(node.text) ?? 0) + 1);
       const entry = USAGE_BY_ID.get(node.text);
       if (entry && entry.kind !== "card" && ((name === "usage.ts" && entry.kind === "screen") || entry.id.includes("."))) loose.push(entry.id);
+    }
+    // The Talk builds tag from the Talk contract's table (src/shared/talk.ts): `TALK_USE.send` attaches its id.
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "TALK_USE") {
+      const id = (TALK_USE as Record<string, string>)[node.name.text];
+      if (id) loose.push(id);
     }
     if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name)) written.set(node.name.text, (written.get(node.name.text) ?? 0) + 1);
     if (ts.isObjectLiteralExpression(node) && node.properties.length > 1) {

@@ -14,6 +14,7 @@ import {
 import { shortDate } from "../../../src/shared/when.js";
 import { ApiError, askUsage, getUsageReport, NoPlan } from "../api.js";
 import { h } from "../dom.js";
+import { infoTip } from "./info-tip.js";
 import { sameSession } from "../session.js";
 import { readingFrame, readingView } from "./reading.js";
 
@@ -118,14 +119,15 @@ async function ask(row: UsageFeature, what: UsageAsk): Promise<void> {
   await refresh();
 }
 
-const plural = (n: number, one: string) => `${n.toLocaleString("en-AU")} ${one}${n === 1 ? "" : "s"}`;
+const plural = (n: number, one: string) => `${n.toLocaleString(undefined)} ${one}${n === 1 ? "" : "s"}`;
 
 function summary(read: UsageReport): HTMLElement {
   const on = DEVICE_WORDS[read.device];
-  if (!read.since) return h("p", { class: "used-sum" }, "Nothing recorded yet. Taps are counted from the next time you open the app.");
+  if (!read.since) return h("p", { class: "used-sum" }, "Nothing recorded yet.", " ", infoTip("what is recorded", ["Taps are counted from the next time you open the app."]));
   const counted = [h("b", {}, plural(read.taps, "tap")), " and ", h("b", {}, plural(read.opened, "screen")), " opened on ", h("b", {}, plural(read.daysUsed, "day"))];
-  if (read.recorded < USAGE_WINDOW_DAYS) return h("p", { class: "used-sum" }, `Recording since ${shortDate(read.since)} · on ${on}, `, ...counted);
-  return h("p", { class: "used-sum" }, `Last ${USAGE_WINDOW_DAYS} days on ${on} · `, ...counted);
+  const retire = [" ", infoTip("Retire?", ["Each Retire? comes to you as a card first. Nothing is removed by itself."])];
+  if (read.recorded < USAGE_WINDOW_DAYS) return h("p", { class: "used-sum" }, `Recording since ${shortDate(read.since)} · on ${on}, `, ...counted, ...retire);
+  return h("p", { class: "used-sum" }, `Last ${USAGE_WINDOW_DAYS} days on ${on} · `, ...counted, ...retire);
 }
 
 /** The status words, in the order an area's header splits them. */
@@ -159,7 +161,7 @@ function action(row: UsageFeature): HTMLElement | null {
 
 /** Each number with its word, kept on one line (no-break spaces), so a narrow phone wraps only between them. */
 function numbers(row: UsageFeature): string {
-  const parts = [`Phone ${row.phone.toLocaleString("en-AU")}`, `Computer ${row.desktop.toLocaleString("en-AU")}`];
+  const parts = [`Phone ${row.phone.toLocaleString(undefined)}`, `Computer ${row.desktop.toLocaleString(undefined)}`];
   if (row.days) parts.push(plural(row.days, "day"));
   if (row.last) parts.push(`last ${shortDate(row.last)}`);
   return parts.map((part) => part.replace(/ /g, "\u00a0")).join("\u00a0· ");
@@ -233,7 +235,7 @@ function header(area: UsageArea, rows: UsageFeature[], isOpen: boolean, index: n
         },
       },
     },
-    h("span", { class: "used-fold-title" }, h("span", { class: "used-fold-name" }, area), h("span", { class: "used-fold-n" }, rows.length.toLocaleString("en-AU")), h("span", { class: "used-fold-mark", attrs: { "aria-hidden": "true" } }, isOpen ? "−" : "+")),
+    h("span", { class: "used-fold-title" }, h("span", { class: "used-fold-name" }, area), h("span", { class: "used-fold-n" }, rows.length.toLocaleString(undefined)), h("span", { class: "used-fold-mark", attrs: { "aria-hidden": "true" } }, isOpen ? "−" : "+")),
     h("span", { class: "used-split" }, ...counts),
   );
 }
@@ -334,6 +336,6 @@ function paint(): void {
   const focused = document.activeElement?.classList.contains("used-search") ?? false;
   // With figures the switch sits under the frame's top row, so Refresh is top right as on every page.
   const figures = readingView(reading).body === "figures";
-  root.replaceChildren(h("div", { class: "used" }, figures ? null : switcher, readingFrame(reading, () => body(report!), figures ? switcher : null), h("p",{ class: "used-foot" }, "Each Retire? comes to you as a card first. Nothing is removed by itself.")));
+  root.replaceChildren(h("div", { class: "used" }, figures ? null : switcher, readingFrame(reading, () => body(report!), figures ? switcher : null)));
   if (focused) root.querySelector<HTMLInputElement>(".used-search")?.focus();
 }

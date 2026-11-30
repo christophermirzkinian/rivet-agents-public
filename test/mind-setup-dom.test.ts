@@ -37,7 +37,15 @@ const open = async () => {
   unmount = mountShell(document.body.firstElementChild as HTMLElement);
   await settle();
 };
-const titleText = () => document.querySelector(".ms-title")?.textContent;
+const titleText = () => document.querySelector(".ms-title")?.textContent?.trim();
+/** Opens the (i) beside the title, reads its note and closes it again. */
+const titleTip = () => {
+  const tip = document.querySelector<HTMLButtonElement>(".ms-title .info-tip")!;
+  tip.click();
+  const lines = [...document.querySelectorAll(".info-pop p")].map((line) => line.textContent);
+  tip.click();
+  return lines;
+};
 const find = (text: string) => [...document.querySelectorAll<HTMLButtonElement>(".mind-setup button")].find((one) => (one.getAttribute("aria-label") ?? one.textContent ?? "").startsWith(text))!;
 const tap = async (text: string) => {
   find(text).click();
@@ -116,6 +124,8 @@ describe("the mind setup on a hosted machine", () => {
     await open();
     for (let i = 0; i < 5; i++) await tap("Skip");
     expect(titleText()).toBe("True or false?");
+    expect(titleTip()).toEqual(["Nothing is on until you tap True."]);
+    expect(document.querySelector(".ms-lead")?.textContent ?? "").not.toContain("Nothing is on until");
     expect(pressed()).toEqual([]);
     await tap("True: I want a list");
     await tap("False: I want my decisions");
@@ -148,6 +158,8 @@ describe("the mind setup on a hosted machine", () => {
     await open();
     await tap("Skip all");
     expect(titleText()).toBe("Pip doesn't know how you like things done yet");
+    expect(titleTip()).toEqual(["Five quick questions, one tap each. You can change or remove anything later."]);
+    expect(document.body.textContent).not.toContain("Five quick questions");
     expect(saved).toEqual([]);
     await tap("Answer 5 questions");
     expect(titleText()).toBe("How should Pip write to you?");

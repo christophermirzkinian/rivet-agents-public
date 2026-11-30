@@ -167,3 +167,163 @@ test("a fifth talk makes room by ending the talk heard from longest ago with no 
   await busy;
   for (const talk of ["a", "c", "d", "e"]) await runner.end({ talk }, ctx);
 });
+
+test("an end is heard at once: the turn under way is cut, and no answer or card goes out for the ended talk", async () => {
+  /** @type {{ closed: boolean }[]} */
+  const opened = [];
+  /** @type {(() => void) | null} */
+  let more = null;
+  const open = () => {
+    const me = { closed: false };
+    opened.push(me);
+    /** @type {(() => void) | null} */
+    let cut = null;
+    return {
+      get alive() { return !me.closed; },
+      close() {
+        me.closed = true;
+        cut?.();
+      },
+      ask() {
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield "First line.\n";
+            // Waits for the test, or for the session to close (which fails the turn, as openSession's does).
+            const closed = await new Promise((resolve) => {
+              more = () => resolve(false);
+              cut = () => resolve(true);
+            });
+            if (closed) throw new Error("the talk turn failed");
+            yield "Second line.";
+          },
+        };
+      },
+    };
+  };
+  /** @type {any[]} */
+  const replies = [];
+  /** @type {any[]} */
+  const cards = [];
+  const ctx = /** @type {any} */ ({
+    reply: async (/** @type {any} */ body) => (replies.push(body), { status: 200 }),
+    card: async (/** @type {any} */ body) => (cards.push(body), 201),
+    page: async () => ({ lines: [] }),
+    log: quiet,
+  });
+  const runner = createRunner({ bin: "/bin/claude", open: /** @type {any} */ (open) });
+  const running = runner.line({ talk: "t", line: "l1", text: "hi" }, ctx);
+  const queued = runner.line({ talk: "t", line: "l2", text: "and this" }, ctx);
+  const wrap = runner.wrap({ talk: "t" }, ctx);
+  while (!more) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(replies.length, 1, "the first line went out before the end");
+  const ending = runner.end({ talk: "t" }, ctx);
+  assert.equal(opened[0]?.closed, true, "the session closes as the end comes, not after the turn");
+  await Promise.all([running, queued, wrap, ending]);
+  assert.equal(replies.length, 1, "nothing more of the answer, and no done, for an ended talk");
+  assert.ok(!replies.some((body) => body.done), "no done post");
+  assert.equal(opened.length, 1, "the queued line opened no session");
+  assert.deepEqual(cards, [], "no card for an ended talk");
+  // Only what came before the end is let go: an event after it runs as any other (the shared contract's wrap).
+  more = null;
+  const after = runner.line({ talk: "t", line: "l3", text: "later" }, ctx);
+  while (!more) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(opened.length, 2, "a new session for the line after the end");
+  /** @type {() => void} */ (/** @type {unknown} */ (more))();
+  await after;
+  assert.equal(replies.at(-1)?.done, true, "a line after the end is answered");
+});
+
+test("lines and a wrap queued before an end stay let go after hundreds of other talks end", async () => {
+  let opened = 0;
+  const open = () => {
+    opened += 1;
+    return {
+      alive: true,
+      close() {},
+      ask() {
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield "An answer.";
+          },
+        };
+      },
+    };
+  };
+  /** @type {(() => void) | null} */
+  let release = null;
+  const held = new Promise((resolve) => (release = () => resolve({ status: 200 })));
+  /** @type {any[]} */
+  const cards = [];
+  const ctx = /** @type {any} */ ({
+    reply: async () => (opened === 1 ? held : { status: 200 }),
+    card: async (/** @type {any} */ body) => (cards.push(body), 201),
+    page: async () => ({ lines: [] }),
+    log: quiet,
+  });
+  const runner = createRunner({ bin: "/bin/claude", open: /** @type {any} */ (open) });
+  const running = runner.line({ talk: "t", line: "l1", text: "hi" }, ctx);
+  const queued = runner.line({ talk: "t", line: "l2", text: "and this" }, ctx);
+  const wrap = runner.wrap({ talk: "t" }, ctx);
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  await runner.end({ talk: "t" }, ctx);
+  for (let i = 0; i < 300; i++) await runner.end({ talk: `other-${i}` }, ctx);
+  /** @type {() => void} */ (/** @type {unknown} */ (release))();
+  await Promise.all([running, queued, wrap]);
+  assert.equal(opened, 1, "the queued line opened no session");
+  assert.deepEqual(cards, [], "no card for the ended talk");
+});
+
+test("hundreds of other talks ending never stop a talk that is still open", async () => {
+  const open = () => ({
+    alive: true,
+    close() {},
+    ask() {
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield '{"title":"Tidy the banner","points":[]}';
+        },
+      };
+    },
+  });
+  /** @type {(() => void) | null} */
+  let release = null;
+  const held = new Promise((resolve) => (release = () => resolve({ status: 200 })));
+  let replies = 0;
+  /** @type {any[]} */
+  const cards = [];
+  const ctx = /** @type {any} */ ({
+    reply: async () => (++replies === 1 ? held : { status: 200 }),
+    card: async (/** @type {any} */ body) => (cards.push(body), 201),
+    page: async () => ({ lines: [] }),
+    log: quiet,
+  });
+  const runner = createRunner({ bin: "/bin/claude", open: /** @type {any} */ (open) });
+  const running = runner.line({ talk: "a", line: "l1", text: "hi" }, ctx);
+  const queued = runner.line({ talk: "a", line: "l2", text: "and this" }, ctx);
+  const wrap = runner.wrap({ talk: "a" }, ctx);
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 300; i++) await runner.end({ talk: `other-${i}` }, ctx);
+  /** @type {() => void} */ (/** @type {unknown} */ (release))();
+  await Promise.all([running, queued, wrap]);
+  assert.ok(replies >= 2, "the queued line was answered");
+  assert.equal(cards.length, 1, "the wrap still made its card");
+});
+
+test("sendAnswer stops posting once the talk is over", async () => {
+  /** @type {any[]} */
+  const posts = [];
+  let over = false;
+  const ctx = /** @type {any} */ ({ reply: async (/** @type {any} */ body) => (posts.push(body), { status: 200 }), log: quiet });
+  const pieces = {
+    async *[Symbol.asyncIterator]() {
+      yield "One.";
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      over = true;
+      yield " Two.";
+    },
+  };
+  assert.equal(await sendAnswer(pieces, { talk: "t", line: "l" }, ctx, () => over), false);
+  assert.deepEqual(posts.map((body) => body.delta ?? null), ["One."]);
+  assert.ok(!posts.some((body) => body.done));
+});

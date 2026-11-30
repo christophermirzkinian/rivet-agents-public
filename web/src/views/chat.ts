@@ -112,6 +112,8 @@ const SETTLE_MS = 400;
 const CHAT_PAGE = 50;
 /** Within this many pixels of the top, the page before loads by itself. */
 const EARLIER_AT_PX = 160;
+/** A touch must move at least this far up or down from where it began to count as pulling a short Chat (not a tap's jitter). */
+const PULL_PX = 12;
 const EARLIER_FAILED = "Couldn't load earlier messages.";
 /** A search hit's conversation loads at most this many earlier pages looking for it. */
 const EARLIER_PAGES_MAX = 20;
@@ -1505,16 +1507,47 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
   });
   // A Chat shorter than the screen never scrolls: dragging or wheeling it down at the top is his scroll away and back,
   // once a drag (a new touch) or once a wheel gesture (after a second's pause), never on every event of one gesture.
+  // A drag counts only once its first finger moves PULL_PX up or down from where it began, more up or down than
+  // sideways: not a tap's jitter, nor a line's swipe to reply or save. Up counts as well as down, as on a phone the
+  // tall sheet takes a drag down as its own (it closes on a long one or a flick), and up is the content's. A second
+  // finger is the same gesture. One that comes while a page is loading is spent all the same, so it brings no page
+  // of its own once that one lands; it starts the run of pages again (EARLIER_PAGES_MAX) as any drag does.
+  // The first finger is let go once it lifts, and a touch that begins with two fingers tracks none: browsers reuse
+  // a lifted finger's identifier, so a stale start point would measure the new touch from the old one's place.
   let gesturePulled = false;
   let wheeledAt = -Infinity;
+  let touchedAt: { id: number; x: number; y: number } | null = null;
   const pullEarlier = (): void => {
-    if (gesturePulled || earlierArmed || scroller.scrollHeight - scroller.clientHeight > EARLIER_AT_PX) return;
+    if (gesturePulled || scroller.scrollHeight - scroller.clientHeight > EARLIER_AT_PX) return;
     gesturePulled = true;
     armEarlier();
     earlierAtTop();
   };
-  scroller.addEventListener("touchstart", () => (gesturePulled = false), { passive: true });
-  scroller.addEventListener("touchmove", pullEarlier, { passive: true });
+  const fingerDown = (event: TouchEvent): boolean => {
+    const start = touchedAt;
+    return start !== null && [...(event.touches ?? [])].some((one) => one.identifier === start.id);
+  };
+  const letGo = (event: TouchEvent): void => {
+    if (!fingerDown(event)) touchedAt = null;
+  };
+  scroller.addEventListener("touchstart", (event) => {
+    if ((event.touches?.length ?? 0) > 1) {
+      letGo(event);
+      return;
+    }
+    const finger = event.touches?.[0];
+    gesturePulled = false;
+    touchedAt = finger ? { id: finger.identifier, x: finger.clientX, y: finger.clientY } : null;
+  }, { passive: true });
+  scroller.addEventListener("touchend", letGo, { passive: true });
+  scroller.addEventListener("touchcancel", letGo, { passive: true });
+  scroller.addEventListener("touchmove", (event) => {
+    const start = touchedAt;
+    const finger = start && [...(event.touches ?? [])].find((one) => one.identifier === start.id);
+    if (!start || !finger) return;
+    const dy = Math.abs(finger.clientY - start.y);
+    if (dy >= PULL_PX && dy > Math.abs(finger.clientX - start.x)) pullEarlier();
+  }, { passive: true });
   scroller.addEventListener("wheel", (event) => {
     if (event.deltaY >= 0) return;
     if (event.timeStamp - wheeledAt >= 1000) gesturePulled = false;
@@ -2817,7 +2850,11 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     );
     loadingEarlier = { into, done };
     earlier.hidden = false;
-    const tall = scroller.scrollHeight;
+    // The thread's own laid-out height, not the scroller's scrollHeight: a browser never reports that below the
+    // scroller's height, so in a Chat shorter than the screen it could not grow and the first page would stop the run.
+    // Its offsetHeight, which a sheet's scale as it opens or closes does not change.
+    const drawn = () => thread.offsetHeight;
+    const tall = drawn();
     void done.finally(() => {
       if (loadingEarlier?.done !== done) return;
       loadingEarlier = null;
@@ -2828,13 +2865,15 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
       // until he scrolls (or drags) away and back, so opening Chat never pulls the whole history in. A Chat shorter
       // than the screen, which cannot scroll, asks for the one before at once while each page makes it taller; a page
       // with nothing new in it (held before) goes on to the one before. Either way at most EARLIER_PAGES_MAX come by
-      // themselves before a drag or scroll.
+      // themselves before a drag or scroll. A page landing while Chat is hidden (a search or a clip over it, the sheet
+      // put away) measures nothing, so it is not read as drawing nothing: Chat goes on asking once it shows again.
+      const shown = scroller.clientHeight > 0;
       const short = scroller.scrollHeight - scroller.clientHeight <= EARLIER_AT_PX;
       if (!seeking) earlierRun += 1;
       if (
         earliestPage === first ||
         earlierRun >= EARLIER_PAGES_MAX ||
-        (added > 0 && (scroller.scrollHeight <= tall || (!short && scroller.scrollTop <= EARLIER_AT_PX)))
+        (shown && added > 0 && (drawn() <= tall || (!short && scroller.scrollTop <= EARLIER_AT_PX)))
       )
         earlierArmed = false;
       // A search hit's loads ask for theirs themselves.

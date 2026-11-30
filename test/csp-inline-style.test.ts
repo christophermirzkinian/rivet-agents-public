@@ -77,7 +77,7 @@ describe("no inline style attributes in the web app", () => {
     for (const text of [
       "el.style.left = `${x}px`;",
       "Object.assign(el.style, { left: `${x}px` });",
-      'new Intl.NumberFormat("en-AU", { style: "percent" })',
+      'new Intl.NumberFormat("en-US", { style: "percent" })',
       "new Intl.RelativeTimeFormat(\"en\", { style: 'short' })",
       "function place(el: HTMLElement, style: Partial<Record<\"left\", string>>) {}",
       'h("span", { class: "x", attrs: { "data-style": "a", title: `${n}` } })',

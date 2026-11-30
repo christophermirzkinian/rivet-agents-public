@@ -155,7 +155,7 @@ test("collectCodex reads each home under its own CODEX_HOME, at most once per TT
   answer = { "aaa-1": unknown, "bbb-2": unknown };
   assert.deepEqual(labels(await pass()), ["cc***, week (stale) 7", "bb*** (signed out, no reading) 0"]);
   t = goodAt + CODEX_KEEP_MS + 1;
-  const since = new Intl.DateTimeFormat("en-AU", { timeZone: "Pacific/Auckland", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(goodAt);
+  const since = new Intl.DateTimeFormat("en-GB", { timeZone: "Pacific/Auckland", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(goodAt);
   assert.deepEqual(labels(await pass()), [`cc*** (no reading since ${since}) 0`, "bb*** (signed out, no reading) 0"]);
 });
 

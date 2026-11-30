@@ -68,7 +68,7 @@ const DEVICE_WORDS = /simctl (boot|openurl|launch)|open -a Simulator|emulator -a
 
 /** The log's time: `22/11/2026 20:53 <zone>`, in this machine's zone. @param {number} ms */
 const stampOf = (ms) =>
-  new Date(ms).toLocaleString("en-AU", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" }).replace(",", "");
+  new Date(ms).toLocaleString("en-GB", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" }).replace(",", "");
 
 /** owner/name from an origin URL, or "" @param {string} url */
 export const repoSlug = (url) => (url || "").trim().replace(/^(git@github\.com:|https:\/\/github\.com\/)/, "").replace(/\.git$/, "");

@@ -79,7 +79,7 @@ export class BridgeChannel {
   chatTextRefusal(text: string | undefined): string | null {
     if (text === undefined || chatWindowText([text]).length <= this.bridgeTextMax()) return null;
     if (this.features === null) return "The Mac's bridge hasn't connected since the server restarted. Try the long message again in a minute.";
-    return `The Mac's bridge needs updating before it can take a message this long. Keep it under ${this.bridgeTextMax().toLocaleString("en-AU")} characters for now.`;
+    return `The Mac's bridge needs updating before it can take a message this long. Keep it under ${this.bridgeTextMax().toLocaleString("en-US")} characters for now.`;
   }
 
   /** The most chat text, as typed (chatWindowText), the last bridge that connected takes whole. */

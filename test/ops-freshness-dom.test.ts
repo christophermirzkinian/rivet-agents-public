@@ -23,6 +23,17 @@ function fixture(): OpsResponse {
 function show(page: OpsPage) { unmount(); app.tab = "progress"; app.opsPage = page; mount(root); }
 const section = (id: string) => root.querySelector(`[data-section="${id}"]`)!;
 const line = (id: string) => section(id).querySelector(".ops-sec-line")!;
+/** The (i) on a runners stat, by its label: what it holds, or null with none (a-17). */
+const statTip = (label: string) => {
+  const stat = [...section("runners").querySelectorAll(".ops-stat")].find((one) => one.querySelector(".ops-stat-l")?.textContent?.trim() === label);
+  const button = stat?.querySelector<HTMLElement>(".info-tip.is-warn");
+  if (!button) return null;
+  button.click();
+  const lines = [...document.querySelectorAll(".info-pop p")].map((p) => p.textContent);
+  button.click();
+  expect(document.querySelector(".info-pop")).toBeNull();
+  return lines;
+};
 /** The named breaks of one kind: what Plan lists under Being done. */
 const broken = (kind: string) => failedItems(opsData.ops).filter((item) => item.kind === kind);
 beforeEach(() => {
@@ -69,13 +80,14 @@ it("expires Fly separately and honours missing dates and per-app failures", () =
 it("qualifies partial runner and job counts, including legacy snapshots", () => {
   show("machines");
   expect(line("runners").textContent).toContain("0+/0+ busy");
-  expect(section("runners").textContent).toContain("Runner list is a fetched sample");
+  expect(statTip("offline")).toEqual(["Runner list is a fetched sample; more runners may exist."]);
+  expect(section("runners").textContent).not.toContain("fetched sample");
   opsData.ops!.github!.runners!.complete = true;
   opsData.ops!.github!.runners!.detailsComplete = true;
   opsData.ops!.github!.queue!.jobsComplete = true;
   show("machines");
   expect(line("runners").textContent).toContain("2 jobs queued");
-  expect(section("runners").textContent).not.toContain("fetched sample");
+  expect(statTip("offline")).toBeNull();
 });
 
 it("dates retained readings from the failed source, not the new envelope", () => {
@@ -94,12 +106,13 @@ it("qualifies offline details separately from complete totals and explains the q
   expect(line("runners").textContent).toContain("0/0 busy");
   expect(line("runners").textContent).toContain("1+ offline");
   expect(line("runners").textContent).toContain("0+ jobs queued in sample");
-  const offline = [...section("runners").querySelectorAll(".ops-stat")].find((stat) => stat.querySelector(".ops-stat-l")?.textContent === "offline");
+  const offline = [...section("runners").querySelectorAll(".ops-stat")].find((stat) => stat.querySelector(".ops-stat-l")?.textContent?.trim() === "offline");
   expect(offline?.querySelector(".ops-stat-n")?.textContent).toBe("1+");
-  expect(section("runners").textContent).toContain("Checked 50 runs; job list may be incomplete.");
+  expect(statTip("jobs queued in sample")).toEqual(["Checked 50 runs; job list may be incomplete."]);
+  expect(section("runners").textContent).not.toContain("job list may be incomplete");
   opsData.ops!.github!.queue!.jobsComplete = true;
   show("machines");
-  expect(section("runners").textContent).not.toContain("job list may be incomplete");
+  expect(statTip("jobs queued")).toBeNull();
 });
 
 it("expires checks already fourteen minutes old after two minutes on the device", () => {

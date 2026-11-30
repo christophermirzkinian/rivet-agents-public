@@ -76,10 +76,10 @@ export function register(router: Router): void {
     json(response, 200, { results: ops.searchHistory(query) });
   });
 
-  router.on("GET", "/api/briefing", ({ request, response, url }) => {
+  // The latest briefing only: no screen looks a past one up by id.
+  router.on("GET", "/api/briefing", ({ request, response }) => {
     requireSession(request);
-    const id = url.searchParams.get("id");
-    json(response, 200, { briefing: id === null ? ops.latestBriefing() : ops.store.getBriefing(id) });
+    json(response, 200, { briefing: ops.latestBriefing() });
   });
 
   router.on("PUT", "/api/bridge/ops/github", async ({ request, response }) => {

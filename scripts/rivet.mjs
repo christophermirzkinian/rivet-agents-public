@@ -958,7 +958,7 @@ async function cost(o, d) {
   };
   if (o.sub === "list") {
     const doc = await list();
-    const money = (/** @type {number} */ aud) => `A$${Math.round(aud).toLocaleString("en-AU")}`;
+    const money = (/** @type {number} */ aud) => `A$${Math.round(aud).toLocaleString("en-US")}`;
     if (o.jsonOut) d.stdout(`${JSON.stringify(doc, null, 2)}\n`);
     else
       d.stdout(
@@ -1249,7 +1249,7 @@ async function unhold(o, d) {
     ],
     ["draft", () => ["left as it is; gh pr ready when it should merge"]],
   ]);
-  // Any hold the tools still read: they read every text, so name each one left.
+  // Any hold the merge tools still read: a hold label or a holds.json entry. Words in the PR text hold nothing.
   code = Math.max(
     code,
     await steps(d, [
@@ -1262,9 +1262,6 @@ async function unhold(o, d) {
             // As fileHolds reads them: an entry past its `until` holds nothing, and a card's several entries read as one.
             ...new Set(holds.filter((h) => Number(h.pr) === pr && !(h.until && Date.parse(h.until) <= Date.now())).map((h) => `holds.json: ${sanitizeLine(String(h.reason), 160)}`)),
             ...v.labels.filter((name) => isMergeHoldLabel(name)).map((name) => `label ${sanitizeLine(name, 60)}`),
-            // Found as written; shown from the text redacted whole, as a line taken out loses a secret's header.
-            ...(holdLine(v.body) !== null ? [`body: ${holdLine(redactKeepingLines(v.body)) ?? "[redacted]"}`] : []),
-            ...[...v.comments, ...v.others].flatMap((c) => (holdLine(c.body) !== null ? [`${c.url}: ${holdLine(redactKeepingLines(c.body)) ?? "[redacted]"}`] : [])),
           ];
           if (left.length) throw new Error(`edit these out by hand:\n${left.map((line) => `  ${sanitizeLine(line, 300)}`).join("\n")}`);
           return ["no hold left on the PR or in holds.json"];

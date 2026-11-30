@@ -1,10 +1,11 @@
-// Chat's Send delay: On/Off and 3, 5, 7 or 10 s, with a line saying what it is for. The last row of Chat's options menu. On, a message waits that long after his last line, its
+// Chat's Send delay: On/Off and 3, 5, 7 or 10 s, with an (i) saying what it is for. The last row of Chat's options menu. On, a message waits that long after his last line, its
 // countdown and Cancel showing, so he can take it back and edit it; Off, each line goes at once. Kept on the server
 // (/api/settings/chat-send-delay) so his phone and laptop have the same; read again each time the menu opens.
 import { CHAT_SEND_DELAY_SECONDS, DEFAULT_CHAT_SEND_DELAY, type ChatSendDelay } from "../../../src/shared/command.js";
 import { agentName } from "../cloud-agent.js";
 import * as cmd from "../command-api.js";
 import { h } from "../dom.js";
+import { infoTip } from "./info-tip.js";
 import { sameSession, StaleSession } from "../session.js";
 import { flash } from "./toast.js";
 
@@ -16,7 +17,7 @@ const TIMER =
 let saveQueue: Promise<unknown> = Promise.resolve();
 let newestSave = 0;
 
-/** The words under the row: what the delay is for, or what Off means. */
+/** The (i)'s words: what the delay is for, or what Off means. */
 export function sendDelayNote(delay: ChatSendDelay, agent = agentName()): string {
   return delay.on
     ? `Gives you a few seconds to cancel or edit a message before it goes to ${agent}.`
@@ -61,7 +62,9 @@ export function chatSendDelayRow(opts: { authFail?: (error: unknown) => boolean 
       `${seconds} s`,
     ),
   );
-  const note = h("p", { class: "chat-delay-note" });
+  const note = h("p", { class: "chat-delay-note", attrs: { hidden: "" } });
+  const tip = h("span", { class: "chat-delay-tip" });
+  let tipSays = "";
   const paint = () => {
     toggle.setAttribute("aria-checked", String(delay.on));
     toggle.disabled = !known;
@@ -70,7 +73,16 @@ export function chatSendDelayRow(opts: { authFail?: (error: unknown) => boolean 
       button.setAttribute("aria-checked", String(CHAT_SEND_DELAY_SECONDS[i] === delay.seconds));
       button.disabled = !known || !delay.on;
     });
-    note.textContent = !known && unread ? "Send delay couldn't be read. Close this menu and open it again." : sendDelayNote(delay);
+    const failed = !known && unread;
+    note.textContent = failed ? "Send delay couldn't be read. Close this menu and open it again." : "";
+    note.hidden = !failed;
+    // Drawn again only when its words change, so a repaint never shuts a note he has open.
+    // Until it is read there is no delay to explain; a failed read says so in the error.
+    const says = known ? sendDelayNote(delay) : "";
+    if (says !== tipSays) {
+      tipSays = says;
+      tip.replaceChildren(infoTip("Send delay", says ? [says] : []) ?? "");
+    }
   };
   const confirm = (saved: ChatSendDelay) => {
     confirmed = saved;
@@ -167,7 +179,7 @@ export function chatSendDelayRow(opts: { authFail?: (error: unknown) => boolean 
   const el = h(
     "div",
     { class: "chat-delay", attrs: { role: "group", "aria-label": "Send delay" } },
-    toggle,
+    h("div", { class: "chat-delay-head" }, toggle, tip),
     h("div", { class: "chat-size-row chat-delay-row" }, h("div", { class: "chat-size-choices" }, ...buttons), note),
   );
   return { el, refresh };

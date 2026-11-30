@@ -128,9 +128,9 @@ describe("words-when lint: one time style and one word per state", () => {
   });
 
   it("bites on a private clock format and on a replaced phrase", () => {
-    expect(lint(`const t = new Date().toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" });`)).toHaveLength(1);
+    expect(lint(`const t = new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });`)).toHaveLength(1);
     expect(lint(`const lede = "All clear";`)).toHaveLength(1);
-    expect(lint(`const f = new Intl.DateTimeFormat("en-AU", { hour: "numeric" });`)).toHaveLength(1);
+    expect(lint(`const f = new Intl.DateTimeFormat("en-US", { hour: "numeric" });`)).toHaveLength(1);
     expect(lint("const at = `was due ${x}`;")).toHaveLength(1);
     expect(lint(`const stage = "Live";`)).toHaveLength(1);
     expect(lint("const meta = `${minutes}m ago`;")).toHaveLength(1);
@@ -147,6 +147,6 @@ describe("words-when lint: one time style and one word per state", () => {
   });
 
   it("reads code only: comments, numbers and URLs pass", () => {
-    expect(lint(`// All clear\n/* was due 6pm, a week ago */\nconst n = (5).toLocaleString("en-AU");\nconst u = "https://x.test//a";`)).toEqual([]);
+    expect(lint(`// All clear\n/* was due 6pm, a week ago */\nconst n = (5).toLocaleString("en-US");\nconst u = "https://x.test//a";`)).toEqual([]);
   });
 });

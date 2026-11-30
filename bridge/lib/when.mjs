@@ -5,10 +5,10 @@
 // Times here carry their zone (ISO with Z or an offset, or epoch ms); a zoneless wall time is when.ts's alone.
 
 const TIME_ZONE = process.env.RIVET_TIME_ZONE || undefined;
-const CLOCK = new Intl.DateTimeFormat("en-AU", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: TIME_ZONE });
-const DAY = new Intl.DateTimeFormat("en-AU", { year: "numeric", month: "2-digit", day: "2-digit", timeZone: TIME_ZONE });
-const WEEKDAY = new Intl.DateTimeFormat("en-AU", { weekday: "short", timeZone: TIME_ZONE });
-const DATE = new Intl.DateTimeFormat("en-AU", { day: "numeric", month: "short", timeZone: TIME_ZONE });
+const CLOCK = new Intl.DateTimeFormat("en-GB", { hour: "numeric", minute: "2-digit", hourCycle: "h12", timeZone: TIME_ZONE });
+const DAY = new Intl.DateTimeFormat("en-GB", { year: "numeric", month: "2-digit", day: "2-digit", timeZone: TIME_ZONE });
+const WEEKDAY = new Intl.DateTimeFormat("en-GB", { weekday: "short", timeZone: TIME_ZONE });
+const DATE = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: TIME_ZONE });
 const MAX_MS = 8.64e15;
 
 /** @typedef {string | number | Date} At */

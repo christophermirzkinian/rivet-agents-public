@@ -163,7 +163,7 @@
 }
 
 /* Send delay (chat-send-delay.ts): the menu's last row, under a 1px line: its switch, 3 / 5 / 7 / 10 s (greyed
-   while Off) and a plain line saying what it is for. */
+   while Off) and an (i) saying what it is for. */
 .chat-delay {
   /* A column like the menu's own, so the switch's row spans it and the switch sits right, as Read aloud's does. */
   display: flex;
@@ -171,6 +171,23 @@
   margin-top: 4px;
   padding-top: 4px;
   border-top: 1px solid var(--line);
+}
+
+/* The (i) is a button of its own, so it sits beside the switch's row rather than in it. */
+.chat-delay-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chat-delay-head > .chat-delay-switch {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-delay-tip {
+  display: inline-flex;
+  padding-right: 6px;
 }
 
 .chat-delay-icon {
@@ -384,17 +401,6 @@
 }
 
 .chat-newest-count[hidden] {
-  display: none;
-}
-
-.chat-older {
-  display: flex;
-  width: 100%;
-  margin-bottom: 8px;
-  font-size: var(--fs-m);
-}
-
-.chat-older[hidden] {
   display: none;
 }
 

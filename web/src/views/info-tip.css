@@ -1,0 +1,83 @@
+/* An (i) beside a figure or a heading (a-17): a small circle to see, a thumb-sized place to tap. */
+.info-tip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin: -8px -6px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  vertical-align: middle;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.info-tip-i {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(22px * var(--text-scale));
+  height: calc(22px * var(--text-scale));
+  border: 1.5px solid currentcolor;
+  border-radius: 50%;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: calc(15px * var(--text-scale));
+  font-style: italic;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.info-tip-i::before {
+  content: "i";
+}
+
+.info-tip:hover,
+.info-tip[aria-expanded="true"] {
+  color: var(--text);
+}
+
+.info-tip:focus-visible {
+  outline: 2px solid var(--apricot);
+  outline-offset: -2px;
+}
+
+/* A note that changes what its figure means. */
+.info-tip.is-warn {
+  color: var(--apricot);
+}
+
+/* The note itself, over the page and inside the screen. */
+.info-pop {
+  position: fixed;
+  z-index: 60;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+  color: var(--text);
+  font-size: calc(16px * var(--text-scale));
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+}
+
+.info-pop:focus {
+  outline: none;
+}
+
+.info-pop p {
+  margin: 0;
+}
+
+.info-pop p + p {
+  margin-top: 8px;
+}

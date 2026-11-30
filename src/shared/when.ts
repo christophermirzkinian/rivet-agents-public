@@ -6,9 +6,9 @@
 export type At = string | number | Date;
 
 function formatters(timeZone: string | undefined) {
-  const zone = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat("en-AU", { ...options, ...(timeZone ? { timeZone } : {}) });
+  const zone = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat("en-GB", { ...options, ...(timeZone ? { timeZone } : {}) });
   return {
-    CLOCK: zone({ hour: "numeric", minute: "2-digit", hour12: true }),
+    CLOCK: zone({ hour: "numeric", minute: "2-digit", hourCycle: "h12" }),
     DAY: zone({ year: "numeric", month: "2-digit", day: "2-digit" }),
     WEEKDAY: zone({ weekday: "short" }),
     DATE: zone({ day: "numeric", month: "short" }),
@@ -17,7 +17,7 @@ function formatters(timeZone: string | undefined) {
     MONTH: zone({ month: "long" }),
     DAY_MONTH: zone({ day: "numeric", month: "long" }),
     MONTH_SHORT: zone({ month: "short" }),
-    HOUR: zone({ hour: "numeric", hour12: true }),
+    HOUR: zone({ hour: "numeric", hourCycle: "h12" }),
     MINUTE: zone({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
   };
 }

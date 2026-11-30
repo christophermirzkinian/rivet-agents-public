@@ -397,7 +397,7 @@ export function createOps(deps: OpsDeps) {
     return updated;
   }
 
-  /** What the app does not hold in memory: every stored reply, past briefings, the 14-day timeline. */
+  /** What the app does not hold in memory: every stored reply and the 14-day timeline. */
   function searchHistory(query: string): SearchItem[] {
     const items: SearchItem[] = [];
     for (const reply of deps.store.listReplies({ limit: 500 })) {
@@ -409,16 +409,6 @@ export function createOps(deps: OpsDeps) {
         at: reply.at,
         repo: reply.item.repo,
         open: { type: "reply", id: reply.id },
-      });
-    }
-    for (const briefing of opsStore.listBriefings(60)) {
-      items.push({
-        kind: "briefing",
-        key: `briefing:${briefing.id}`,
-        title: `${briefing.slot === "morning" ? "Morning" : "Evening"} briefing ${briefing.day}`,
-        detail: [briefing.headline, ...briefing.items.flatMap((item) => [item.title, ...item.lines]), ...briefing.notes.map((note) => note.text)].join(" "),
-        at: briefing.composedAt,
-        open: { type: "briefing", id: briefing.id },
       });
     }
     for (const day of timeline().days) {
@@ -733,7 +723,7 @@ export function createOps(deps: OpsDeps) {
   }
 
   /**
-   * The PR items no automation touches: PRs held (a hold label, a hold in the body, its comments or the holds file).
+   * The PR items no automation touches: PRs held (a hold label or the holds file, as every merge path reads a hold).
    * With GitHub's reading stale or missing, its last holds stand and
    * every PR record is held; a repo whose PR read failed is treated so for its own PRs.
    */

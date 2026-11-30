@@ -34,10 +34,10 @@ describe("showRivetWords", () => {
   });
 
   it("shows a PR title, a note and a label with the old name as Rivet, on the page and as it changes", async () => {
-    document.body.innerHTML = `<p id="title">#6511 Rivet notes: a hold card</p>`;
+    document.body.innerHTML = `<p id="title">#6511 Rivet: a quiet badge</p>`;
     stop = showRivetWords();
     expect(document.getElementById("title")!.textContent).toBe(
-      "#6511 Rivet notes: a hold card",
+      "#6511 Rivet: a quiet badge",
     );
 
     const card = document.createElement("article");
@@ -89,15 +89,15 @@ describe("showRivetWords", () => {
 
   it("keeps the keyboard on a control the page showed as Rivet when a redraw brings it back with the old name", async () => {
     const list = document.createElement("div");
-    list.innerHTML = `<button type="button" class="link">Rivet notes: a hold card</button>`;
+    list.innerHTML = `<button type="button" class="link">Rivet notes: a quiet badge</button>`;
     document.body.append(list);
     stop = showRivetWords();
     const was = list.querySelector("button")!;
     was.focus();
-    expect(was.textContent).toBe("Rivet notes: a hold card");
+    expect(was.textContent).toBe("Rivet notes: a quiet badge");
 
     const refocus = keepFocus(list);
-    list.innerHTML = `<button type="button" class="link">Rivet notes: a hold card</button>`;
+    list.innerHTML = `<button type="button" class="link">Rivet notes: a quiet badge</button>`;
     refocus();
     expect(document.activeElement).toBe(list.querySelector("button"));
   });

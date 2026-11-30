@@ -70,6 +70,16 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 const click = (selector: string) => page.querySelector<HTMLElement>(selector)!.click();
 const openService = (id: string) => click(`.cn-row[data-key="${id}"]`);
 const panel = () => page.querySelector<HTMLElement>(".cn-signin");
+/** What the (i) beside the service's name says, as one line (a-17); no such note sits on the page. */
+const note = () => {
+  expect(page.querySelector(".cn-note:not(.cn-how):not(.cn-passkey)")).toBeNull();
+  const button = page.querySelector<HTMLElement>(".cn-head .cn-name .info-tip")!;
+  button.click();
+  const lines = [...document.querySelectorAll(".info-pop p")].map((p) => p.textContent);
+  button.click();
+  expect(document.querySelector(".info-pop")).toBeNull();
+  return lines.join(" ");
+};
 const words = () => panel()?.querySelector(".cn-signin-words")?.textContent;
 const reconnectRows = () =>
   [...page.querySelectorAll<HTMLElement>(".cn-account")].filter((row) => row.querySelector('[data-use="connectors.reconnect"]')).map((row) => row.querySelector(".cn-name")?.textContent);
@@ -89,16 +99,37 @@ describe("the Connectors sheet in a window a device code alone signed in", () =>
       openService(id);
       expect(offered()).toBe(0);
       expect(page.querySelector(".cn-signin-btn")).toBeNull();
-      expect(page.querySelector(".cn-note:not(.cn-how)")?.textContent).toBe(
-        "Connect or add an account from a phone or computer signed in with a passkey. This page shows only each account's status: never a key, password or email.",
-      );
+      // Where to connect is what to do next, so it stays on the page; the (i) keeps only what the page shows.
+      expect(page.querySelector(".cn-passkey")?.textContent).toBe("Connect or add an account from a phone or computer signed in with a passkey.");
+      expect(note()).toBe("This page shows only each account's status: never a key, password or email.");
       click('[data-use="connectors.back"]');
     }
     // A service that never had a sign-in here keeps its own words.
     openService("github");
-    expect(page.querySelector(".cn-note:not(.cn-how)")?.textContent).toBe("This page shows only each account's status: never a key, password or email.");
+    expect(page.querySelector(".cn-passkey")).toBeNull();
+    expect(note()).toBe("This page shows only each account's status: never a key, password or email.");
     await settle();
     expect(asks).toEqual([]);
+  });
+});
+
+describe("a Claude plan's email", () => {
+  it("shows in brackets after the plan's name, none without one, and the note no longer says it never sees an email", () => {
+    connectorsPage.unmount();
+    const [claude, ...rest] = body.services;
+    const accounts = claude!.accounts.map((one, i) => (i < 2 ? { ...one, email: `account-${i + 1}@example.com` } : one));
+    opsData.connectors = { ...body, services: [{ ...claude!, accounts }, ...rest] };
+    connectorsPage.mount(page);
+    openService("claude");
+    expect([...page.querySelectorAll(".cn-account .cn-name")].map((one) => one.textContent)).toEqual(["Account 1 (account-1@example.com)", "Account 2 (account-2@example.com)", "Account 3"]);
+    // The closing bracket shares an unbreakable span with the domain's last character, and the breaks sit after the @
+    // and before the domain's last dot.
+    expect([...page.querySelectorAll(".cn-email-end")].map((one) => one.textContent)).toEqual(["m)", "m)"]);
+    expect(page.querySelector(".cn-email")?.innerHTML).toBe('(account-1@<wbr><span class="cn-email-domain">example<wbr>.co<span class="cn-email-end">m)</span></span>');
+    expect(note()).toBe("Signing in happens on Anthropic's own page. This app sees only each account's status and email: never a key or password.");
+    click('[data-use="connectors.back"]');
+    openService("github");
+    expect(note()).toBe("This page shows only each account's status: never a key, password or email.");
   });
 });
 
@@ -135,7 +166,7 @@ describe("the Connectors sign-in panel", () => {
     openService("chatgpt");
     expect(page.querySelector('[data-use="connectors.add"]')?.textContent).toBe("Add account");
     expect(page.querySelector(".cn-how")).toBeNull();
-    expect(page.querySelector(".cn-note")?.textContent).toBe("Signing in happens on OpenAI's own page. This app sees only each account's status: never a key, password or email.");
+    expect(note()).toBe("Signing in happens on OpenAI's own page. This app sees only each account's status: never a key, password or email.");
     click('[data-use="connectors.add"]');
     expect(last().body).toEqual({ service: "chatgpt", mode: "add" });
     expect(panel()?.querySelector(".cn-signin-title")?.textContent).toBe("Adding a ChatGPT account");
@@ -145,7 +176,8 @@ describe("the Connectors sign-in panel", () => {
     openService("fly");
     expect(page.querySelector(".cn-account")).not.toBeNull();
     expect(page.querySelector('[data-use="connectors.reconnect"], [data-use="connectors.connect"], [data-use="connectors.add"]')).toBeNull();
-    expect([...page.querySelectorAll(".cn-note")].map((one) => one.textContent)).toEqual(["Signed in on the Mac with Fly's own app.", "This page shows only each account's status: never a key, password or email."]);
+    expect([...page.querySelectorAll(".cn-note")].map((one) => one.textContent)).toEqual(["Signed in on the Mac with Fly's own app."]);
+    expect(note()).toBe("This page shows only each account's status: never a key, password or email.");
   });
 
   it("shows ChatGPT's how line when its four accounts are fine and the server offers no Add, so the sheet has no button", async () => {
@@ -168,7 +200,8 @@ describe("the Connectors sign-in panel", () => {
   it("shows a sign-in service's how line, and no button, while the server offers it none", async () => {
     openService("github");
     expect(page.querySelector('[data-use="connectors.reconnect"], [data-use="connectors.connect"], [data-use="connectors.add"]')).toBeNull();
-    expect([...page.querySelectorAll(".cn-note")].map((one) => one.textContent)).toEqual(["Signed in on the Mac with GitHub's own app.", "This page shows only each account's status: never a key, password or email."]);
+    expect([...page.querySelectorAll(".cn-note")].map((one) => one.textContent)).toEqual(["Signed in on the Mac with GitHub's own app."]);
+    expect(note()).toBe("This page shows only each account's status: never a key, password or email.");
   });
 
   it("titles an Add and labels Claude's code field where it can be seen", async () => {

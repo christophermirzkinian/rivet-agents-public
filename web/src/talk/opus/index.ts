@@ -4,7 +4,8 @@
 // voice he picked, then listens again. End asks for the wrap, and the card shows when the server has one.
 import "./talk.css";
 
-import { TALK_ASK, TALK_NOT_NOW, TALK_OFFLINE, TALK_USE, TALK_VOICE_KEY, type Talk, type TalkAnswer, type TalkCard, type TalkLine } from "../../../../src/shared/talk.js";
+import { MAX_TALK_LINES, MAX_TALK_TEXT, TALK_ASK, TALK_NOT_NOW, TALK_OFFLINE, TALK_USE, TALK_VOICE_KEY, type Talk, type TalkAnswer, type TalkCard, type TalkLine } from "../../../../src/shared/talk.js";
+import { ApiError } from "../../api.js";
 import { answerTalkCard, getTalk, sendTalkLine, startTalk, talkState, talkStream, wrapTalk } from "../api.js";
 import type { TalkDeps, TalkUnmount } from "../index.js";
 
@@ -26,8 +27,111 @@ const STREAM_REOPEN_MAX_MS = 60_000;
 const STREAM_REOPEN_TRIES = 6;
 /** Chrome can stop a long utterance part-way with no end event (as web/src/voice.ts PIECE_MAX): pieces stay short. */
 const PIECE_MAX = 250;
-/** A piece not done this long after it began speaking is taken as done, so a call never sits on "Speaking…". */
+/** A piece not done this long after it began speaking is cancelled and taken as done, so a call never sits on "Speaking…". */
 const pieceWaitMs = (text: string) => 5_000 + text.length * 150;
+/** A listener that throws on start this many times in a row ends the call, so he can type. */
+const EAR_START_TRIES = 3;
+/**
+ * A card answer the server has not taken is tried again under the same tap, waiting longer each time up to the most,
+ * until it is taken or refused: his tap is never lost. Kept on the phone (by card id) until then, so a reload, or a new
+ * talk, still sends it.
+ */
+const CARD_ANSWER_WAIT_MS = 1_000;
+const CARD_ANSWER_WAIT_MAX_MS = 30_000;
+/** An id as the server makes them (a UUID): anything else read back from the phone's storage is dropped, never put in a path. */
+const ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isId = (value: unknown): value is string => typeof value === "string" && ID_SHAPE.test(value);
+/**
+ * A record kept on the phone under `key`, by id. Each entry is read back only if `valid` (so a changed one can't reach
+ * a request), and while the phone will not store it (full or blocked) the last write is held in memory instead, so
+ * nothing kept is lost before a reload. At most `cap` entries, newest last.
+ */
+const keptStore = <T>(key: string, valid: (id: string, entry: unknown) => entry is T, cap = Infinity) => {
+  let held: Record<string, T> | null = null;
+  const read = (): Record<string, T> => {
+    if (held) return { ...held };
+    try {
+      const value = JSON.parse(localStorage.getItem(key) ?? "{}") as unknown;
+      if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+      return Object.fromEntries(Object.entries(value).filter(([id, entry]) => valid(id, entry))) as Record<string, T>;
+    } catch {
+      return {};
+    }
+  };
+  const write = (all: Record<string, T>) => {
+    const kept = Object.fromEntries(Object.entries(all).slice(-cap));
+    try {
+      if (Object.keys(kept).length) localStorage.setItem(key, JSON.stringify(kept));
+      else localStorage.removeItem(key);
+      held = null;
+    } catch {
+      held = kept;
+    }
+  };
+  return { read, write };
+};
+const ANSWERS_KEY = "talk.opus.answers";
+type PendingAnswer = { talk: string; clientId: string; choice: TalkAnswer };
+const answers = keptStore(ANSWERS_KEY, (id, entry): entry is PendingAnswer => {
+  const kept = entry as Partial<PendingAnswer> | null;
+  return isId(id) && !!kept && isId(kept.talk) && isId(kept.clientId) && (kept.choice === "ask" || kept.choice === "not-now");
+});
+const readPending = answers.read;
+const writePending = answers.write;
+/**
+ * His lines the server stored unsent (the Mac never had them), by line id: the clientId and the words as the server
+ * stored them (redacted, so no secret he typed is kept on the phone), which "Send again" posts once more (the server
+ * reads the words redacted, takes the same clientId and words, and sends it on). Kept on the phone, so a reload can
+ * still send them; as many as a talk can hold.
+ */
+/**
+ * His sends that failed (the server never had them), by clientId: each stays in the talk as a row of its own with
+ * "Send again", and the same words typed again go under the same clientId, so the server keeps one line. Held only in
+ * memory (the words as typed, so never stored on the phone), past the sheet closing: reopened, the rows are there.
+ */
+const failedSends = new Map<string, { talk: string | null; text: string }>();
+/**
+ * The clientId each send went under, talk by talk. The server keeps a clientId to the talk it first reached, and a
+ * send whose answer was lost may be there, so one moved to another talk goes there under an id of its own: a copy left
+ * in an ended talk loses nothing, where his words refused as "already used" would. Each talk's id is kept for good, so
+ * the line sent there again, from any sheet or after it sent, is the one line the server already has.
+ */
+const wireIds = new Map<string, Map<string, string>>();
+const wireId = (clientId: string, at: string) => {
+  let byTalk = wireIds.get(clientId);
+  if (!byTalk) wireIds.set(clientId, (byTalk = new Map()));
+  let id = byTalk.get(at);
+  if (!id) byTalk.set(at, (id = byTalk.size ? crypto.randomUUID() : clientId));
+  return id;
+};
+/**
+ * The open sheet's rows of failed sends: one that fails after its own sheet closed is drawn in the one open now, and
+ * one a closed sheet's queued line sends after all leaves it.
+ */
+let liveSheet: { show: (clientId: string) => void; drop: (clientId: string) => void } | null = null;
+const UNSENT_KEY = "talk.opus.unsent";
+const UNSENT_KEPT = MAX_TALK_LINES;
+type UnsentLine = { clientId: string; text: string };
+const unsentStore = keptStore(
+  UNSENT_KEY,
+  (id, entry): entry is UnsentLine => {
+    const kept = entry as Partial<UnsentLine> | null;
+    // Keyed by line id, which only finds the row on screen; the clientId goes in a body.
+    return id.length > 0 && id.length <= 200 && !!kept && isId(kept.clientId) && typeof kept.text === "string" && kept.text.length > 0 && kept.text.length <= MAX_TALK_TEXT;
+  },
+  UNSENT_KEPT,
+);
+const readUnsent = unsentStore.read;
+const writeUnsent = unsentStore.write;
+/**
+ * The server's refusals of a card answer (src/server/routes/talk.ts answer): a bad answer, no such talk, the card gone or
+ * answered otherwise, no room for another ask. Any other failure (no answer, which api.ts reads as 0; the server's own
+ * trouble; a lapsed sign-in; Talk switched off, a 404 "not found" from the route's gate) keeps the answer to try again.
+ */
+const CARD_REFUSED = new Set([400, 409, 507]);
+const NO_TALK = "no such talk";
+const cardRefused = (err: unknown) => err instanceof ApiError && (CARD_REFUSED.has(err.status) || (err.status === 404 && err.message === NO_TALK));
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** `text` in pieces of at most PIECE_MAX, cut at a sentence or a word (as web/src/voice.ts pieces). */
 function speechPieces(text: string): string[] {
@@ -101,6 +205,34 @@ const voiceToUse = (): SpeechSynthesisVoice | null => {
 
 const newId = () => crypto.randomUUID();
 
+/** How much shorter than the window the visible part is before a keyboard counts as open (as views/sheet.ts's). */
+const KEYBOARD_MIN_PX = 120;
+/**
+ * Fits the fixed pane to the part of the screen above the keyboard. Inside Rivet's sheet (which has its own layer, so
+ * a fixed pane is placed within it, not the window) the pane starts at the sheet's top: the fit is measured from where
+ * the pane's box really starts, so its bottom still ends at the keyboard. Returns its undo.
+ */
+const fitPane = (pane: HTMLElement): (() => void) => {
+  const viewport = window.visualViewport;
+  if (!viewport) return () => {};
+  const fit = () => {
+    pane.style.bottom = "auto";
+    pane.style.top = "0px";
+    const box = pane.getBoundingClientRect().top;
+    const top = Math.max(0, viewport.offsetTop - box);
+    pane.style.top = `${top}px`;
+    pane.style.height = `${Math.max(0, viewport.offsetTop + viewport.height - box - top)}px`;
+    pane.classList.toggle("is-keyboard", viewport.height < window.innerHeight - KEYBOARD_MIN_PX);
+  };
+  fit();
+  viewport.addEventListener("resize", fit);
+  viewport.addEventListener("scroll", fit);
+  return () => {
+    viewport.removeEventListener("resize", fit);
+    viewport.removeEventListener("scroll", fit);
+  };
+};
+
 /** iPhone and iPad, the iPad's desktop-mode Safari included (it says Macintosh, with a touch screen). */
 const onIOS = () => /iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 
@@ -137,6 +269,20 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
   let speechRun = 0;
   const utterances = new Set<SpeechSynthesisUtterance>();
   let resuming: Promise<void> | null = null;
+  /** His lines still on their way to the server: Wrap up waits for them, so the wrap never comes before his last line. */
+  const sending = new Set<Promise<void>>();
+  /** The rows on screen of the failed sends (`failedSends`), by clientId. */
+  const failedRows = new Map<string, { row: HTMLElement; again: HTMLElement }>();
+  /** His lines one after another: each goes once the one before it is done, so the server has them in the order sent. */
+  let lastSend: Promise<void> = Promise.resolve();
+  /** The id of the card on screen, so a late answer to an older card never replaces a newer one. */
+  let shownCard: string | null = null;
+  /** Card answers on their way, by card id: one post loop each. */
+  const answering = new Set<string>();
+  /** Listener starts that threw in a row. */
+  let earStartFails = 0;
+  /** Undoes the sheet's fit above the keyboard, while it is open. */
+  let unfit: (() => void) | null = null;
 
   const open = el("button", "talk-open", "Talk", TALK_USE.open);
   open.setAttribute("aria-label", "Talk it through");
@@ -170,6 +316,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
   const foot = el("div", "talk-foot");
   const input = el("textarea", "talk-input", undefined, TALK_USE.input);
   input.rows = 1;
+  input.maxLength = MAX_TALK_TEXT;
   input.placeholder = "Say it here";
   input.setAttribute("aria-label", "Your line");
   const send = el("button", "talk-send", "Send", TALK_USE.send);
@@ -199,8 +346,125 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     row.textContent = line.text;
     row.classList.toggle("talk-streaming", line.state === "streaming");
     row.classList.toggle("talk-unsent", line.unsent === true);
+    // His line the Mac never had: "Send again", under the row, while the phone still has what it was posted with.
+    const next = row.nextElementSibling as HTMLElement | null;
+    const shown = next?.dataset.resend === line.id ? next : null;
+    const kept = line.who === "you" && line.unsent === true ? readUnsent()[line.id] : undefined;
+    if (line.who === "you" && !line.unsent) forgetUnsent(line.id);
+    if (kept && !shown) {
+      const again = el("button", "talk-resend", "Send again");
+      again.dataset.resend = line.id;
+      again.addEventListener("click", () => void sendAgain(line.id, again));
+      row.after(again);
+    } else if (!kept && shown) shown.remove();
     list.scrollTop = list.scrollHeight;
   };
+
+  const forgetUnsent = (id: string) => {
+    const unsent = readUnsent();
+    if (!(id in unsent)) return;
+    delete unsent[id];
+    writeUnsent(unsent);
+  };
+
+  /** Posts an unsent line again under its own clientId, so the server sends it on to the Mac rather than add another. */
+  // Through sendLine, as any line: Wrap up waits for it, and in a call its answer is waited on and said.
+  const sendAgain = async (id: string, button: HTMLButtonElement) => {
+    const kept = readUnsent()[id];
+    const at = lines.get(id)?.talk ?? talk?.id;
+    if (!at || !kept || button.disabled) return;
+    // In a call, as for a failed send's Send again: only while the call listens, which it stops at once.
+    if (call !== "off" && call !== "listening") return;
+    if (call !== "off") {
+      stopEar();
+      setCall("sending", "Thinking…");
+    }
+    button.disabled = true;
+    await sendLine(kept.text, { talk: at, clientId: kept.clientId });
+    button.disabled = false;
+  };
+
+  /** A failed send's row: dimmed, with "Send again" under it, at the end of the talk (drawn once, then moved there). */
+  const showFailed = (clientId: string) => {
+    let shown = failedRows.get(clientId);
+    if (!shown) {
+      const kept = failedSends.get(clientId);
+      if (!kept) return;
+      const row = el("p", "talk-line talk-you talk-unsent", kept.text, TALK_USE.line);
+      row.dataset.failed = clientId;
+      const again = el("button", "talk-resend", "Send again");
+      again.addEventListener("click", async () => {
+        const now = failedSends.get(clientId);
+        if (!now || again.disabled) return;
+        // In a call, one line at a time: a tap goes only while the call listens, and the call stops listening at
+        // once, so a second tap meanwhile never sends over the answer it waits on.
+        if (call !== "off" && call !== "listening") return;
+        if (call !== "off") {
+          stopEar();
+          setCall("sending", "Thinking…");
+        }
+        again.disabled = true;
+        await sendLine(now.text, { talk: now.talk, clientId });
+        again.disabled = false;
+      });
+      shown = { row, again };
+      failedRows.set(clientId, shown);
+    }
+    list.append(shown.row, shown.again);
+  };
+  /** The failed sends that belong in the talk on screen (`forTalk`), or that were sent before any talk began. */
+  const showFailedFor = (forTalk: string | null) => {
+    for (const [clientId, kept] of failedSends) if (kept.talk === null || kept.talk === forTalk) showFailed(clientId);
+  };
+  /** A send that failed: a row of its own in the talk, kept past the sheet closing, until it sends. */
+  const keepFailed = (at: string | null, clientId: string, words: string) => {
+    failedSends.set(clientId, { talk: at, text: words });
+    if (gone) return liveSheet?.show(clientId);
+    showFailed(clientId);
+    list.scrollTop = list.scrollHeight;
+  };
+  const dropRow = (clientId: string) => {
+    const shown = failedRows.get(clientId);
+    shown?.again.remove();
+    shown?.row.remove();
+    failedRows.delete(clientId);
+  };
+  const dropFailed = (clientId: string) => {
+    dropRow(clientId);
+    failedSends.delete(clientId);
+    if (gone) liveSheet?.drop(clientId);
+  };
+  /** A failed send still waiting on Send again, in the talk on screen (or from before any talk began). */
+  // With no talk known yet, any failed send is this talk's: whichever talk comes up takes it over.
+  const failedHere = () => [...failedSends.values()].some((kept) => !talk || kept.talk === null || kept.talk === talk.id);
+  /** The first failed send of the talk on screen sent before `clientId` (any, when `clientId` is a new line's). */
+  const earlierFailed = (clientId: string) => {
+    for (const [id, kept] of failedSends) {
+      if (id === clientId) return null;
+      // With no talk known yet, any failed send counts: whichever talk comes up takes it over.
+      if (!talk || kept.talk === null || kept.talk === talk.id) return { clientId: id, ...kept };
+    }
+    return null;
+  };
+  /**
+   * Once the talk on screen is known: a failed send of another talk (ended, or replaced) goes to this one, as one from
+   * before any talk began does, so his words are never left in a talk he can no longer reach.
+   */
+  const adoptFailed = (forTalk: string) => {
+    for (const kept of failedSends.values()) if (kept.talk !== forTalk) kept.talk = null;
+    showFailedFor(forTalk);
+  };
+  // Reopened: every failed send is on screen at once, even with the server out of reach; the talk's load sorts them.
+  for (const clientId of failedSends.keys()) showFailed(clientId);
+  // A closed sheet's failed send, drawn here, is this talk's, as adoptFailed makes the ones here at opening.
+  const drawFailed = (clientId: string) => {
+    const kept = failedSends.get(clientId);
+    if (kept && talk && kept.talk !== talk.id) kept.talk = null;
+    showFailed(clientId);
+    list.scrollTop = list.scrollHeight;
+  };
+  const sheet = { show: drawFailed, drop: dropRow };
+  liveSheet = sheet;
 
   /**
    * One row as it now stands. The stream sends rows in order, and each replaces the held one: a shorter row that is not
@@ -221,6 +485,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
   const renderCard = (card: TalkCard | null) => {
     cardSlot.replaceChildren();
     wrap.hidden = false;
+    shownCard = card && talk ? card.id : null;
     if (!card || !talk) return;
     const box = el("div", "talk-card", undefined, TALK_USE.card);
     box.append(el("p", "talk-card-title", card.title));
@@ -237,6 +502,8 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
       ask.addEventListener("click", answer("ask"));
       notNow.addEventListener("click", answer("not-now"));
       row.append(ask, notNow);
+      // An answer kept from before (a reload while it was on its way) is still going: no second choice meanwhile.
+      if (readPending()[card.id]) ask.disabled = notNow.disabled = true;
       box.append(row);
     } else box.append(el("p", "talk-card-state", card.state === "asked" ? "Made it an ask" : "Not now"));
     cardSlot.append(box);
@@ -244,16 +511,72 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     wrap.hidden = card.state === "offered";
   };
 
-  const answerCard = async (card: TalkCard, choice: TalkAnswer) => {
+  /**
+   * His tap on the card, recorded against the talk the card is in, even when a new talk has started by the time the
+   * server answers: only drawing the answer is left out then, since the card on screen is the new talk's. A post that
+   * got no answer is tried again as the same tap (the server answers a repeat of the same choice as it did the first).
+   */
+  const answerCard = (card: TalkCard, choice: TalkAnswer) => {
     if (!talk) return;
-    for (const button of cardSlot.querySelectorAll("button")) button.disabled = true;
-    try {
-      const { card: answered } = await answerTalkCard(talk.id, newId(), card.id, choice);
-      streamSeq += 1;
-      renderCard(answered);
-    } catch {
-      for (const button of cardSlot.querySelectorAll("button")) button.disabled = false;
+    const pending = readPending();
+    if (!pending[card.id]) {
+      pending[card.id] = { talk: talk.id, clientId: newId(), choice };
+      writePending(pending);
     }
+    for (const button of cardSlot.querySelectorAll("button")) button.disabled = true;
+    void postAnswer(card.id);
+  };
+
+  const forgetPending = (cardId: string) => {
+    const pending = readPending();
+    if (!(cardId in pending)) return;
+    delete pending[cardId];
+    writePending(pending);
+  };
+
+  /**
+   * Posts a kept card answer until the server takes it or refuses it (a bad answer, a card gone or answered otherwise,
+   * no room for another ask): anything else (no answer, the server's trouble, a lapsed sign-in) is tried again later.
+   * The answer is drawn only while its card is still the one on screen.
+   */
+  const postAnswer = async (cardId: string) => {
+    if (answering.has(cardId)) return;
+    answering.add(cardId);
+    try {
+      for (let tries = 0; !gone; tries++) {
+        const kept = readPending()[cardId];
+        if (!kept) return;
+        const here = () => !gone && talk?.id === kept.talk && shownCard === cardId;
+        try {
+          const { card: answered } = await answerTalkCard(kept.talk, kept.clientId, cardId, kept.choice);
+          forgetPending(cardId);
+          if (!here()) return;
+          streamSeq += 1;
+          showOffline(null);
+          renderCard(answered);
+          return;
+        } catch (err) {
+          if (gone) return;
+          const message = err instanceof Error && err.message ? err.message : TALK_OFFLINE;
+          if (cardRefused(err)) {
+            forgetPending(cardId);
+            if (here()) {
+              showOffline(message);
+              for (const button of cardSlot.querySelectorAll("button")) button.disabled = false;
+            }
+            return;
+          }
+          if (here()) showOffline(`${message} Your answer is kept and goes once the server takes it.`);
+          await sleep(Math.min(CARD_ANSWER_WAIT_MAX_MS, CARD_ANSWER_WAIT_MS * 2 ** tries));
+        }
+      }
+    } finally {
+      answering.delete(cardId);
+    }
+  };
+  /** Answers kept from before (a reload, or a talk that has since ended) go now. */
+  const flushAnswers = () => {
+    for (const cardId of Object.keys(readPending())) void postAnswer(cardId);
   };
 
   const listen = (id: string) => {
@@ -305,17 +628,25 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     return true;
   };
 
+  /** The open talk the server listed whose page has not loaded yet: it, not a new one, is the talk to send to. */
+  let unloaded: string | null = null;
   /** The open talk of this build, or a new one, once. */
   const ensureTalk = async (): Promise<Talk> => {
-    // An open talk still loading is the one to send to, not a new one.
+    // An open talk still loading is the one to send to, not a new one; one that would not load (offline when the
+    // sheet opened) is looked for again first.
+    resume();
     if (resuming) await resuming;
     if (talk && !talk.endedAt) return talk;
+    // An open talk whose lines would not load is still his talk: the line waits as a failed send, never starting another.
+    if (unloaded) throw new Error(TALK_OFFLINE);
     starting ??= (async () => {
       const made = (await startTalk(newId())).talk;
       if (gone) return made;
       talk = made;
       lines.clear();
       list.replaceChildren();
+      // A send that failed before any talk began stays on screen in the talk it will go to.
+      adoptFailed(made.id);
       renderCard(null);
       listen(made.id);
       return made;
@@ -370,36 +701,105 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     try {
       const state = await talkState();
       const open = state.talks.find((one) => !one.endedAt && one.build === _deps.build);
+      unloaded = open && !talk ? open.id : null;
       if (!open || gone || talk) return;
-      talk = open;
+      // The talk is the sheet's only once its lines are in: one whose page would not load is looked for again later,
+      // and its stream opened then, rather than kept half-loaded with no stream for his answers.
       const page = await getTalk(open.id);
-      if (gone) return;
+      if (gone || talk) return;
+      talk = open;
+      unloaded = null;
       for (const line of page.lines) {
         lines.set(line.id, line);
         lineRow(line);
         if (line.who === "rivet") said.set(line.id, speechLines(line.text, true).length);
       }
+      // His failed sends from before the sheet last closed are still here, after the talk's lines.
+      adoptFailed(open.id);
       renderCard(page.talk.card);
       listen(open.id);
     } catch {}
   };
 
-  const sendLine = async (text: string) => {
+  /** `again`: a line already on screen (unsent, or a failed send), posted once more under its own clientId. */
+  type Again = { talk: string | null; clientId: string };
+  const sendLine = (text: string, again?: Again): Promise<void> => {
     const words = text.trim();
-    if (!words) return;
+    if (!words) return Promise.resolve();
+    const job = lastSend.then(() => postLine(words, again)).finally(() => sending.delete(job));
+    lastSend = job.catch(() => {});
+    sending.add(job);
+    return job;
+  };
+
+  /** `quiet`: an earlier failed line sent ahead of this one; in a call its answer is shown, and only the last is said. */
+  const postLine = async (words: string, again?: Again, quiet = false) => {
     showOffline(null);
+    // The talk on screen is known first (looked for again if it would not load), so the failed sends it took over are
+    // the ones sent ahead of this line, to it.
+    resume();
+    if (resuming) await resuming;
+    // The same words as a failed send go under the clientId they failed with, so the server keeps one line, and that
+    // send's row is the one this sends.
+    // With no talk on screen, any failed send is the one these words are, as earlierFailed counts it, so it is not
+    // sent ahead of them and then sent again as a new line.
+    const before = again ?? [...failedSends].map(([clientId, kept]) => ({ clientId, ...kept })).find((kept) => kept.text === words && (!talk || kept.talk === null || kept.talk === talk.id));
+    const clientId = before?.clientId ?? newId();
+    // A failed send goes to the talk it is kept for now: the talk on screen took it over if its own is out of reach.
+    // One sent ahead, or typed again, with no talk known goes to the talk this line goes to, never back to its own.
+    const kept = failedSends.get(clientId);
+    let at = !again && !talk ? null : before?.talk != null && kept ? kept.talk : (before?.talk ?? null);
+    // A line goes only after the talk's earlier ones: one that failed before it is sent first, and while that still
+    // fails this one waits behind it as a row of its own, so typed wrap-up words never sum up a talk without it.
+    // With no talk known, the earlier one goes to the talk this one is sent to, which takes it over.
+    for (let first = earlierFailed(clientId); first; first = earlierFailed(clientId)) {
+      await postLine(first.text, { talk: talk ? first.talk : null, clientId: first.clientId }, true);
+      if (failedSends.has(first.clientId)) {
+        if (!before) keepFailed(at ?? talk?.id ?? null, clientId, words);
+        return;
+      }
+    }
+    // In a call the phone stops listening while this one goes, as for a line it heard: nothing it hears meanwhile is sent.
+    if (call !== "off") {
+      stopEar();
+      setCall("sending", "Thinking…");
+    }
     try {
-      const current = await ensureTalk();
+      at ??= (await ensureTalk()).id;
       revive();
-      const sent = await sendTalkLine(current.id, newId(), words);
+      const wire = wireId(clientId, at);
+      const sent = await sendTalkLine(at, wire, words);
+      dropFailed(clientId);
+      // Kept as the server stored it (redacted): the server reads it the same, so Send again still matches.
+      if (sent.line.unsent) writeUnsent({ ...readUnsent(), [sent.line.id]: { clientId: wire, text: sent.line.text } });
       if (gone) return;
       heardLine(sent.line);
+      // A line that went to a talk not on screen has no answer here to say: a call listens again rather than wait.
+      if (talk?.id !== at) {
+        if (call !== "off" && !quiet) hearAgain();
+        return;
+      }
       showOffline(sent.offline ?? null);
-      if (call !== "off") {
+      if (call !== "off" && !quiet) {
         if (sent.offline || sent.wrap) hearAgain();
         else awaitAnswer(sent.line.id);
       }
     } catch (err) {
+      // Words the server can never take as they are (a 400: too long, say; a 409: the talk is full or has ended) go
+      // back in the box to change, not to a row that could only fail again and hold up Wrap up. With the sheet closed
+      // meanwhile there is no box: they are kept as a failed send, like any other, and are there when it opens.
+      if (!gone && err instanceof ApiError && (err.status === 400 || err.status === 409)) {
+        dropFailed(clientId);
+        input.value = input.value.trim() ? `${words}\n${input.value}` : words;
+      }
+      // His words are not lost: a failed send stays in the talk as its own row, ready to send again.
+      else if (!before) keepFailed(at, clientId, words);
+      else if (at && failedSends.has(clientId)) {
+        failedSends.get(clientId)!.talk = at;
+        // A closed sheet's retry, sent to its own talk, leaves the row the open sheet's, as the open sheet drew it.
+        if (gone) liveSheet?.show(clientId);
+      }
+      if (gone) return;
       showOffline(err instanceof Error && err.message ? err.message : TALK_OFFLINE);
       if (call !== "off") hearAgain();
     }
@@ -407,6 +807,15 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
 
   const askWrap = async () => {
     try {
+      // A line still on its way goes first: the wrap sums up the talk with it.
+      while (sending.size) await Promise.allSettled([...sending]);
+      resume();
+      if (resuming) await resuming;
+      // One that failed is sent again first, or the card would leave it out.
+      if (failedHere()) {
+        showOffline("A line did not send. Tap Send again on it, then Wrap up.");
+        return;
+      }
       const current = await ensureTalk();
       // The card comes over the stream.
       revive();
@@ -498,8 +907,18 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
       utterance.onend = finish;
       utterance.onerror = finish;
       utterances.add(utterance);
-      // Its end can still be lost (iOS pausing speech on a lock, a stop part-way): the call goes on all the same.
-      watchdog = setTimeout(finish, pieceWaitMs(text));
+      // Its end can still be lost (iOS pausing speech on a lock, a stop part-way): the call goes on all the same, and
+      // the piece is cancelled first, so it never speaks over the next one or the open microphone.
+      // Only within its own call: a stopped call has cancelled its speech already, and the next call's must go on.
+      watchdog = setTimeout(() => {
+        if (finished) return;
+        if (run === speechRun) {
+          try {
+            speechSynthesis.cancel();
+          } catch {}
+        }
+        finish();
+      }, pieceWaitMs(text));
       try {
         speechSynthesis.speak(utterance);
       } catch {
@@ -516,13 +935,19 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
   };
 
+  /** Call needs a phone that listens and has an Australian or British voice to speak in: without one it would be silent. */
+  const canCall = () => RecognitionClass() !== null && talkVoices().length > 0;
+
   const setCall = (state: CallState, words: string) => {
     call = state;
     callStatus.textContent = words;
     pane.dataset.call = state;
   };
 
+  let hearTimer: ReturnType<typeof setTimeout> | null = null;
   const stopEar = () => {
+    if (hearTimer) clearTimeout(hearTimer);
+    hearTimer = null;
     const was = ear;
     ear = null;
     if (was) {
@@ -565,7 +990,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     next.onend = () => {
       if (ear !== next) return;
       ear = null;
-      if (!heard && call === "listening") setTimeout(hear, 250);
+      if (!heard && call === "listening") hearLater(250);
     };
     // As dictation does: only a silence or an abort listens again. Anything else (a denied microphone, no connection
     // for the phone's recogniser) would only fail again, so the call ends and he can type.
@@ -583,9 +1008,25 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     setCall("listening", "Listening…");
     try {
       next.start();
+      earStartFails = 0;
     } catch {
-      setTimeout(hear, 500);
+      if (ear === next) ear = null;
+      // A listener that will not start (the mic held by another app) is tried a few times, then he can type.
+      if (++earStartFails >= EAR_START_TRIES) {
+        stopCall();
+        showOffline("Talk could not start listening. Tap Call again, or type instead.");
+        return;
+      }
+      hearLater(500);
     }
+  };
+  /** Listens again after `ms`, unless the ear is stopped first (a line goes meanwhile): a stop cancels it. */
+  const hearLater = (ms: number) => {
+    if (hearTimer) clearTimeout(hearTimer);
+    hearTimer = setTimeout(() => {
+      hearTimer = null;
+      hear();
+    }, ms);
   };
 
   const hearAgain = () => {
@@ -671,7 +1112,8 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
   };
 
   const startCall = () => {
-    if (call !== "off") return;
+    if (call !== "off" || !canCall()) return;
+    earStartFails = 0;
     callBar.hidden = false;
     callButton.hidden = true;
     foot.hidden = true;
@@ -701,7 +1143,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     speechChain = Promise.resolve();
     if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
     callBar.hidden = true;
-    callButton.hidden = !RecognitionClass();
+    callButton.hidden = !canCall();
     foot.hidden = false;
     pane.classList.remove("talk-in-call");
   };
@@ -711,11 +1153,20 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
   open.addEventListener("click", () => {
     pane.hidden = false;
     open.hidden = true;
+    // The sheet ends above a phone's keyboard, so the box and Send stay in sight while he types.
+    unfit ??= fitPane(pane);
     revive();
     void resume();
   });
+  const unfitPane = () => {
+    unfit?.();
+    unfit = null;
+    pane.removeAttribute("style");
+    pane.classList.remove("is-keyboard");
+  };
   close.addEventListener("click", () => {
     stopCall();
+    unfitPane();
     pane.hidden = true;
     open.hidden = false;
   });
@@ -724,18 +1175,27 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     if (!voiceList.hidden) renderVoices();
     else showVoice();
   });
-  const voicesChanged = () => (voiceList.hidden ? showVoice() : renderVoices());
+  const voicesChanged = () => {
+    if (voiceList.hidden) showVoice();
+    else renderVoices();
+    // Chrome lists its voices late: Call shows once an Australian or British one is there.
+    if (call === "off") callButton.hidden = !canCall();
+  };
   showVoice();
   if (typeof speechSynthesis !== "undefined") speechSynthesis.addEventListener?.("voiceschanged", voicesChanged);
   // A locked phone or another app drops the stream: what it missed is read back on return.
   const onVisible = () => {
-    if (document.visibilityState !== "visible" || pane.hidden) return;
+    if (document.visibilityState !== "visible") return;
+    flushAnswers();
+    if (pane.hidden) return;
     if (!revive()) void catchUp();
   };
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("online", onVisible);
-  // A phone that cannot listen gets no Call button.
-  if (!RecognitionClass()) callButton.hidden = true;
+  // A phone that cannot listen, or has no Australian or British voice, gets no Call button.
+  callButton.hidden = !canCall();
+  // A card answer kept from before this page (a reload while it was on its way) goes now.
+  flushAnswers();
   const submit = () => {
     const text = input.value;
     input.value = "";
@@ -757,7 +1217,10 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
 
   return () => {
     gone = true;
+    if (liveSheet === sheet) liveSheet = null;
     stopCall();
+    unfit?.();
+    unfit = null;
     clearTimeout(reopen);
     closeStream?.();
     if (typeof speechSynthesis !== "undefined") speechSynthesis.removeEventListener?.("voiceschanged", voicesChanged);

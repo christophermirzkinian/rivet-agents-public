@@ -6,6 +6,7 @@ import { clock, dayClock, dayDate, hourLabel, weekday } from "../../../src/share
 import * as api from "../api.js";
 import { h, type Child } from "../dom.js";
 import { onSessionReset } from "../session.js";
+import { infoTip } from "./info-tip.js";
 
 /**
  * The Machines trend: one line per machine from the readings the server keeps, a pill per metric, range pills, a
@@ -34,10 +35,10 @@ export const RANGES = [
 const MIN_SPAN = 30 * MINUTE;
 const MAX_SPAN = 7 * DAY;
 
-export const METRICS: readonly { id: MachineMetric; pill: string; noun: string; title: string }[] = [
+export const METRICS: readonly { id: MachineMetric; pill: string; noun: string; title: string; about?: string }[] = [
   // Load keeps the queue, which runs past 100.
-  { id: "cpuUsedPct", pill: "CPU", noun: "CPU", title: "CPU in use: 100% = every core busy" },
-  { id: "loadPct", pill: "Load", noun: "load", title: "Load: 100% = a job per core; above it, jobs wait" },
+  { id: "cpuUsedPct", pill: "CPU", noun: "CPU", title: "CPU in use", about: "100% = every core busy." },
+  { id: "loadPct", pill: "Load", noun: "load", title: "Load", about: "100% = a job per core; above it, jobs wait." },
   { id: "memUsedPct", pill: "Memory", noun: "memory", title: "Memory used" },
   { id: "diskFreePct", pill: "Disk free", noun: "disk", title: "Disk free" },
   { id: "batteryPct", pill: "Battery", noun: "battery", title: "Battery" },
@@ -301,7 +302,11 @@ function draw(): void {
   const width = plotWidth();
   const innerH = HEIGHT - PAD.top - PAD.bottom;
   const metric = METRICS.find((m) => m.id === trend.metric)!;
-  headline.textContent = metric.title;
+  // Rebuilt only on a new metric: a drag draws every frame, and would close an open (i).
+  if (headline.dataset.metric !== metric.id) {
+    headline.dataset.metric = metric.id;
+    headline.replaceChildren(metric.title, ...(metric.about ? [" ", infoTip(metric.title, [metric.about])!] : []));
+  }
   metricPills.forEach((btn, i) => {
     const on = METRICS[i]!.id === trend.metric;
     btn.classList.toggle("on", on);
@@ -396,7 +401,7 @@ function draw(): void {
 
 function emptyText(noun: string): string {
   if (!trend.loaded) return trend.failed ? "Couldn't load the readings." : "Loading the readings…";
-  if (![...trend.machines.values()].some((m) => m.points.length)) return "No readings yet: the Mac sends them every 5 minutes.";
+  if (![...trend.machines.values()].some((m) => m.points.length)) return "No readings yet.";
   return `No ${noun} readings in this range.`;
 }
 
@@ -613,12 +618,17 @@ function build(): HTMLElement {
   const el = h(
     "section",
     { class: "ops-sec trend", attrs: { "data-section": "trend", "aria-labelledby": "ops-trend-title" } },
-    h("div", { class: "ops-sec-head" }, h("h2", { class: "ops-sec-title", attrs: { id: "ops-trend-title" } }, "Trend"), headline),
+    h(
+      "div",
+      { class: "ops-sec-head" },
+      h("h2", { class: "ops-sec-title", attrs: { id: "ops-trend-title" } }, "Trend", " ", infoTip("the trend", ["The Mac sends readings every 5 minutes.", "Drag to scroll · pinch to zoom · tap for values."])),
+      headline,
+    ),
     h("div", { class: "ops-sec-body trend-body" },
       h("div", { class: "ops-filter", attrs: { role: "group", "aria-label": "Metric" } }, ...metricPills),
       h("div", { class: "ops-filter trend-ranges", attrs: { role: "group", "aria-label": "Range" } }, ...rangePills, nowBtn),
       plot,
-      h("p", { class: "trend-caption" }, caption, h("span", { class: "trend-hint" }, "Drag to scroll · pinch to zoom · tap for values")),
+      h("p", { class: "trend-caption" }, caption),
       after,
     ),
   );

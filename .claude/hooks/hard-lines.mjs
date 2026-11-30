@@ -8,6 +8,7 @@
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join, posix, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { advisory, emit, readStdin } from "./lib.mjs";
 
 const MODES = new Set(["off", "shadow", "deny"]);
@@ -37,8 +38,11 @@ const builtName = (word) => /[{}$`]/.test(word) || word.includes(SUB) || word.in
 const MAX_DEPTH = 24;
 const MAX_READ = 1_000_000;
 const PARSE_BUDGET_MS = 2000;
+const HOOK_STARTED = Date.now();
 class TooDeep extends Error {}
 let readLeft = MAX_READ;
+const ARITH_LOOK = 1_000_000;
+let arithLeft = ARITH_LOOK; // arithCloses()'s look-ahead left in this read
 let inputs = []; // parse()'s here-strings and heredoc bodies, read by mergeUnresolved()
 let fed = []; // who reads each of `inputs`: a record, a group's range of records, or null
 let ran = false; // parse() met text that runs as code: `<(…)`, a shell's, eval's or group's script
@@ -46,6 +50,7 @@ let bareWrapper = false; // parse() met a wrapper left with no command words (`e
 let lookup = false; // parse() met a `command -v` or `-V`, which makes no record
 let grouped = false; // parse() met a `( … )` or `{ …; }` group at any depth: its input reaches every command in it
 let readsIn = false; // parse() met a redirect onto stdin other than a heredoc or here-string (`< f`, `<> f`, `<&3`, `0>&3`)
+let looseIn = false; // parse() met such a redirect that no command of its own takes (`{ …; } < f`, `done < f`)
 let pipeAt = Infinity; // how many records parse() had when it met its first `|` (any depth: a nested one counts low)
 let defines = false; // parse() met a function definition (`cat() …`, `function cat …`): its body runs where it is called
 let literal = []; // where parse()'s quoted heredoc bodies (`<<'EOF'`) stand, `{ src, start, end }`: bash expands nothing in them
@@ -54,7 +59,10 @@ let writeSpans = []; // where the plain ones stand, { src, start, end }: a path 
 // How many commands parse() has read with a built word (`{}`, `$1`, `$(…)`) before their name: in a wrapper's value
 // (`env -S {} node`) or an assignment. Inside a finder's action that word may become the program.
 let builtPrefixes = 0;
-let deadline = Infinity; // parse() past this time throws TooDeep: the hook has 5 seconds, and a timeout says nothing
+// parse() past this time throws TooDeep: the hook has 5 seconds, and a timeout says nothing. One budget for the whole
+// run, every read of the line in it (a skill doc's line is read as written and with the doc's path out, and
+// nameRecords() reads again): a fresh one per read could add up past the timeout.
+const deadline = HOOK_STARTED + PARSE_BUDGET_MS;
 // parse() is reading names for glob-name only (nameRecords()): it keeps an unquoted `${…}` whole, reads `#` and `<<` in
 // arithmetic as bash does, and case patterns. Every other rule reads the line with it off, as before, except that `$$`
 // is read from the left for all (its `'` or `"` opens no `$'…'`, so a command after it is still read).
@@ -427,6 +435,7 @@ function parse(src, asText = false, depth = 0) {
     let redirected = false; // the command being read has a redirection: a `case` after it is a command's name
     let ownStdin = false; // the command being read gives itself other stdin: a group's input is not its
     let stdinFrom = null; // a `<` or `<&` waiting for its target word: only `/dev/null` or `-` gives other stdin
+    let readsFile = false; // the command being read has a redirect onto its stdin that sets `readsIn`
     let lead = true; // only reserved words so far: a `case` or `esac` here is the keyword
     let subject = 0; // the words after `case` (its subject and `in`) that are never keywords
     const pending = [];
@@ -492,6 +501,9 @@ function parse(src, asText = false, depth = 0) {
       // substitution in the reader, a writer that left no record such as `command -V`).
       if (pipe) pipeAt = Math.min(pipeAt, found.length);
       if (record) record.ownStdin = ownStdin;
+      if (record) record.readsFile = readsFile;
+      else if (readsFile) looseIn = true;
+      readsFile = false;
       if (record && (patternEnd || patternNext)) record.pattern = true;
       if (record && (arith || arithAt.length > 0 || arrayNext || testOpen)) record.loose = true;
       if (record && globbed) record.globbed = true;
@@ -683,7 +695,7 @@ function parse(src, asText = false, depth = 0) {
           target = src[i] === "-" ? "heredoc-" : "heredoc";
           if (src[i] === "-") i += 1;
         } else {
-          if (stdin || zero) readsIn = true;
+          if (stdin || zero) readsIn = readsFile = true;
           i += 1;
           const writing = c === ">" || src[i] === ">"; // `>`, `>>`, `>|`, `<>`
           if (src[i] === ">" || src[i] === "|" || (c === "<" && src[i] === ">")) i += 1;
@@ -1028,16 +1040,15 @@ function readable(command) {
   // whole hook's, not one per caller.
   if (lastRead?.command === command) {
     // Another line read since (scriptsChrome() on one word) left its own; this line's come back with its commands.
-    ({ inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, readsIn, pipeAt, defines, literal } = lastRead);
+    ({ inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, readsIn, looseIn, pipeAt, defines, literal } = lastRead);
     return lastRead.commands;
   }
   const commands = read(command);
-  lastRead = { command, commands, inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, readsIn, pipeAt, defines, literal };
+  lastRead = { command, commands, inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, readsIn, looseIn, pipeAt, defines, literal };
   return commands;
 }
 let lastRead = null;
 function read(command) {
-  deadline = Date.now() + PARSE_BUDGET_MS;
   try {
     // A first read collects the line's assignments, so `-P $P` is judged by what P was set to (ownPid()). In it every
     // pgrep counts as a pattern, so a variable set from any pgrep holds one. `P+=…` appends: P is no longer a pid.
@@ -1065,6 +1076,7 @@ function read(command) {
     lookup = false;
     grouped = false;
     readsIn = false;
+    looseIn = false;
     pipeAt = Infinity;
     defines = false;
     literal = [];
@@ -1423,6 +1435,80 @@ function breaches(command) {
   return [...found].map(([rule, reason]) => ({ rule, reason }));
 }
 
+const SHELL_CHANGES = /[$`{}*?[\]\u0000\u0001]/;
+// Plain data for the pid rule: commands that never run their words as a program, called by their bare name
+// (`/tmp/x/grep` could be anything) with no wrapper or assignment, and no bare `{` or `}` word (a function body).
+// printf never with -v; rg never with --pre. git and gh with every word written out; git only with `-C`, `-P` or
+// `--no-pager` before the subcommand, no --ext-diff or --textconv, and none of grep's `-O`/`--open-files-in-pager`
+// (any abbreviation, any short bundle) before a `--`.
+const PID_DATA = new Set(["grep", "egrep", "fgrep", "rg", "cat", "echo", "printf", "head", "tail", "wc", "ls", "cd", "jq", "diff", "tee", "mkdir"]);
+const PID_GIT = new Set(["commit", "log", "show", "diff", "status", "add", "grep"]);
+const PID_GH = new Set(["pr", "issue", "search", "run", "api"]);
+// Plain data too, for fixedProgram(): cut, tr and pwd run and write nothing; date only prints (no word but a format,
+// -u, -R, -I… or a -v shift: `-s`, `-f`, `-r` and a new date set the clock or read a file); sed only as
+// `sed -n 1,5p <file>…`, digits alone (`1,$p` unquoted is a variable to the shell, and the read keeps no quotes),
+// writing to no file; git push and ls-remote to the remote named `origin`, and rev-parse, with no global option
+// before the subcommand, the flags below and plain refs (no forced `+ref`, no `:ref` deletion, no URL or `ext::` remote).
+const PID_PLAIN = new Set(["cut", "tr"]);
+const DATE_WORD = /^(?:\+.*|-[uR]+|-I(?:date|hours|minutes|seconds|ns)?|-v[+-]?\d+[ymwdHMS])$/s;
+const GIT_REF = /^(?!0+(?::|$))\w[\w./-]*(?::\w[\w./-]*)?$/; // an all-zero object name deletes the ref
+const GIT_REMOTE_FLAGS = {
+  push: new Set(["-u", "--set-upstream", "-q", "--quiet"]),
+  "ls-remote": new Set(["-q", "--quiet", "--heads", "--tags"]),
+  "rev-parse": new Set(["--short", "--verify", "--abbrev-ref", "--show-toplevel", "-q", "--quiet"]),
+};
+function plainAlone({ words, assigns, wrappers, path }) {
+  if (wrappers.length || assigns.length || !words.length || path !== words[0]) return false;
+  const [head, ...args] = words;
+  if (args.some((arg) => arg === "{" || arg === "}")) return false;
+  if (PID_PLAIN.has(head)) return true;
+  if (args.some((arg) => SHELL_CHANGES.test(arg))) return false;
+  if (head === "pwd") return args.every((arg) => /^-[LP]$/.test(arg));
+  if (head === "date") return args.every((arg) => DATE_WORD.test(arg));
+  if (head === "sed") return args.length > 2 && args[0] === "-n" && /^\d+(?:,\d+)?p$/.test(args[1]) && args.slice(2).every((arg) => arg && !arg.startsWith("-"));
+  if (head !== "git") return false;
+  const [sub, ...rest] = args;
+  const flags = Object.hasOwn(GIT_REMOTE_FLAGS, sub ?? "") ? GIT_REMOTE_FLAGS[sub] : null;
+  if (!flags) return false;
+  const start = rest.findIndex((arg) => !flags.has(arg));
+  const plain = start < 0 ? [] : rest.slice(start);
+  if (!plain.every((arg) => GIT_REF.test(arg))) return false;
+  if (sub === "rev-parse") return true;
+  return plain[0] === "origin" && (sub === "ls-remote" || plain.length > 1);
+}
+function pidData({ words, assigns, wrappers, path }) {
+  if (wrappers.length || assigns.length || !words.length || path !== words[0]) return false;
+  const [head, ...args] = words;
+  // `function ls { kill …; }` reads as `ls` with the body for words.
+  if (args.some((arg) => arg === "{" || arg === "}")) return false;
+  // A word the shell still changes (a substitution, a variable, a brace or a glob) may become an option:
+  // `git grep --{,}open-files-in-pager=…`, `rg {--pre=sh,-n}`, `printf {-v,x}`.
+  const changes = (arg) => SHELL_CHANGES.test(arg);
+  // Every option is read wherever it stands: `git grep -e -- -O…` takes `--` as a pattern, not as the end of options.
+  // rg runs `--pre` and `--hostname-bin` programs.
+  if (head === "rg") return !args.some((arg) => changes(arg) || /^--(?:pre(?:=|$)|hostname)/.test(arg));
+  if (head === "printf") return !changes(args[0] ?? "") && !/^-[^-]*v/.test(args[0] ?? ""); // `printf -v x …` assigns
+  if (PID_DATA.has(head)) return true;
+  // git and gh run their config's programs (pager, editor, external diff): every word written out.
+  if (args.some(changes)) return false;
+  if (head === "git") {
+    const sub = gitWords(args);
+    const globals = args.slice(0, args.length - sub.length);
+    for (let k = 0; k < globals.length; k += 1) {
+      if (globals[k] === "-C") k += 1;
+      else if (globals[k] !== "-P" && globals[k] !== "--no-pager") return false;
+    }
+    // grep's -O in any short bundle, --open-files-in-pager by any prefix (`--o` alone is ambiguous, refused too).
+    if (sub[0] === "grep" && sub.some((arg) => /^-[^-]*O|^--op|^--o(?:=|$)/.test(arg))) return false;
+    // --output (any prefix) writes a file, --ext-diff and --textconv run config's programs.
+    return PID_GIT.has(sub[0]) && !sub.some((arg) => /^--(?:upload-pack|receive-pack|exec|ext-diff|textconv|ou)|^--o(?:=|$)/.test(arg));
+  }
+  if (head !== "gh") return false;
+  const [sub, verb] = ghWords(args);
+  // gh's own commands, never one that writes the tree or files (`pr checkout`, `run download`, `issue develop`). Its
+  // editor (`-e`) is read where the line's stdin is known.
+  return PID_GH.has(sub) && !["checkout", "download", "develop"].includes(verb);
+}
 // A pid a chat started and saved: a number, `$$`, `$!` or a variable holding one. Not 0 or 1 (init: every process
 // on this machine) and not `$PPID`, whose children are the other shells of the agent or terminal that started this one.
 // A variable set on the same line must hold such a pid too (or a plain `$(…)`, e.g. a pid file read); one set

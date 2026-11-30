@@ -3422,6 +3422,12 @@ describe("the desktop layout", () => {
     const help = document.querySelector(".sheet[aria-label='Keyboard shortcuts']");
     expect(help?.textContent).toContain("Focus: the card alone");
     expect(help?.textContent).toContain("Show or collapse chat");
+    expect(help?.textContent).not.toContain("inner edge");
+    const tip = help!.querySelector<HTMLButtonElement>(".shortcuts-title .info-tip")!;
+    expect(tip.getAttribute("aria-label")).toBe("About resizing panes");
+    tip.click();
+    expect(document.querySelector(".info-pop p")!.textContent).toBe("Drag a pane's inner edge to resize it; double-click the edge to reset. The layout is kept on this device.");
+    tip.click();
     closeSheet();
 
     wide = false;

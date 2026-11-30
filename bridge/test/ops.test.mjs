@@ -27,7 +27,7 @@ const PR_DOC = {
         nodes: [
           {
             number: 2177,
-            title: "Rivet v2: Ops board\u0007 and briefings",
+            title: "Blue tiles\u0007 and spacing",
             url: "https://github.com/example-org/example-repo/pull/2177",
             isDraft: true,
             updatedAt: "2026-09-28T01:00:00Z",
@@ -208,7 +208,7 @@ test("parsePullRequests keeps GitHub URLs only and strips control characters", (
     prs.map((p) => p.number),
     [2177, 2180],
   );
-  assert.match(prs[0].title, /^Rivet v2: Ops board ?and briefings$/);
+  assert.match(prs[0].title, /^Blue tiles ?and spacing$/);
   assert.ok(!/[\u0000-\u001f]/.test(prs[0].title));
   assert.deepEqual(prs[0].labels, ["notify:skip", "hold"]);
   assert.equal(prs[0].draft, true);
@@ -228,22 +228,13 @@ test("parsePullRequests keeps GitHub URLs only and strips control characters", (
   assert.throws(() => parsePullRequests(MS, "<html>"), /non-JSON/);
 });
 
-test("a PR body's hold reaches Ops redacted, a token after any padding neither whole nor a head", () => {
+test("a PR body's hold line, which holds nothing, never reaches Ops", () => {
   const hold = (/** @type {string} */ body) => parsePullRequests(MS, JSON.stringify({ data: { repository: { pullRequests: { nodes: [{ ...PR_DOC.data.repository.pullRequests.nodes[0], body }] } } } }))[0].hold;
-  const said = hold("Owner hold: rotate API_KEY=hunter2");
-  assert.ok(typeof said === "string" && said.startsWith("Owner hold: rotate API_KEY=") && !said.includes("hunter2"), said);
-  for (const { kind, n, padding } of paddings(200)) {
-    const out = hold(`Owner hold: ${padding}${TOKEN}`);
-    assert.ok(!showsToken(out), `${kind} ${n}: ${out}`);
-  }
-  // The hold line is read from the body redacted whole: a block's header or a continued line above it marks a secret.
-  const block = hold("password: |\n  Owner hold: hunter2");
-  assert.ok(typeof block === "string" && !block.includes("hunter2"), block);
-  const continued = hold(`${TOKEN.slice(0, 30)}${String.fromCharCode(92, 10)}${TOKEN.slice(30)} Owner hold: wait`);
-  assert.ok(typeof continued === "string" && !continued.includes(TOKEN.slice(0, 4)) && !showsToken(continued), continued);
+  assert.equal(hold("Owner hold: rotate API_KEY=hunter2"), undefined);
+  for (const { padding } of paddings(200)) assert.equal(hold(`Owner hold: ${padding}${TOKEN}`), undefined);
 });
 
-test("each PR carries its head commit and its body's first hold line", () => {
+test("each PR carries its head commit and no hold line from its body", () => {
   const node = (extra) => ({ ...PR_DOC.data.repository.pullRequests.nodes[0], ...extra });
   const head = "a".repeat(40);
   const commits = (oid) => ({ commits: { nodes: [{ commit: { ...PR_DOC.data.repository.pullRequests.nodes[0].commits.nodes[0].commit, oid } }] } });
@@ -254,15 +245,13 @@ test("each PR carries its head commit and its body's first hold line", () => {
   ] } } } };
   const prs = parsePullRequests(MS, JSON.stringify(doc));
   assert.equal(prs[0].headSha, head);
-  assert.equal(prs[0].hold, "**Owner hold:** Sam OKs the video first");
   assert.equal(prs[1].headSha, undefined);
-  assert.equal(prs[1].hold, undefined, "a Holds heading over None and \"No owner hold\" hold nothing");
-  assert.equal(prs[2].hold, undefined);
+  for (const pr of prs) assert.ok(!("hold" in pr) && !("holds" in pr) && !("videoWait" in pr), JSON.stringify(pr));
   assert.match(PR_QUERY, /commit \{ oid committedDate/);
   assert.match(PR_QUERY, /updatedAt body headRefName/);
 });
 
-test("a PR's hold is read from its newest comments too, a later owner release ending it, as the merge guard reads them", () => {
+test("a hold line in a PR's comments or review summaries is no hold, as no merge path reads one", () => {
   const node = (extra) => ({ ...PR_DOC.data.repository.pullRequests.nodes[0], body: "## Summary\nFaster tiles.", ...extra });
   const note = (body, at, authorAssociation = "OWNER") => ({ body, createdAt: at, updatedAt: at, authorAssociation });
   const hold = note("Owner hold: Sam plays it first", "2026-09-28T01:00:00Z");
@@ -275,17 +264,10 @@ test("a PR's hold is read from its newest comments too, a later owner release en
     node({ number: 5, reviews: { nodes: [{ body: "Owner hold: Sam plays it first", submittedAt: "2026-09-28T01:00:00Z", authorAssociation: "OWNER" }] }, comments: { nodes: [note("Hold released: Sam played it", "2026-09-28T01:30:00Z")] } }),
     node({ number: 6, comments: { nodes: [hold, ...Array.from({ length: 12 }, (_, i) => note(`CI rerun ${i}`, "2026-09-28T02:00:00Z"))] } }),
   ] } } } };
-  assert.deepEqual(parsePullRequests(MS, JSON.stringify(doc)).map((pr) => pr.hold), [
-    "Owner hold: Sam plays it first",
-    undefined,
-    "Owner hold: Sam plays it first",
-    undefined,
-    "Owner hold: Sam plays it first",
-    "Owner hold: Sam plays it first",
-  ]);
-  // Deep enough that ordinary comments after a hold do not push it out of the read.
+  assert.deepEqual(parsePullRequests(MS, JSON.stringify(doc)).map((pr) => [pr.hold, pr.holds, pr.videoWait]), Array.from({ length: 6 }, () => [undefined, undefined, undefined]));
   assert.match(PR_QUERY, /comments\(last: 100\) \{ nodes \{ authorAssociation author \{ login \} body createdAt updatedAt \} \}/);
-  assert.match(PR_QUERY, /reviews\(last: 100\) \{ nodes \{ authorAssociation body submittedAt \} \}/);
+  // Review summaries were read only for their hold lines.
+  assert.doesNotMatch(PR_QUERY, /reviews\(/);
 });
 
 test("parseCiRuns takes the median passing first attempt and the start of each head's run still going", () => {
@@ -344,7 +326,7 @@ test("collectGithub adds the CI start to a PR on the same head", async () => {
   assert.equal(stale.ciTypicalMin, undefined);
 });
 
-test("collectGithub marks a PR whose only hold is the video wait, from the raw texts and raw labels; a holds file entry unmarks it", async () => {
+test("collectGithub sends a PR's holds-file entries as its holds, never its text hold lines or a video wait read from them", async () => {
   const video = "**Merge waits for the owner's OK on the video.**";
   const node = (number, body) => ({ ...PR_DOC.data.repository.pullRequests.nodes[0], number, isDraft: false, labels: { nodes: [] }, body });
   const doc = { data: { repository: { pullRequests: { nodes: [
@@ -365,22 +347,20 @@ test("collectGithub marks a PR whose only hold is the video wait, from the raw t
   const holdsFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ops-holds-")), "holds.json");
   fs.writeFileSync(holdsFile, JSON.stringify([{ pr: 3863, reason: "waits behind the tile PR" }, { pr: 3863, reason: "Sam: wait for my playtest" }, { pr: 3868, reason: "Sam: wait for my playtest" }]));
   const snap = await collectGithub({ exec, ghBin: "gh", now: () => NOW, cache: emptyGithubCache(), holdsFile });
-  assert.deepEqual(snap.prs.map((p) => [p.number, p.hold, p.videoWait]), [
-    [3861, video, true],
-    [3862, video, undefined],
-    [3863, video, undefined],
-    [3864, video, undefined],
-    [3865, video, undefined],
-    [3866, video, true],
-    // A second hold after the monitor's own is sent too, in `holds`.
-    [3867, "Monitor hold: until the owner opens the ruleset window", undefined],
-    // A body hold that shapes to nothing leaves the holds-file hold as the one shown.
-    [3868, "holds file: Sam: wait for my playtest", undefined],
+  assert.deepEqual(snap.prs.map((p) => [p.number, p.hold, p.holds, p.videoWait]), [
+    [3861, undefined, undefined, undefined],
+    [3862, undefined, undefined, undefined],
+    // Every holds-file entry is sent, the first as the hold shown.
+    [3863, "holds file: waits behind the tile PR", ["holds file: waits behind the tile PR", "holds file: Sam: wait for my playtest"], undefined],
+    [3864, undefined, undefined, undefined],
+    [3865, undefined, undefined, undefined],
+    [3866, undefined, undefined, undefined],
+    [3867, undefined, undefined, undefined],
+    // One entry sends no list.
+    [3868, "holds file: Sam: wait for my playtest", undefined, undefined],
   ]);
-  assert.deepEqual(snap.prs.find((p) => p.number === 3867).holds, ["Monitor hold: until the owner opens the ruleset window", "Owner hold: Sam wants to try it first"]);
-  assert.equal(snap.prs.find((p) => p.number === 3861).holds, undefined, "one hold line sends no list");
-  // Every holds-file entry is sent, beside the text hold.
-  assert.deepEqual(snap.prs.find((p) => p.number === 3863).holds, [video, "holds file: waits behind the tile PR", "holds file: Sam: wait for my playtest"]);
+  // A text hold line, a secret beside it included, never reaches the snapshot.
+  assert.ok(!JSON.stringify(snap.prs).includes("security review"), "the text hold under a secret block is not sent");
 });
 
 test("parseRuns drops malformed runs and reads an empty conclusion as null", () => {
@@ -1056,7 +1036,7 @@ test("the github and Fly PUTs carry the merge commit and the release's source sh
   const { exec } = fakeExec((bin, args) => {
     if (bin === "/opt/flyctl") return JSON.stringify(args[0] === "status" ? FLY_STATUS : FLY_RELEASES);
     if (bin === "gh" && args[0] === "pr" && args.includes("merged")) return JSON.stringify([
-      { number: 3524, title: "Rivet: patch notes", url: `https://github.com/${MS}/pull/3524`, mergedAt: NOW.toISOString(), mergeCommit: { oid: mergeSha } },
+      { number: 3524, title: "Blue tiles: spacing", url: `https://github.com/${MS}/pull/3524`, mergedAt: NOW.toISOString(), mergeCommit: { oid: mergeSha } },
     ]);
     return bin.startsWith("/") ? (bin === "/bin/df" ? DF : bin === "/bin/launchctl" ? LAUNCHCTL : "1\n") : ghAnswer(bin, args);
   });

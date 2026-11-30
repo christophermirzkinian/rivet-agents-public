@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { opsPickupDetail, opsPickupLine } from "../lib/bridge.mjs";
-import { NO_REPO } from "../lib/validate.mjs";
+const NO_REPO = "example-org/example-repo";
+process.env.RIVET_REPOS = NO_REPO;
 
 test("a reader's red passes into the pick-up line, and nothing beside it", () => {
   const good = [

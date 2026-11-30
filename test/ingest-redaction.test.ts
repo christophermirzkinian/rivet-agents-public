@@ -146,7 +146,7 @@ describe("redactUrl", () => {
     expect(redactUrl(digestFile)).toBe(digestFile);
     expect(redactUrl("https://user:pw@Example.COM:8080/a")).toBe("https://example.com:8080/a");
     expect(redactUrl(`https://h.example/?a=1&password=${PASSWORD}`)).toBe("https://h.example/");
-    expect(redactUrl("https://github.com/example-org/example-repo/pull/6717?tab=files#diff")).toBe("https://github.com/example-org/example-repo/pull/6717?tab=files#diff");
+    expect(redactUrl("https://github.com/example-org/example-repo/pull/12?tab=files#diff")).toBe("https://github.com/example-org/example-repo/pull/12?tab=files#diff");
   });
 
   it("keeps a media digest where a file is named by one, and nowhere else", () => {

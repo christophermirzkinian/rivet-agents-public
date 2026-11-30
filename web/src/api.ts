@@ -11,7 +11,7 @@ import type { OpsDismissal, OpsDismissalsResponse } from "../../src/shared/ops-d
 import type { OpsStatusKind, OpsStatusResponse } from "../../src/shared/ops-status.js";
 import type { OwnerHoldsResponse } from "../../src/shared/owner-holds.js";
 import type { TicketsResponse } from "../../src/shared/ticket.js";
-import type { Briefing, OpsResponse, TimelineResponse } from "../../src/shared/ops.js";
+import type { OpsResponse, TimelineResponse } from "../../src/shared/ops.js";
 import type { MindNodeResponse, MindResponse, MindSearchResponse } from "../../src/shared/mind.js";
 import type { SearchItem } from "../../src/shared/search.js";
 import type { Summary } from "../../src/shared/summary.js";
@@ -298,7 +298,6 @@ export const getMind = () => call<MindResponse>("GET", "/api/mind");
 export const getMindNode = (id: string) => call<MindNodeResponse>("GET", `/api/mind/node?id=${encodeURIComponent(id)}`);
 export const searchMind = (q: string) => call<MindSearchResponse>("GET", `/api/mind/search?q=${encodeURIComponent(q)}`);
 export const getTimeline = () => call<TimelineResponse>("GET", "/api/ops/timeline");
-export const getBriefing = (id?: string) => call<{ briefing: Briefing | null }>("GET", `/api/briefing${id === undefined ? "" : `?id=${encodeURIComponent(id)}`}`);
 export const searchHistory = (query: string) => call<{ results: SearchItem[] }>("GET", `/api/ops/search?q=${encodeURIComponent(query)}`);
 export const getModelSettings = () => call<ModelSettingsResponse>("GET", "/api/settings/models");
 export const getBehaviours = () => call<BehavioursResponse>("GET", "/api/behaviours");

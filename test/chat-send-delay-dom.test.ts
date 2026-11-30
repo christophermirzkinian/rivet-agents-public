@@ -27,7 +27,15 @@ describe("Chat's Send delay row", () => {
   const toggle = () => row.el.querySelector<HTMLButtonElement>('[data-use="chat.send-delay.toggle"]')!;
   const seconds = (n: number) => row.el.querySelector<HTMLButtonElement>(`[data-use="chat.send-delay.${n}"]`)!;
   const picked = () => [3, 5, 7, 10].filter((n) => seconds(n).getAttribute("aria-checked") === "true");
-  const note = () => row.el.querySelector(".chat-delay-note")!.textContent;
+  /** What the (i) beside Send delay says: opened, read and closed again. */
+  const note = () => {
+    const tip = row.el.querySelector<HTMLButtonElement>(".chat-delay-head .info-tip")!;
+    tip.click();
+    const said = [...document.querySelectorAll(".info-pop p")].map((line) => line.textContent).join(" ");
+    tip.click();
+    expect(row.el.querySelector(".chat-delay-note")!.textContent).toBe("");
+    return said;
+  };
 
   beforeEach(() => {
     api.get.mockReset();
@@ -40,7 +48,9 @@ describe("Chat's Send delay row", () => {
   afterEach(() => row.el.remove());
 
   it("shows On at 10 s before the server answers, then what the server holds on each open", async () => {
-    expect([toggle().getAttribute("aria-checked"), picked(), note()]).toEqual(["true", [10], sendDelayNote({ on: true, seconds: 10 })]);
+    // Before the server answers there is no delay to explain: no (i) yet.
+    expect([toggle().getAttribute("aria-checked"), picked()]).toEqual(["true", [10]]);
+    expect(row.el.querySelector(".chat-delay-head .info-tip")).toBeNull();
     api.get.mockResolvedValue({ on: true, seconds: 5 });
     row.refresh();
     await settle();
@@ -174,6 +184,8 @@ describe("Chat's Send delay row", () => {
     await settle();
     expect(offline.el.querySelector<HTMLButtonElement>('[data-use="chat.send-delay.toggle"]')!.disabled).toBe(true);
     expect(offline.el.querySelector(".chat-delay-note")!.textContent).toBe("Send delay couldn't be read. Close this menu and open it again.");
+    // Not read, there is no delay to explain: no (i) beside it.
+    expect(offline.el.querySelector(".info-tip")).toBeNull();
   });
 
   it("an older read never paints over a newer pick, and a read waits out a save on its way", async () => {

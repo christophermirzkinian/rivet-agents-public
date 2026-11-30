@@ -234,7 +234,7 @@ describe("deriveWorkers", () => {
       ],
       coming: [
         { title: "Shipped already", chat: "ace", stage: "shipped", pr: 2700 },
-        { title: "Town Cinematic button", chat: "ace", stage: "owner-ok", pr: 2821 },
+        { title: "Map legend button", chat: "ace", stage: "owner-ok", pr: 2821 },
         { title: "Later one", chat: "ace", stage: "building" },
       ],
     });
@@ -242,7 +242,7 @@ describe("deriveWorkers", () => {
     expect(result.workers.find((w) => w.chat === "ace")).toMatchObject({
       prs: [2821],
       movedAt: moved,
-      delivering: { pr: 2821, title: "Town Cinematic button", stage: "owner-ok" },
+      delivering: { pr: 2821, title: "Map legend button", stage: "owner-ok" },
     });
     const pond = result.workers.find((w) => w.chat === "pond")!;
     expect([pond.prs, pond.movedAt, pond.delivering]).toEqual([undefined, undefined, undefined]);

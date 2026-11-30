@@ -116,6 +116,17 @@ describe("Who does what in a window signed in with a code alone", () => {
   const LINE = "Change who does each job from a phone or computer signed in with a passkey.";
   const PICK = "Pick who does each job. A change applies to each chat's next start, never mid-task.";
   const intro = () => modelSettings().querySelector(".panel-text")?.textContent;
+  /** Opens the (i) in `at`, reads its note and closes it again. */
+  const tipLines = (at: Element) => {
+    const host = at.closest("section") ?? at;
+    document.body.append(host);
+    const tip = at.querySelector<HTMLButtonElement>(".info-tip")!;
+    tip.click();
+    const lines = [...document.querySelectorAll(".info-pop p")].map((line) => line.textContent);
+    tip.click();
+    host.remove();
+    return lines;
+  };
 
   it("shows the Mac's picks, every one shut, under that line, and sends nothing", async () => {
     served = reported(fable, "a1");
@@ -134,9 +145,20 @@ describe("Who does what in a window signed in with a code alone", () => {
     served = reported(fable, "a1");
     setSignedInByCode(false);
     await loadModels();
-    expect(intro()).toBe(PICK);
-    expect(modelSettings().textContent).not.toContain(LINE);
+    const panel = modelSettings();
+    expect(tipLines(panel.querySelector(".panel-title")!)).toEqual([PICK]);
+    expect(panel.textContent).not.toContain(PICK);
+    expect(panel.textContent).not.toContain(LINE);
     expect(editable()).toBe(true);
+  });
+
+  it("keeps what is always on behind the (i) beside its heading", async () => {
+    served = reported(fable, "a1");
+    await loadModels();
+    const panel = modelSettings();
+    const guards = ["A model at 85% steps aside for the next one.", "Money, login and check changes get three reviews.", "No pick can loosen the merge check."];
+    expect(tipLines(panel.querySelector(".set-sub")!)).toEqual(guards);
+    for (const guard of guards) expect(panel.textContent).not.toContain(guard);
   });
 
   it("shows that line for a save the server refuses for the passkey, never the server's words, and goes back to the picks before it", async () => {

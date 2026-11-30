@@ -107,6 +107,8 @@ interface Snapshots {
   closed: ClosedPr[];
   mac: MacSnapshot;
   claude: ClaudeUsageSnapshot;
+  /** Each Claude account's last known email by its config dir's name, for Connectors alone: kept apart from `claude`. */
+  claudeEmails: Record<string, string>;
   fly: FlySnapshot;
   health: Record<string, Health>;
   /** The Home page's last snapshot from the bridge, and the server's time it came in. */

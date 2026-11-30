@@ -27,6 +27,12 @@
   font-family: var(--font);
 }
 
+/* Open, the sheet fits the part of the screen a phone's keyboard leaves (sheet.ts fitAboveKeyboard sets its top and
+   height inline); with the keyboard up the box sits on it, with no room kept for the home bar. */
+.talk-pane.is-keyboard {
+  padding-bottom: 8px;
+}
+
 .talk-pane[hidden],
 .talk-open[hidden],
 .talk-pane [hidden] {
@@ -119,6 +125,17 @@
 
 .talk-unsent {
   opacity: 0.6;
+}
+
+.talk-resend {
+  align-self: flex-end;
+  min-height: var(--tap);
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font: 600 var(--fs-l) / 1 var(--font);
 }
 
 .talk-offline {

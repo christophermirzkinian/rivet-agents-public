@@ -716,7 +716,6 @@ if (UNDER_WAY === "under-way" || UNDER_WAY === "under-way-few") {
 }
 // Search's history and one failing schedule, as ops.preview.ts has them.
 const history: SearchItem[] = [
-  { kind: "briefing", key: "briefing:old", title: "Evening briefing", detail: "Search down 12 minutes", at: ago(2900), open: { type: "tab", tab: "agents" } },
 ];
 const schedules: SchedulesResponse = {
   at: ago(1),

@@ -44,6 +44,15 @@ const MATURE: UsageReport = {
 let host: HTMLElement;
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 const text = (selector: string, within: ParentNode = host) => [...within.querySelectorAll(selector)].map((el) => el.textContent);
+const sum = () => host.querySelector(".used-sum")!.textContent!.trim();
+/** Opens the summary's (i), reads its note and closes it again. */
+const sumTip = () => {
+  const tip = host.querySelector<HTMLButtonElement>(".used-sum .info-tip")!;
+  tip.click();
+  const lines = [...document.querySelectorAll(".info-pop p")].map((line) => line.textContent);
+  tip.click();
+  return lines;
+};
 const fold = (area: string) => host.querySelector<HTMLElement>(`.used-fold[data-area="${area}"]`)!;
 const head = (area: string) => fold(area).querySelector<HTMLButtonElement>(".used-fold-head")!;
 /** The row numbers keep each phrase whole with no-break spaces. */
@@ -71,7 +80,7 @@ describe("What you used", () => {
     await flush();
     expect(api.getUsageReport).toHaveBeenCalledWith("phone");
     expect(host.querySelector('[data-use="used.device.phone"]')!.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelector(".used-sum")!.textContent).toBe("Last 30 days on your phone · 1,284 taps and 2,310 screens opened on 26 days");
+    expect(sum()).toBe("Last 30 days on your phone · 1,284 taps and 2,310 screens opened on 26 days".replace(/\d,\d{3}/g, (n) => Number(n.replace(",", "")).toLocaleString()));
     expect(text(".used-fold-name")).toEqual(["Cards", "Chat", "Settings", "Plan and Coming", "Removed"]);
     expect(text(".used-fold-n")).toEqual(["2", "2", "1", "2", "1"]);
     expect(text(".used-split", fold("Cards"))).toEqual(["1 a lot1 sometimes"]);
@@ -102,7 +111,9 @@ describe("What you used", () => {
     const removed = fold("Removed").querySelector('[data-id="findwork.go"]')!;
     expect(removed.querySelector(".used-status.removed")!.textContent).toBe("Removed 2 Nov");
     expect(removed.querySelector("button")).toBeNull();
-    expect(host.querySelector(".used-foot")!.textContent).toBe("Each Retire? comes to you as a card first. Nothing is removed by itself.");
+    expect(host.querySelector(".used-foot")).toBeNull();
+    expect(host.textContent).not.toContain("Each Retire? comes to you");
+    expect(sumTip()).toEqual(["Each Retire? comes to you as a card first. Nothing is removed by itself."]);
   });
 
   it("searches every area by name or id, opens the folds it finds, and Expand all opens and closes them all", async () => {
@@ -199,7 +210,7 @@ describe("What you used", () => {
     await flush();
     expect(api.getUsageReport).toHaveBeenLastCalledWith("desktop");
     expect(host.querySelector('[data-use="used.device.desktop"]')!.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelector(".used-sum")!.textContent).toBe("Last 30 days on your computer · 40 taps and 1 screen opened on 26 days");
+    expect(sum()).toBe("Last 30 days on your computer · 40 taps and 1 screen opened on 26 days");
     expect(head("Chat").getAttribute("aria-expanded")).toBe("true");
   });
 
@@ -263,13 +274,14 @@ describe("What you used", () => {
     api.getUsageReport.mockResolvedValueOnce({ ...MATURE, recorded: 10, days: 10, taps: 120, opened: 75, daysUsed: 8, never: null, features: young });
     page.mount(host);
     await flush();
-    expect(host.querySelector(".used-sum")!.textContent).toBe("Recording since 28 Oct · on your phone, 120 taps and 75 screens opened on 8 days");
+    expect(sum()).toBe("Recording since 28 Oct · on your phone, 120 taps and 75 screens opened on 8 days");
     host.querySelector<HTMLButtonElement>('[data-use="used.expand-all"]')!.click();
     expect(host.querySelector('[data-use="used.retire"]')).toBeNull();
 
     api.getUsageReport.mockResolvedValueOnce({ device: "phone", since: null, recorded: 0, days: 0, taps: 0, opened: 0, daysUsed: 0, often: [], rarely: [], never: null, features: [] });
     await page.refresh();
-    expect(host.querySelector(".used-sum")!.textContent).toBe("Nothing recorded yet. Taps are counted from the next time you open the app.");
+    expect(sum()).toBe("Nothing recorded yet.");
+    expect(sumTip()).toEqual(["Taps are counted from the next time you open the app."]);
     expect(host.querySelectorAll(".used-fold")).toHaveLength(0);
     expect(host.querySelector(".used-search")).toBeNull();
   });

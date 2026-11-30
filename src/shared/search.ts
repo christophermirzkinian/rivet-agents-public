@@ -11,7 +11,6 @@ export type SearchKind =
   | "pr"
   | "app"
   | "timeline"
-  | "briefing"
   | "chat"
   | "message";
 
@@ -22,7 +21,6 @@ export type SearchTarget =
   | { type: "url"; url: string }
   | { type: "worker"; id: string }
   | { type: "reply"; id: string }
-  | { type: "briefing"; id: string }
   | { type: "message"; id: string };
 
 export interface SearchItem {
@@ -49,7 +47,6 @@ const KIND_WEIGHT: Record<SearchKind, number> = {
   waiting: 4,
   chat: 4,
   message: 3,
-  briefing: 3,
   shipped: 3,
   timeline: 2,
   reply: 2,

@@ -1,6 +1,7 @@
 import { agentName, readMindSetup, saveMindSetup } from "../cloud-agent.js";
 import { button, h } from "../dom.js";
 import { onSessionReset } from "../session.js";
+import { infoTip } from "./info-tip.js";
 
 // The Mind page on a hosted machine with no map: five questions with Back, a true-or-false list with neither chosen to
 // start, then what the agent knows. The words come from the machine's supervisor; a tap sends ids only.
@@ -190,7 +191,8 @@ const nav = (back: (() => void) | null, middle: string, skip: (() => void) | nul
     skip ? button("Skip", skip, "ms-skip", false, "mind.skip") : h("span"),
   );
 
-const title = (words: string) => h("h3", { class: "ms-title", attrs: { tabindex: "-1" } }, words);
+const title = (words: string, about: readonly string[] = []) =>
+  h("h3", { class: "ms-title", attrs: { tabindex: "-1" } }, words, ...(about.length ? [" ", infoTip(words, about)] : []));
 
 function keyed(el: HTMLButtonElement, key: string): HTMLButtonElement {
   el.dataset.msKey = key;
@@ -236,8 +238,7 @@ function trueFalse(d: MindSetup, at: { one?: boolean }, go: Go, tap: Tap): HTMLE
   };
   return [
     nav(() => go(at.one ? { at: "knows" } : { at: "question", n: d.questions.length - 1 }), "", at.one ? null : () => go({ at: "knows" })),
-    title("True or false?"),
-    h("p", { class: "ms-lead" }, "Nothing is on until you tap True."),
+    title("True or false?", ["Nothing is on until you tap True."]),
     ...d.list.map((group) =>
       h(
         "section",
@@ -257,9 +258,8 @@ function knows(d: MindSetup, go: Go, tap: Tap): HTMLElement[] {
   const savingLine = h("p", { class: "ms-lead ms-saving", attrs: { role: "status" } }, unsaved ? "Saving your answers. Keep this page open." : null);
   if (fresh(d))
     return [
-      title(`${name} doesn't know how you like things done yet`),
+      title(`${name} doesn't know how you like things done yet`, ["Five quick questions, one tap each. You can change or remove anything later."]),
       savingLine,
-      h("p", { class: "ms-lead" }, "Five quick questions, one tap each. You can change or remove anything later."),
       h("div", { class: "ms-foot" }, button("Answer 5 questions", () => go({ at: "question", n: 0 }), "primary ms-done", false, "mind.start")),
     ];
   const answers = d.questions.map((q, n) => {

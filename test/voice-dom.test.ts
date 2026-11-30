@@ -112,7 +112,12 @@ describe("Voice panel", () => {
     voices = [voice("Oliver", "en-GB")];
     const { root, test, unmount } = await panel();
     expect(root.querySelector('input[name="voice"]')).toBeNull();
-    expect(root.textContent).toContain("in an English voice: your phone's own English first, then US English, then any English it has");
+    // A voice there is needs no words on the page: what it reads in is in Voice's (i) (a-17).
+    expect(root.textContent).not.toContain("in an English voice");
+    const tip = root.querySelector<HTMLButtonElement>(".voice-settings .panel-title .info-tip")!;
+    tip.click();
+    expect(document.querySelector(".info-pop")!.textContent).toContain("in an English voice when the phone has one: your phone's own English first, then any other English it has");
+    tip.click();
     expect(test().disabled).toBe(false);
     unmount();
   });
@@ -139,7 +144,7 @@ describe("Voice panel", () => {
     expect(root.textContent).toContain("no English voice");
     expect(test().disabled).toBe(true);
     synth.list([voice("Samantha", "en-US")]);
-    expect(root.textContent).toContain("in an English voice");
+    expect(root.textContent).not.toContain("no English voice");
     expect(test().disabled).toBe(false);
     unmount();
   });
@@ -150,7 +155,7 @@ describe("Voice panel", () => {
     synth.list([voice("Anna", "de-DE")]);
     expect(test().disabled).toBe(true);
     synth.list([voice("Anna", "de-DE"), voice("Samantha", "en-US")]);
-    expect(root.textContent).toContain("in an English voice");
+    expect(root.textContent).not.toContain("no English voice");
     expect(test().disabled).toBe(false);
     unmount();
   });

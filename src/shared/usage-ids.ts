@@ -104,7 +104,7 @@ const SCREENS = group("screen", "Screens", [
   ["coming.sheet", "Coming sheet", { removed: "2026-11-22" }],
   ["shortcuts", "Keyboard shortcuts"],
   ["rivet-summary", "Rivet's copy sheet"],
-  ["briefing.past", "A past briefing"],
+  ["briefing.past", "A past briefing", { removed: "2026-11-30" }],
   ["scheduled.ask", "Pause or delete a job", { setup: true }],
   ["ops.status", "A status sheet", { setup: true }],
   ["floor.list", "In hand or Done today", { removed: "2026-11-03" }],
@@ -121,6 +121,7 @@ const CONTROLS: UsageId[] = [
     ["toast.undo", "Undo on a toast", { setup: true }],
     ["dictation.mic", "Dictation mic", { setup: true }],
     ["link.text", "A link in text"],
+    ["info.tip", "An (i) note beside a figure", { added: "2026-11-30" }],
   ]),
   ...group("control", "Sign-in", [
     ["gate.signin", "Sign in", { signedOut: true }],
@@ -259,9 +260,11 @@ const CONTROLS: UsageId[] = [
   ]),
   ...group("control", "Search", [
     ["search.enter", "Enter in Search"],
-    ...(["card", "coming", "shipped", "waiting", "answer", "worker", "pr", "app", "timeline", "briefing", "agent", "chat"].map(
+    ...(["card", "coming", "shipped", "waiting", "answer", "worker", "pr", "app", "timeline", "agent", "chat"].map(
       (hit): Entry => [`search.hit.${hit}`, `Search result: ${hit}`],
     )),
+    // Search's briefing results went with the past-briefing sheet they opened.
+    ["search.hit.briefing", "Search result: briefing", { removed: "2026-11-30" }],
   ]),
   ...group("control", "Chat", [
     ["chat.speak.toggle", "Read chat aloud"],
@@ -341,6 +344,11 @@ const CONTROLS: UsageId[] = [
     ["attach.remove", "Remove an attachment"],
     ["chat.msg.thing-link", "Open a thing from chat", { removed: "2026-11-19" }],
     ["chat.msg.answer-line", "An answer line in chat", { removed: "2026-11-19" }],
+    ["talk.fable.new", "Talk: start a new talk", { added: "2026-12-01" }],
+    ["talk.fable.close", "Talk: close it", { added: "2026-12-01" }],
+    ["talk.fable.cut-in", "Talk: cut in on a call", { added: "2026-12-01" }],
+    ["talk.fable.typing", "Talk: back to typing from a call", { added: "2026-12-01" }],
+    ["talk.fable.send-again", "Talk: send a missed line again", { added: "2026-12-01", setup: true }],
     ["chat.msg.topic-open", "Open a reply's topic from chat", { removed: "2026-11-19" }],
   ]),
   ...group("control", "Menu", [
@@ -602,6 +610,23 @@ const CONTROLS: UsageId[] = [
     ["findwork.replaced", "Find work: close replaced asks", { removed: "2026-11-02" }],
     ["findwork.github-link", "Find work: a GitHub link", { removed: "2026-11-02" }],
   ]),
+  // Talk (TALK_USE in src/shared/talk.ts): the ids both Talk builds tag; drawn only while talk.build is on.
+  ...group("control", "Talk", [
+    ["talk.open", "Open Talk", { added: "2026-12-01" }],
+    ["talk.pane", "The Talk sheet", { added: "2026-12-01" }],
+    ["talk.line", "A line in a talk", { added: "2026-12-01" }],
+    ["talk.input", "Talk: the typing box", { added: "2026-12-01" }],
+    ["talk.send", "Talk: Send", { added: "2026-12-01" }],
+    ["talk.wrap", "Talk: Wrap up", { added: "2026-12-01" }],
+    ["talk.card", "Talk: a card", { added: "2026-12-01" }],
+    ["talk.card.ask", "Talk: make a card an ask", { added: "2026-12-01" }],
+    ["talk.card.not-now", "Talk: a card, not now", { added: "2026-12-01" }],
+    ["talk.offline", "Talk: the offline notice", { added: "2026-12-01", setup: true }],
+    ["talk.voice", "Talk: Voice", { added: "2026-12-01" }],
+    ["talk.voice.pick", "Talk: pick a voice", { added: "2026-12-01" }],
+    ["talk.call", "Talk: Call", { added: "2026-12-01" }],
+    ["talk.call.end", "Talk: end the call and wrap up", { added: "2026-12-01" }],
+  ]),
 ];
 
 /** The kinds of card a `card` event names; no card's id or text goes up. */
@@ -814,7 +839,7 @@ export const AREA_TABLE: Record<Exclude<UsageArea, "Removed">, { where: readonly
   Floor: { where: ["Floor", "Menu", "More", "What you used"], screens: ["floor", "floor.list", "floor.page", "menu", "floor.rivet", "readings", "progress", "tab.via-link", "briefing.past", "more", "more.what-you-used"] },
   Decide: { where: ["Decide sheet", "Answered"], screens: ["decide", "decide.via-push", "decide.via-link", "decide.menu", "answered"] },
   Cards: { where: ["Cards", "Updates"], screens: ["cards", "updates.thread", "reject"] },
-  Chat: { where: ["Chat"], screens: ["chat", "chat.thing"] },
+  Chat: { where: ["Chat", "Talk"], screens: ["chat", "chat.thing"] },
   Search: { where: ["Search"], screens: ["search"] },
   Settings: { where: ["Settings", "Sign-in", "Connectors"], screens: ["more.settings", "more.connectors", "connectors.detail", "patch-notes", "gate", "overnight-notice"] },
   Ops: { where: ["Ops", "Rivet's mind"], screens: ["more.usage", "more.costs", "more.mind", "more.machines", "ops.code", "ops.timeline", "ops.status"] },

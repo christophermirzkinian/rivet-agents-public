@@ -21,8 +21,8 @@ export function iso(value) {
   return Number.isFinite(t) && t > 0 && t <= MAX_ISO_MS ? new Date(t).toISOString() : null;
 }
 
-const OWNER_TIME = new Intl.DateTimeFormat("en-AU", { timeZone: "Pacific/Auckland", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-const OWNER_DAY = new Intl.DateTimeFormat("en-AU", { timeZone: "Pacific/Auckland", day: "numeric", month: "short" });
+const OWNER_TIME = new Intl.DateTimeFormat("en-GB", { timeZone: "Pacific/Auckland", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const OWNER_DAY = new Intl.DateTimeFormat("en-GB", { timeZone: "Pacific/Auckland", day: "numeric", month: "short" });
 
 /**
  * A usage row's note for an account with no current reading: "no reading since 08:04" in the owner's time, with the

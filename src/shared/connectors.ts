@@ -2,7 +2,8 @@ import { z } from "zod";
 
 // Connectors: every linked outside account, by service, as GET /api/connectors answers. The same shape serves a
 // hosted copy, whose supervisor fills it from its own connections. Only names, states and times reach the client:
-// never a key, token, password or email, which the schema refuses outright.
+// never a key, token, password or email, which the schema refuses outright. The one exception is a Claude plan's own
+// `email` field, which the owner asked for to tell the plans apart.
 
 export const SERVICE_STATES = ["connected", "attention", "not-connected"] as const;
 export type ServiceState = (typeof SERVICE_STATES)[number];
@@ -14,6 +15,9 @@ export type AccountState = (typeof ACCOUNT_STATES)[number];
  * base64url or hex). The server also runs the bridge's redactor over every label and reason before they reach this.
  */
 const SECRET_SHAPED = /@|[/\\=]|passw(?:or)?d|secret|token|bearer|\bbasic\b|[A-Za-z0-9+_-]{24,}|[0-9a-f]{16,}/i;
+
+/** A Claude account's email as the bridge reads it from the account's .claude.json: one line, one @. */
+export const ACCOUNT_EMAIL = /^[^\s@\p{Cc}\p{Cf}]{1,64}@[^\s@\p{Cc}\p{Cf}]{1,189}$/u;
 
 /** The most accounts one service lists. */
 export const ACCOUNTS_MAX = 20;
@@ -46,6 +50,8 @@ export const accountSchema = z
     inUse: z.boolean().optional(),
     /** Why it is not ok, in plain words. */
     reason: words(80).optional(),
+    /** A Claude plan's last known email ("Account 4 (…)"), only where the bridge read one. */
+    email: z.string().regex(ACCOUNT_EMAIL).optional(),
   })
   .strict();
 
@@ -64,7 +70,9 @@ export const serviceSchema = z
     /** How a service with no sign-in button is connected, in plain words: "Connected on the server with a key." */
     how: words(80).optional(),
   })
-  .strict();
+  .strict()
+  // Only a Claude plan carries an email: any other service with one is refused whole.
+  .refine((one) => one.id === "claude" || one.accounts.every((account) => account.email === undefined), { message: "email outside Claude" });
 
 // Signing in from the detail sheet. A sign-in runs on the site's own page; the app only ever sees the page's address,
 // a short device code to type there, and how the sign-in stands. Never a key, token, password or email.

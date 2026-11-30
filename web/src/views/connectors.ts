@@ -7,6 +7,7 @@ import { when } from "../../../src/shared/when.js";
 import { ApiError, getSignin, sendSigninCode, startSignin } from "../api.js";
 import { logoOf } from "../connector-logos.js";
 import { h, svg } from "../dom.js";
+import { closeInfoTip, infoTip } from "./info-tip.js";
 import { loadConnectors, opsData, watchOps } from "../ops-data.js";
 import { signedInByCode } from "../session.js";
 import { enterScreen, leaveScreen } from "../usage.js";
@@ -348,6 +349,26 @@ function signinButton(service: ConnectorService, mode: SigninMode, words: string
   return h("button", { class: `btn${mode === "reconnect" ? "" : " primary"} cn-signin-btn`, attrs: { type: "button", "data-use": use, ...(runOpen() ? { disabled: "" } : {}) }, on: { click: () => void begin(service, mode, account) } }, words);
 }
 
+/**
+ * "(name@host)" for a narrow row: it breaks after the @ first (the host moving down whole), then before the host's last
+ * dot, and a long name before the @ after its dots; a part too long for a line breaks anywhere. The host's last
+ * character and the closing bracket stay together, so ")" never stands on a line alone.
+ */
+function emailText(email: string): HTMLElement {
+  const at = email.indexOf("@");
+  const domain = email.slice(at + 1);
+  const dot = domain.lastIndexOf(".");
+  const head = dot > 0 ? domain.slice(0, dot) : "";
+  const tail = domain.slice(head.length);
+  const local = `(${email.slice(0, at + 1)}`.replace(/\./g, ".\u0000").split("\u0000");
+  return h(
+    "span",
+    { class: "cn-email" },
+    ...local.flatMap((part) => (part ? [part, h("wbr")] : [])),
+    h("span", { class: "cn-email-domain" }, ...(head ? [head, h("wbr")] : []), tail.slice(0, -1), h("span", { class: "cn-email-end" }, `${tail.slice(-1)})`)),
+  );
+}
+
 function paintDetail(service: ConnectorService): HTMLElement[] {
   const now = Date.now();
   const connected = service.accounts.filter((one) => one.state === "ok" || one.state === "stale").length;
@@ -359,7 +380,13 @@ function paintDetail(service: ConnectorService): HTMLElement[] {
       "div",
       { class: "cn-row cn-account" },
       dot(ACCOUNT_TONE[one.state]),
-      h("span", { class: "cn-text" }, h("span", { class: "cn-name" }, one.label), h("span", { class: "cn-state" }, accountLine(one, now))),
+      h(
+        "span",
+        { class: "cn-text" },
+        // A Claude plan's email in brackets, so the owner can tell the plans apart.
+        h("span", { class: "cn-name" }, one.label, ...(one.email ? [" ", emailText(one.email)] : [])),
+        h("span", { class: "cn-state" }, accountLine(one, now)),
+      ),
       ...(reconnects(service, one) ? [signinButton(service, "reconnect", "Reconnect", one)] : []),
     ),
   );
@@ -368,22 +395,26 @@ function paintDetail(service: ConnectorService): HTMLElement[] {
     ...(offer?.add && (service.accounts.length || !offer.connect) ? [signinButton(service, "add", "Add account")] : []),
   ];
   const how = actions.length || service.accounts.some((one) => reconnects(service, one)) ? undefined : service.how;
+  // A service whose accounts show their emails (Claude's plans) says so, and no longer says it never sees one.
+  const emails = service.accounts.some((one) => one.email);
+  const seen = emails ? "status and email: never a key or password" : "status: never a key, password or email";
   const note = offer
-    ? `Signing in happens on ${company}'s own page. This app sees only each account's status: never a key, password or email.`
-    : service.signIn
-      ? "Connect or add an account from a phone or computer signed in with a passkey. This page shows only each account's status: never a key, password or email."
-      : "This page shows only each account's status: never a key, password or email.";
+    ? [`Signing in happens on ${company}'s own page.`, `This app sees only each account's ${seen}.`]
+    : [`This page shows only each account's ${seen}.`];
+  // Signed in with a code, this window offers no button: where to connect instead is what to do next, so it stays on the page.
+  const passkey = !offer && service.signIn ? "Connect or add an account from a phone or computer signed in with a passkey." : null;
   return [
     h("button", { class: "cn-back", attrs: { type: "button", "data-use": "connectors.back" }, on: { click: () => show(null) } }, h("span", { class: "cn-back-mark", attrs: { "aria-hidden": "true" } }, "‹"), "All services"),
-    h("div", { class: "cn-head" }, logo(service, true), h("div", { class: "cn-text" }, h("h3", { class: "cn-name" }, service.name), stateLine(serviceTone(service), count))),
+    h("div", { class: "cn-head" }, logo(service, true), h("div", { class: "cn-text" }, h("h3", { class: "cn-name" }, service.name, " ", infoTip(service.name, note)), stateLine(serviceTone(service), count))),
     ...(actions.length ? [h("div", { class: "cn-actions" }, ...actions)] : []),
     ...(rows.length ? group("Accounts", rows) : []),
-    h("section", { class: "panel box" }, ...(how ? [h("p", { class: "cn-note cn-how" }, how)] : []), h("p", { class: "cn-note" }, note)),
+    ...(how || passkey ? [h("section", { class: "panel box" }, how ? h("p", { class: "cn-note cn-how" }, how) : null, passkey ? h("p", { class: "cn-note cn-passkey" }, passkey) : null)] : []),
   ];
 }
 
 function paint(): void {
   if (!root) return;
+  closeInfoTip();
   const service = open ? opsData.connectors?.services.find((one) => one.id === open) : null;
   if (open && service) {
     const [back, head, ...rest] = paintDetail(service);

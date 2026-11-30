@@ -187,6 +187,22 @@ button.cn-row {
   font-weight: 800;
 }
 
+/* An email wraps after its @ (the domain moving down whole), then before its domain's last dot, and a long name before
+   the @ after its dots (each a <wbr>); only a part too long for a whole line breaks inside it. The domain's last
+   character and the closing bracket stay together, so ")" never stands alone. */
+.cn-email {
+  overflow-wrap: break-word;
+}
+
+.cn-email-domain {
+  display: inline-block;
+  max-width: 100%;
+}
+
+.cn-email-end {
+  white-space: nowrap;
+}
+
 .cn-state {
   display: flex;
   align-items: center;

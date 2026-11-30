@@ -592,7 +592,7 @@ export function limitOf(plan, ran, error = null) {
   const line = ran.lines.slice(-5).find((one) => CLAUDE_LIMIT.test(one));
   if (!line) return null;
   const epoch = CLAUDE_EPOCH.exec(line)?.[1];
-  if (epoch) return { until: capped(new Date(Number(epoch) * 1000).toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" })) };
+  if (epoch) return { until: capped(new Date(Number(epoch) * 1000).toLocaleTimeString("en-GB", { hour: "numeric", minute: "2-digit", hourCycle: "h12" })) };
   return { until: capped(CLAUDE_RESET.exec(line)?.[1]) };
 }
 

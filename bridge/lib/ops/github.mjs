@@ -2,8 +2,7 @@ import { conditionalGet } from "../conditional-gh.mjs";
 import { defaultRepo, repoAllowlist } from "../../../src/shared/repos.ts";
 import { fileHolds } from "../holds-file.mjs";
 import { isMergeHoldLabel } from "../merge-holds.mjs";
-import { allHolds, currentTexts, holdLines, labelKey, videoWaitOnly } from "../pr-holds.mjs";
-import { redactDeep, redactKeepingLines, shapeText } from "../redact-cut.mjs";
+import { redactDeep, shapeText } from "../redact-cut.mjs";
 import { clip, count, iso, parseJson } from "./common.mjs";
 import { prTicket } from "./pr-ticket.mjs";
 
@@ -55,7 +54,6 @@ export const PR_QUERY = `query($owner: String!, $name: String!, $cursor: String)
         author { login }
         labels(first: 20) { nodes { name } }
         comments(last: ${PR_COMMENTS}) { nodes { authorAssociation author { login } body createdAt updatedAt } }
-        reviews(last: ${PR_COMMENTS}) { nodes { authorAssociation body submittedAt } }
         commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) { nodes {
           __typename
           ... on CheckRun { id name status conclusion startedAt
@@ -197,7 +195,6 @@ export function parsePullRequests(repo, stdout) {
       updatedAt,
       ...(branch ? { branch } : {}),
       ...(typeof commit?.oid === "string" && /^[0-9a-f]{40}$/.test(commit.oid) ? { headSha: commit.oid } : {}),
-      ...textHold(n, Array.isArray(n.labels?.nodes) ? n.labels.nodes.map((/** @type {any} */ l) => String(l?.name ?? "")) : []),
       checks: checksSummary(Array.isArray(contexts) ? contexts : []),
       ...ticketOf(n),
     });
@@ -213,34 +210,6 @@ export function ticketOf(n) {
   const ticket = prTicket(n.body, comments, files, { ...(author ? { author } : {}), ...(Number.isInteger(n.changedFiles) ? { changedFiles: n.changedFiles } : {}) });
   return Object.keys(ticket).length ? { ticket } : {};
 }
-
-/**
- * The PR's first hold line in force, read as the merge guard reads it (bridge/lib/merge-holds.mjs) from the body and its
- * last PR_COMMENTS comments and review summaries, then again from those texts redacted whole (`[redacted]` when that took the hold).
- * `videoWait` when every hold in the unredacted texts is a wait for the owner's video OK (pr-holds.mjs videoWaitOnly)
- * and no raw label holds it but an agent's wip or blocked: a label's shown name may be redacted past reading.
- * `holds`, when more than one line holds it: every distinct hold line, up to twenty (pr-holds.mjs allHolds).
- * @param {any} pr @param {string[]} labels the raw label names
- */
-function textHold(pr, labels = []) {
-  const comments = Array.isArray(pr.comments?.nodes) ? pr.comments.nodes : [];
-  const reviews = Array.isArray(pr.reviews?.nodes) ? pr.reviews.nodes : [];
-  const notes = comments.map((/** @type {any} */ c) => ({ body: typeof c?.body === "string" ? c.body : null, posted: c?.createdAt, changed: c?.updatedAt, association: c?.authorAssociation }));
-  // A review's summary can be edited and GitHub gives no time for it, so a review is never superseded.
-  notes.push(...reviews.map((/** @type {any} */ r) => ({ body: typeof r?.body === "string" ? r.body : null, posted: r?.submittedAt, changed: null, association: r?.authorAssociation })));
-  const live = currentTexts({ body: typeof pr.body === "string" ? pr.body : null, notes });
-  if (holdLines(live) === null) return {};
-  const redacted = live.map((text) => redactKeepingLines(text));
-  const hold = shapeText(holdLines(redacted) ?? "[redacted]", 200);
-  // Every hold line, when there is more than one: the server finds the owner's among them.
-  const all = allHolds(redacted).map((one) => shapeText(one, 200));
-  const holds = all.length > 1 ? { holds: all } : {};
-  const labelled = labels.some((name) => isMergeHoldLabel(name) && !AGENT_LABELS.has(labelKey(name)));
-  return !labelled && videoWaitOnly(live) ? { hold, ...holds, videoWait: true } : { hold, ...holds };
-}
-
-/** An agent's own hold labels, which the server's video wait passes too (src/shared/pr-holds.ts videoWaitOnly). */
-const AGENT_LABELS = new Set(["wip", "blocked"].map(labelKey));
 
 export const CI_RUN_FIELDS = "attempt,status,conclusion,headSha,startedAt,updatedAt";
 /** The REST list cut to CI_RUN_FIELDS, as `gh run list` names them. */
@@ -532,7 +501,7 @@ export const SHED_TITLE_CHARS = 80;
 const NOT_SHOWN_BYTES = 40;
 
 /**
- * Whether a PR holds anything a merge reads: a hold line, hold lines, or a merge-hold label. A label redaction changed
+ * Whether a PR holds anything a merge reads: a holds-file hold, or a merge-hold label. A label redaction changed
  * may have been a hold label as written (the one-tap verdict says so when it read it), so it counts as one.
  * @param {any} pr
  */
@@ -813,21 +782,15 @@ export async function collectGithub(deps) {
   // A failed read keeps no old run starts: a rerun since would read as overdue.
   const ciNow = cache.ci.ok ? cache.ci.value : null;
   // The holds file's hold on a PR of this repo, as the merge guard reads it.
-  // Every one of its entries: a hold filed beside an answered body hold is a new hold to card.
+  // Every one of its entries is sent.
   const heldInFile = (/** @type {number} */ number) => (typeof deps.holdsFile === "string" ? fileHolds(number, { file: deps.holdsFile, now: now.getTime() }).map((one) => shapeText(one, 200)).filter(Boolean) : []);
   /** @param {any} pr */
   const withProgress = (pr) => {
     if (pr.repo !== main) return pr;
-    // Any holds-file entry is more than the video wait: the PR's text hold stays the hold shown, so it cards as before.
-    const filed = heldInFile(pr.number);
-    if (filed.length && pr.videoWait) {
-      const { videoWait: _videoWait, ...rest } = pr;
-      pr = rest;
-    }
-    if (filed.length) {
-      const all = [...new Set([...(pr.holds ?? (pr.hold ? [pr.hold] : [])), ...filed].filter(Boolean))].slice(0, 20);
-      pr = { ...pr, hold: pr.hold || filed[0], ...(all.length > 1 ? { holds: all } : {}) };
-    }
+    // A hold line in the PR's text holds nothing: its holds-file entries are its only holds sent, as a merge reads them
+    // beside its hold labels (merge-holds.mjs readMergeHolds).
+    const filed = [...new Set(heldInFile(pr.number))].slice(0, 20);
+    if (filed.length) pr = { ...pr, hold: filed[0], ...(filed.length > 1 ? { holds: filed } : {}) };
     if (!pr.headSha) return pr;
     const started = ciNow?.started.get(pr.headSha);
     return started ? { ...pr, ciStartedAt: started } : pr;

@@ -49,8 +49,8 @@ export function holdOf(pr: PullRequest): string | null {
 }
 
 /**
- * Your hold on the PR, from every hold it carries (body or comment lines, label), not only the first: an agent's stale
- * checkpoint line in the body must not hide a hold of yours in the comments. Null when none is yours.
+ * Your hold on the PR, from every hold it carries (holds-file entries, label), not only the first: another's entry must
+ * not hide a hold of yours. Null when none is yours.
  */
 export function ownerHoldOf(pr: PullRequest): string | null {
   return [pr.hold, ...(pr.holds ?? []), ...pr.labels.filter(isHold)].find((hold): hold is string => !!hold && isOwnerHold(hold)) ?? null;
@@ -60,7 +60,7 @@ export function ownerHoldOf(pr: PullRequest): string | null {
 export function holdReason(hold: string): string {
   const reason = hold
     .replace(/[*_`]+/g, "")
-    .replace(/^(?:label\s+|holds\.json:\s*)/i, "")
+    .replace(/^(?:label\s+|holds\.json:\s*|holds\s+file:\s*)/i, "")
     .replace(/^[\s>#+-]*(?:\[[ x]\]\s*)?(?:(?:owner|user|merge|deploy|monitor)\s+)?(?:on\s+)?holds?\b\s*[:\u2014\u2013-]?\s*/i, "")
     .trim();
   return reason.length > 80 ? `${reason.slice(0, 79)}…` : reason;

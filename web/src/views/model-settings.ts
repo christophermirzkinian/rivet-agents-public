@@ -17,6 +17,7 @@ import * as cmd from "../command-api.js";
 import { button, describe, h } from "../dom.js";
 import { onSessionReset, setSignedInByCode, signedInByCode, StaleSession } from "../session.js";
 import { changed, sameSession, signedOut } from "../state.js";
+import { infoTip } from "./info-tip.js";
 import { flash } from "./toast.js";
 
 // Settings › Who does what: the model and effort each kind of job runs on. Each change sends every pick to the
@@ -380,12 +381,13 @@ function footer(settings: ModelSettingsResponse): string {
 }
 
 export function modelSettings(): HTMLElement {
-  const title = h("h3", { class: "panel-title" }, h("span", { class: "title-icon mdl-icon" }, "⚙"), "Who does what");
+  const title = (lines: readonly string[] = []) =>
+    h("h3", { class: "panel-title" }, h("span", { class: "title-icon mdl-icon" }, "⚙"), "Who does what", " ", infoTip("who does what", lines));
   if (!models || !picks)
     return h(
       "section",
       { class: "panel box mdl" },
-      title,
+      title(),
       h("p", { class: "panel-text" }, loadError ?? "Loading…"),
       loadError ? button("Try again", () => void loadModels(), "big", false, "settings.models.retry") : null,
     );
@@ -396,17 +398,20 @@ export function modelSettings(): HTMLElement {
   return h(
     "section",
     { class: "panel box mdl" },
-    title,
-    h("p", { class: "panel-text" }, byCode ? MODELS_NEED_PASSKEY : "Pick who does each job. A change applies to each chat's next start, never mid-task."),
+    title(byCode ? [] : ["Pick who does each job. A change applies to each chat's next start, never mid-task."]),
+    byCode ? h("p", { class: "panel-text" }, MODELS_NEED_PASSKEY) : null,
     h("div", { class: "mdl-cols" }, h("span", {}, "Model"), h("span", {}, "Effort")),
     ...models.jobs.map((job) => row(job, all, status[job.key], locked)),
-    h("h4", { class: "set-sub" }, "Always on, whatever you pick"),
     h(
-      "ul",
-      { class: "mdl-guards" },
-      h("li", {}, "A model at 85% steps aside for the next one."),
-      h("li", {}, "Money, login and check changes get three reviews."),
-      h("li", {}, "No pick can loosen the merge check."),
+      "h4",
+      { class: "set-sub" },
+      "Always on, whatever you pick",
+      " ",
+      infoTip("what is always on", [
+        "A model at 85% steps aside for the next one.",
+        "Money, login and check changes get three reviews.",
+        "No pick can loosen the merge check.",
+      ]),
     ),
     h("p", { class: "panel-text mdl-foot" }, footer(models)),
   );

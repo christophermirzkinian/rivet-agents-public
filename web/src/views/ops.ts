@@ -37,6 +37,7 @@ import { countedSchedules, holdStatusLine, releaseStatusLine, schedulesOwned } f
 import { scheduleApi, scheduleLines, schedulesStale } from "./schedules.js";
 import { jobRed, jobsView, openRedJobs } from "./scheduled.js";
 import type { SchedulesResponse } from "../../../src/shared/schedules.js";
+import { closeInfoTip, infoTip } from "./info-tip.js";
 import * as settings from "./settings.js";
 import { openSheet } from "./sheet.js";
 import { machinesTrend } from "./machines-trend.js";
@@ -190,6 +191,8 @@ interface Section {
   tone: Shade;
   headline: string;
   body: () => Child;
+  /** Why the headline says what it does, in an (i) beside it (a-17). */
+  about?: readonly string[];
   wide?: boolean;
   fold?: boolean;
   /** The tone the menu dot and Rivet take, with breaks an agent is on set aside; the page keeps `tone`. */
@@ -207,20 +210,22 @@ function folded(sec: Section): Section {
 
 function sectionEl(sec: Section, i: number): HTMLElement {
   const title = h("h2", { class: "ops-sec-title", attrs: { id: `ops-${sec.id}-title` } }, sec.title);
-  const line = h("span", { class: `ops-sec-line t-${sec.tone}` }, sec.headline);
+  const line = h("span", { class: `ops-sec-line t-${sec.tone}` }, sec.headline, ...(sec.about ? [" ", infoTip(sec.title, sec.about)] : []));
+  const body = sec.body();
+  // A section that is only its headline and (i) draws no empty body under it.
   if (!sec.fold)
     return h(
       "section",
       { class: `ops-sec${sec.wide ? " wide" : ""}`, attrs: { "data-section": sec.id, "aria-labelledby": `ops-${sec.id}-title` } },
       h("div", { class: "ops-sec-head" }, title, line),
-      h("div", { class: "ops-sec-body" }, sec.body()),
+      body === null ? null : h("div", { class: "ops-sec-body" }, body),
     );
   return fold(
     sec.id,
     sec.tone === "bad" || sec.tone === "warn",
     { class: `ops-sec ops-fold${sec.wide ? " wide" : ""}`, attrs: { "data-section": sec.id, "aria-labelledby": `ops-${sec.id}-title` } },
     h("summary", { class: "ops-sec-head", attrs: { "data-use": "ops.section.fold", "data-use-value": String(i + 1) } }, title, line),
-    h("div", { class: "ops-sec-body" }, sec.body()),
+    body === null ? null : h("div", { class: "ops-sec-body" }, body),
   );
 }
 
@@ -327,6 +332,7 @@ function renderOps(el: HTMLElement): void {
           // The schedules and their Red jobs row are read apart from Ops, and stay while the page has no figures.
           page === "machines" && !reading.has ? machineSchedules(true) : null,
         ];
+  closeInfoTip();
   el.replaceChildren(h("div", { class: "hq ops", attrs: { "data-page": page, "data-section": page } }, ...body));
   refocus();
   if (pendingSection) {
@@ -756,8 +762,8 @@ function githubAsOf(gh: NonNullable<OpsResponse["github"]>, source: GithubSource
   return at ? `as of ${when(at)}` : "no reading";
 }
 
-function stat(value: string, label: string, tone: Shade = "idle"): HTMLElement {
-  return h("div", { class: `ops-stat box t-${tone}` }, h("span", { class: "ops-stat-n" }, value), h("span", { class: "ops-stat-l" }, label));
+function stat(value: string, label: string, tone: Shade = "idle", tip: Child = null): HTMLElement {
+  return h("div", { class: `ops-stat box t-${tone}` }, h("span", { class: "ops-stat-n" }, value), h("span", { class: "ops-stat-l" }, label, ...(tip ? [" ", tip] : [])));
 }
 
 type RunnerRow = { name: string; status: string; busy: boolean };
@@ -822,11 +828,19 @@ function runnersSection(ops: OpsResponse | null): Section {
         { class: "ops-stats" },
         stat(runners ? runnerCount(runners.online) : "–", "runners online", runners ? upTone : "idle"),
         stat(runners ? runnerCount(runners.busy) : "–", "busy", runners?.busy ? "info" : "idle"),
-        stat(runners ? offlineCount : "–", "offline", runnerCurrent && offline ? "warn" : "idle"),
-        stat(queueCount, queueLabel, queue?.queuedJobs ? "warn" : "idle"),
+        stat(
+          runners ? offlineCount : "–",
+          "offline",
+          runnerCurrent && offline ? "warn" : "idle",
+          recorded && recorded.detailsComplete !== true ? infoTip("runners: a sample", ["Runner list is a fetched sample; more runners may exist."], { warn: true }) : null,
+        ),
+        stat(
+          queueCount,
+          queueLabel,
+          queue?.queuedJobs ? "warn" : "idle",
+          queue && queue.jobsComplete !== true && queue.sampledRuns !== undefined ? infoTip("jobs queued: a sample", [`Checked ${plural(queue.sampledRuns, "run")}; job list may be incomplete.`], { warn: true }) : null,
+        ),
       ),
-      queue && queue.jobsComplete !== true && queue.sampledRuns !== undefined ? h("p", { class: "ops-row-meta" }, `Checked ${plural(queue.sampledRuns, "run")}; job list may be incomplete.`) : null,
-      recorded && recorded.detailsComplete !== true ? h("p", { class: "ops-row-meta" }, "Runner list is a fetched sample; more runners may exist.") : null,
       recorded?.runners.some(listed)
         ? h(
             "ul",

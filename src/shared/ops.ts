@@ -38,9 +38,9 @@ export interface PullRequest {
   branch?: string;
   checks: { state: ChecksState; passed: number; failed: number; pending: number; failing: string[] };
   headSha?: string;
-  /** The first hold in force from the PR's body, its newest comments and review summaries, or the merge holds file (bridge/lib/ops/github.mjs). */
+  /** The PR's first entry in the merge holds file (bridge/lib/ops/github.mjs); a hold line in its text holds nothing and is not sent. */
   hold?: string;
-  /** Every hold line in its own words when more than one holds it, up to twenty, so one is not lost behind another. */
+  /** Every holds-file entry when more than one holds it, up to twenty, so one is not lost behind another. */
   holds?: string[];
   /** When the CI run still going on the head started. */
   ciStartedAt?: string;

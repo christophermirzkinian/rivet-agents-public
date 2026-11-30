@@ -2,8 +2,11 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { join } from "node:path";
 import { OpsStore } from "../src/server/ops/store.js";
 import type { Briefing } from "../src/shared/ops.js";
+import { USAGE_IDS } from "../src/shared/usage-ids.js";
 import { browser, startServer, type TestServer } from "./helpers.js";
 
+// The past-briefing sheet is retired: Search no longer lists stored briefings and /api/briefing serves only
+// the latest.
 let server: TestServer;
 const past: Briefing = {
   id: "2026-09-28-morning", slot: "morning", day: "2026-09-28",
@@ -21,20 +24,24 @@ beforeEach(async () => {
 });
 afterEach(async () => { await server.close(); });
 
-it("search targets the matching snapshot and lookup returns it instead of latest", async () => {
+it("search lists no stored briefing, and an id lookup gets the latest", async () => {
   const headers = browser(server.cookie());
   const search = await fetch(`${server.base}/api/ops/search?q=Historical`, { headers });
-  const { results } = await search.json();
-  expect(results.find((item: { key: string }) => item.key === `briefing:${past.id}`).open).toEqual({ type: "briefing", id: past.id });
-  const selected = await fetch(`${server.base}/api/briefing?id=${past.id}`, { headers });
-  expect(await selected.json()).toEqual({ briefing: past });
+  const { results } = await search.json() as { results: { kind: string; key: string }[] };
+  expect(results.filter((item) => item.kind === "briefing" || item.key.startsWith("briefing:"))).toEqual([]);
   const latest = await fetch(`${server.base}/api/briefing`, { headers });
   expect((await latest.json()).briefing.headline).toBe("Latest marker");
-  const missing = await fetch(`${server.base}/api/briefing?id=missing`, { headers });
-  expect(await missing.json()).toEqual({ briefing: null });
+  const byId = await fetch(`${server.base}/api/briefing?id=${past.id}`, { headers });
+  expect((await byId.json()).briefing.headline).toBe("Latest marker");
 });
 
-it("keeps the existing session requirement for ID lookups", async () => {
-  const response = await fetch(`${server.base}/api/briefing?id=${past.id}`);
+it("keeps the session requirement", async () => {
+  const response = await fetch(`${server.base}/api/briefing`);
   expect(response.status).toBe(401);
+});
+
+it("keeps the retired ids, marked removed, so old usage rows still read", () => {
+  for (const id of ["briefing.past", "search.hit.briefing"]) {
+    expect(USAGE_IDS.find((entry) => entry.id === id)?.removed).toBe("2026-11-30");
+  }
 });

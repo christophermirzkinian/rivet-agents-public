@@ -96,10 +96,6 @@
   font-weight: 800;
 }
 
-.trend-hint {
-  color: var(--muted);
-}
-
 .trend-legend {
   display: flex;
   flex-direction: column;
