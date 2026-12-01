@@ -65,7 +65,7 @@ export const GET_TIMEOUT_MS = 20_000;
  */
 export const WRITE_TIMEOUT_MS = 30_000;
 
-/** An upload's deadline: half a minute plus a second per 64 KB, so a slow line still gets a file up (the server gives a 500 MB one an hour). */
+/** An upload's deadline: half a minute plus a second per 64 KB, so a slow line still gets a file up. */
 export const uploadTimeoutMs = (bytes: number) => 30_000 + Math.ceil(bytes / 65_536) * 1000;
 
 /** A signal that aborts at `ms`, or when `outer` does; `timedOut()` tells the two apart, `done()` stops the clock. */
@@ -98,9 +98,9 @@ const lateError = (read: boolean) =>
  * Sends a request and reads its JSON answer, both inside `ms` (see GET_TIMEOUT_MS, WRITE_TIMEOUT_MS). One that answers
  * after its session ended rejects StaleSession, whatever it answered, so a late 401 never signs a newer session out.
  */
-async function request<T>(path: string, init: RequestInit, ms: number, signal?: AbortSignal, seen?: (response: Response) => void, visit = false): Promise<T> {
+async function request<T>(path: string, init: RequestInit, ms: number, signal?: AbortSignal, seen?: (response: Response) => void, visit = false, send: Send = fetch): Promise<T> {
   const current = sameSession();
-  const settled = await exchange<T>(path, init, ms, signal, seen, visit).then(
+  const settled = await exchange<T>(path, init, ms, signal, seen, visit, send).then(
     (value) => ({ value }),
     (error: unknown) => ({ error }),
   );
@@ -113,7 +113,46 @@ async function request<T>(path: string, init: RequestInit, ms: number, signal?: 
 let dateSkew: number | null = null;
 export const serverClockSkew = (): number | null => dateSkew;
 
-async function exchange<T>(path: string, init: RequestInit, ms: number, signal?: AbortSignal, seen?: (response: Response) => void, visit = false): Promise<T> {
+type Send = (path: string, init: RequestInit) => Promise<Response>;
+
+/** How many bytes of a request's body have gone up so far. */
+export type Sending = (sent: number) => void;
+
+/**
+ * fetch's shape over XMLHttpRequest, the one way a page can count an upload's bytes as they go (a-18). It fails as
+ * fetch does: a dropped connection or an abort rejects, and any status the server gives answers.
+ */
+const viaXhr =
+  (sending?: Sending): Send =>
+  (path, init) =>
+    new Promise((resolve, reject) => {
+      const signal = init.signal;
+      if (signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
+      const xhr = new XMLHttpRequest();
+      const stop = () => xhr.abort();
+      signal?.addEventListener("abort", stop, { once: true });
+      const settle = () => signal?.removeEventListener("abort", stop);
+      xhr.open(init.method ?? "GET", path);
+      for (const [name, value] of Object.entries((init.headers ?? {}) as Record<string, string>)) xhr.setRequestHeader(name, value);
+      if (sending) xhr.upload.onprogress = (event) => sending(event.loaded);
+      xhr.onload = () => {
+        settle();
+        const headers = new Headers();
+        for (const line of xhr.getAllResponseHeaders().split(/\r?\n/)) {
+          const colon = line.indexOf(":");
+          if (colon > 0) headers.append(line.slice(0, colon).trim(), line.slice(colon + 1).trim());
+        }
+        const empty = xhr.status === 204 || xhr.status === 304;
+        resolve(new Response(empty ? null : xhr.responseText, { status: xhr.status, headers }));
+      };
+      xhr.onerror = xhr.onabort = xhr.ontimeout = () => {
+        settle();
+        reject(new TypeError("The upload stopped."));
+      };
+      xhr.send((init.body ?? null) as XMLHttpRequestBodyInit | null);
+    });
+
+async function exchange<T>(path: string, init: RequestInit, ms: number, signal?: AbortSignal, seen?: (response: Response) => void, visit = false, send: Send = fetch): Promise<T> {
   const clock = deadline(ms, signal);
   const askedAt = Date.now();
   const read = (init.method ?? "GET") === "GET";
@@ -123,7 +162,7 @@ async function exchange<T>(path: string, init: RequestInit, ms: number, signal?:
     let response: Response;
     try {
       const headers = background ? { ...(init.headers as Record<string, string> | undefined), "x-rivet-background": "1" } : init.headers;
-      response = await fetch(path, { ...init, headers, credentials: "same-origin", signal: clock.signal });
+      response = await send(path, { ...init, headers, credentials: "same-origin", signal: clock.signal });
     } catch {
       if (clock.timedOut()) throw lateError(read);
       throw new ApiError(0, "Can't reach the server. Check your connection.");
@@ -144,8 +183,11 @@ async function exchange<T>(path: string, init: RequestInit, ms: number, signal?:
   }
 }
 
-/** `visit`: sent for a tap even if later (a card answer held for its Undo window), so never background. */
-export function call<T>(method: string, path: string, body?: unknown, keepalive = false, signal?: AbortSignal, visit = false): Promise<T> {
+/**
+ * `visit`: sent for a tap even if later (a card answer held for its Undo window), so never background. `ms`: a deadline
+ * other than GET_TIMEOUT_MS / WRITE_TIMEOUT_MS.
+ */
+export function call<T>(method: string, path: string, body?: unknown, keepalive = false, signal?: AbortSignal, visit = false, ms?: number): Promise<T> {
   return request<T>(
     path,
     {
@@ -157,7 +199,7 @@ export function call<T>(method: string, path: string, body?: unknown, keepalive 
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     },
-    method === "GET" ? GET_TIMEOUT_MS : WRITE_TIMEOUT_MS,
+    ms ?? (method === "GET" ? GET_TIMEOUT_MS : WRITE_TIMEOUT_MS),
     signal,
     undefined,
     visit,
@@ -245,13 +287,19 @@ export const uploadImage = (image: Blob, signal?: AbortSignal): Promise<{ image:
     signal,
   );
 
+/** Raw bytes sent so their progress shows, answering and failing as `call` does; `seen` gets the answer before it is read. */
+export const sendBytes = <T>(method: string, path: string, headers: Record<string, string>, body: Blob, signal?: AbortSignal, sending?: Sending, seen?: (response: Response) => void): Promise<T> =>
+  request(path, { method, headers: { ...headers, "x-rivet": "1" }, body }, uploadTimeoutMs(body.size), signal, seen, false, viaXhr(sending));
+
 /** Uploads an attached document as raw bytes; the server decides its type and name, and names it by its sha256. */
-export const uploadFile = (file: File, signal?: AbortSignal): Promise<FileRef & { type: FileType; size: number }> =>
-  request(
+export const uploadFile = (file: File, signal?: AbortSignal, onProgress?: (sent: number, total: number) => void): Promise<FileRef & { type: FileType; size: number }> =>
+  sendBytes(
+    "POST",
     "/api/files",
-    { method: "POST", headers: { "content-type": "application/octet-stream", "x-file-name": encodeURIComponent(file.name), "x-rivet": "1" }, body: file },
-    uploadTimeoutMs(file.size),
+    { "content-type": "application/octet-stream", "x-file-name": encodeURIComponent(file.name) },
+    file,
     signal,
+    onProgress && ((sent) => onProgress(sent, file.size)),
   );
 
 export const pushConfig = () => call<PushConfigResponse>("GET", "/api/push/config");

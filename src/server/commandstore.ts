@@ -42,6 +42,7 @@ import {
   UPDATES_TITLE,
   ownsNoCard,
 } from "../shared/conversations.js";
+import type { UploadedFile } from "../shared/uploads.js";
 import type { MediaItemType, MediaSource } from "../shared/media.js";
 import { searchNeedles } from "../shared/names.js";
 import { NO_REPO } from "../shared/board.js";
@@ -197,6 +198,9 @@ function migrate(db: DatabaseSync): void {
   // Rivet's ack on your message, { text, at } (say.mjs --ack, 2026-10-06).
   if (!chat.has("ack")) db.exec("ALTER TABLE chat_messages ADD COLUMN ack TEXT");
   db.exec("CREATE INDEX IF NOT EXISTS chat_messages_thread ON chat_messages (thread_id, seq)");
+  // When a file was last stored or sent again, in ms (a-18): eviction keeps it MEDIA_KEEP_NEW_MS from then. A row
+  // from before it counts from created_at.
+  if (!columns("media").has("kept_at")) db.exec("ALTER TABLE media ADD COLUMN kept_at INTEGER");
   const threads = columns("chat_threads");
   if (!threads.has("tag")) db.exec("ALTER TABLE chat_threads ADD COLUMN tag TEXT");
   if (!threads.has("ai_title")) db.exec("ALTER TABLE chat_threads ADD COLUMN ai_title TEXT");
@@ -235,6 +239,13 @@ function migrate(db: DatabaseSync): void {
   db.exec("CREATE TABLE IF NOT EXISTS find_work_conversations (repo TEXT NOT NULL, issue INTEGER NOT NULL, root TEXT NOT NULL, PRIMARY KEY (repo, issue))");
   // Saved chat lines, kept here so every device has them. A line deleted since is left out as it is read.
   db.exec("CREATE TABLE IF NOT EXISTS chat_saved (message TEXT PRIMARY KEY, at TEXT NOT NULL)");
+  // Open resumable uploads (a-18), so a restart keeps a part file's place; `received` is its offset.
+  db.exec(`CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY, session TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, last_modified INTEGER NOT NULL,
+    received INTEGER NOT NULL, type TEXT NOT NULL, updated_at INTEGER NOT NULL)`);
+  // A finished upload's answer, so a finish tried again after a restart answers as the first did; `answer` is its JSON.
+  db.exec(`CREATE TABLE IF NOT EXISTS upload_answers (
+    id TEXT PRIMARY KEY, session TEXT NOT NULL, status INTEGER NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL)`);
   fillThreads(db);
   const fresh = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media_seen'").get() === undefined;
   db.exec(MEDIA_SEEN);
@@ -322,6 +333,37 @@ export interface ActionRequest {
 }
 
 type Row = Record<string, unknown>;
+
+/** An open resumable upload: `offset` of its `size` bytes are in its part file; `session` is its session's hash. */
+export interface Upload {
+  id: string;
+  session: string;
+  name: string;
+  size: number;
+  lastModified: number;
+  offset: number;
+  type: FileType;
+  updatedAt: number;
+}
+
+/** A finished upload's answer, kept for a finish tried again; `session` is its session's hash. */
+export interface UploadAnswer {
+  session: string;
+  status: 200 | 201;
+  answer: UploadedFile;
+  at: number;
+}
+
+const uploadOf = (row: Row): Upload => ({
+  id: row.id as string,
+  session: row.session as string,
+  name: row.name as string,
+  size: row.size as number,
+  lastModified: row.last_modified as number,
+  offset: row.received as number,
+  type: row.type as FileType,
+  updatedAt: row.updated_at as number,
+});
 
 /** What one retention sweep deleted, or with `apply` false all it would. */
 export interface RetentionCounts {
@@ -1969,10 +2011,15 @@ export class CommandStore {
   putMedia(sha: string, type: MediaType | FileType, size: number, now: number): void {
     this.db
       .prepare(
-        `INSERT INTO media (sha, type, size, created_at, last_used) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (sha) DO UPDATE SET last_used = excluded.last_used`,
+        `INSERT INTO media (sha, type, size, created_at, last_used, kept_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (sha) DO UPDATE SET last_used = excluded.last_used, kept_at = excluded.kept_at`,
       )
-      .run(sha, type, size, new Date(now).toISOString(), now);
+      .run(sha, type, size, new Date(now).toISOString(), now, now);
+  }
+
+  /** A stored file sent again: used now, and kept as new from now (MEDIA_KEEP_NEW_MS). */
+  keepMedia(sha: string, now: number): void {
+    this.db.prepare("UPDATE media SET last_used = ?, kept_at = ? WHERE sha = ?").run(now, now, sha);
   }
 
   getMedia(sha: string): { sha: string; type: MediaType | FileType; size: number } | null {
@@ -1992,14 +2039,14 @@ export class CommandStore {
    * In eviction order: files Media does not record, least recently used first; then Media's, the longest ago sent
    * first (a file sent again counts from its latest sending; a poster goes with its video).
    */
-  mediaByAge(): { sha: string; size: number; lastUsed: number }[] {
+  mediaByAge(): { sha: string; size: number; lastUsed: number; createdAt: number; keptAt: number }[] {
     return (
       this.db
         .prepare(
           `WITH sent AS (
              SELECT sha, MAX(at) AS at FROM (SELECT sha, at FROM media_seen UNION ALL SELECT poster, at FROM media_seen WHERE poster IS NOT NULL) GROUP BY sha
            )
-           SELECT m.sha, m.size, m.last_used FROM media m LEFT JOIN sent ON sent.sha = m.sha
+           SELECT m.sha, m.size, m.last_used, m.created_at, m.kept_at FROM media m LEFT JOIN sent ON sent.sha = m.sha
            ORDER BY sent.at IS NOT NULL, sent.at, m.last_used, m.created_at`,
         )
         .all() as Row[]
@@ -2007,7 +2054,62 @@ export class CommandStore {
       sha: row.sha as string,
       size: row.size as number,
       lastUsed: row.last_used as number,
+      createdAt: Date.parse(row.created_at as string),
+      keptAt: (row.kept_at as number | null) ?? Date.parse(row.created_at as string),
     }));
+  }
+
+  addUpload(upload: Upload): void {
+    this.db
+      .prepare("INSERT INTO uploads (id, session, name, size, last_modified, received, type, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(upload.id, upload.session, upload.name, upload.size, upload.lastModified, upload.offset, upload.type, upload.updatedAt);
+  }
+
+  getUpload(id: string): Upload | null {
+    const row = this.db.prepare("SELECT * FROM uploads WHERE id = ?").get(id) as Row | undefined;
+    return row ? uploadOf(row) : null;
+  }
+
+  uploads(): Upload[] {
+    return (this.db.prepare("SELECT * FROM uploads ORDER BY updated_at").all() as Row[]).map(uploadOf);
+  }
+
+  setUploadOffset(id: string, offset: number, now: number): void {
+    this.db.prepare("UPDATE uploads SET received = ?, updated_at = ? WHERE id = ?").run(offset, now, id);
+  }
+
+  deleteUpload(id: string): void {
+    this.db.prepare("DELETE FROM uploads WHERE id = ?").run(id);
+  }
+
+  /** Stores a finished upload's answer and drops its row, in one step, so a restart keeps one or the other. */
+  finishUpload(id: string, done: UploadAnswer): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare("INSERT OR REPLACE INTO upload_answers (id, session, status, answer, at) VALUES (?, ?, ?, ?, ?)")
+        .run(id, done.session, done.status, JSON.stringify(done.answer), done.at);
+      this.db.prepare("DELETE FROM uploads WHERE id = ?").run(id);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  uploadAnswer(id: string): UploadAnswer | null {
+    const row = this.db.prepare("SELECT * FROM upload_answers WHERE id = ?").get(id) as Row | undefined;
+    if (!row) return null;
+    return { session: row.session as string, status: row.status as 200 | 201, answer: JSON.parse(row.answer as string) as UploadedFile, at: row.at as number };
+  }
+
+  deleteUploadAnswer(id: string): void {
+    this.db.prepare("DELETE FROM upload_answers WHERE id = ?").run(id);
+  }
+
+  /** Drops the answers of uploads finished before `before`. */
+  pruneUploadAnswers(before: number): void {
+    this.db.prepare("DELETE FROM upload_answers WHERE at < ?").run(before);
   }
 
   /** Drops the file's row and its Media records with it. */

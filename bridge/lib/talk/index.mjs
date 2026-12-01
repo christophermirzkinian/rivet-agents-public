@@ -1,3 +1,4 @@
+import { bridgeSources, createBrief } from "./brief.mjs";
 import * as fable from "./fable.mjs";
 import * as opus from "./opus.mjs";
 
@@ -21,8 +22,10 @@ import * as opus from "./opus.mjs";
  * `card`: the one card of a wrap. The server refuses it (409) unless he asked for the wrap since the last card.
  * `page`: the talk so far, for a runner that started again.
  * `reply` resolves to the HTTP status and a 409's `expected`, `card` to the status; none throws on a refusal.
+ * `brief`: what is going on now, as brief.mjs builds and caches it (absent in a test that gives none).
  * @typedef {{
  *   log: (event: string, fields?: Record<string, unknown>) => void,
+ *   brief?: { get(): Promise<{ at: number, text: string }> },
  *   reply(body: { talk: string, line: string, offset: number, delta?: string, done?: true }): Promise<{ status: number, expected?: number }>,
  *   card(body: { talk: string, title: string, points: string[] }): Promise<number>,
  *   page(talk: string): Promise<{ talk: Record<string, unknown>, lines: Record<string, unknown>[] } | null>,
@@ -55,8 +58,11 @@ export const TALK_BUILDS = Object.freeze(["fable", "opus"]);
 const ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const POST_TIMEOUT_MS = 10_000;
 
-/** @param {import("../bridge.mjs").BridgeDeps} deps @returns {TalkContext} */
-function contextOf(deps) {
+/**
+ * @param {import("../bridge.mjs").BridgeDeps} deps @param {TalkContext["brief"]} [brief]
+ * @returns {TalkContext}
+ */
+function contextOf(deps, brief) {
   const headers = { authorization: `Bearer ${deps.token}`, "content-type": "application/json" };
   /** @param {string} path @param {unknown} body */
   const post = async (path, body) => {
@@ -66,6 +72,7 @@ function contextOf(deps) {
   };
   return {
     log: deps.log,
+    ...(brief ? { brief } : {}),
     async reply(body) {
       const res = await deps.fetch(`${deps.origin}/api/bridge/talk/reply`, { method: "POST", headers, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(POST_TIMEOUT_MS) });
       const refusal = res.status === 409 ? /** @type {any} */ (await res.json().catch(() => null)) : null;
@@ -88,12 +95,15 @@ const BUILT = TALK_BUILDS.filter((build) => ({ fable, opus })[build].built);
 /**
  * `built`: the builds the bridge says it runs, one feature each (`talk-fable`), joined as the features header joins
  * them. With none there is no feature, and the server stores his lines unsent.
- * @param {{ runners?: Partial<Record<string, TalkRunner>>, built?: readonly string[] }} [options]
+ * `brief`: the brief's sources and cache; made from the bridge's deps at the first event when not given.
+ * @param {{ runners?: Partial<Record<string, TalkRunner>>, built?: readonly string[], brief?: TalkContext["brief"] }} [options]
  */
 export function createTalkFamily(options = {}) {
   /** @type {Partial<Record<string, TalkRunner>>} */
   const runners = options.runners ?? { fable: fable.createRunner(), opus: opus.createRunner() };
   const built = options.built ?? BUILT;
+  /** @type {TalkContext["brief"]} */
+  let brief = options.brief;
   return {
     family: "talk",
     events: TALK_EVENTS,
@@ -113,7 +123,8 @@ export function createTalkFamily(options = {}) {
         ctx.deps.log("drop", { event, reason: "bad-talk" });
         return "dropped";
       }
-      const talkCtx = contextOf(ctx.deps);
+      brief ??= createBrief({ sources: bridgeSources({ origin: ctx.deps.origin, exec: ctx.deps.exec, fetch: ctx.deps.fetch }), log: ctx.deps.log });
+      const talkCtx = contextOf(ctx.deps, brief);
       if (event === "talk.end") await runner.end({ talk }, talkCtx);
       else if (event === "talk.wrap") await runner.wrap({ talk, ...(line ? { line } : {}) }, talkCtx);
       else if (!line || typeof r.text !== "string" || !r.text.trim()) {

@@ -1922,9 +1922,11 @@ a {
   background: var(--line);
 }
 
-.attach-tile.failed {
-  outline: 2px solid var(--no);
-  outline-offset: -2px;
+/* A failure says so in red words; no coloured edge. */
+.attach-tile.failed .attach-wait {
+  color: var(--no);
+  font-size: var(--fs-6xl);
+  font-weight: 800;
 }
 
 .attach-tile .attach-thumb {
@@ -2086,6 +2088,86 @@ a {
   min-width: 0;
   max-width: 100%;
   padding: 0 var(--tap) 0 12px;
+}
+
+/* A document uploading, or stopped: its row grows into a panel read at arm's length (a-18). */
+.attach-tile.attach-doc.attach-big {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+  height: auto;
+  padding: 0 12px 14px;
+}
+
+.attach-big .file-chip {
+  min-height: var(--tap);
+  padding-right: var(--tap);
+}
+
+.attach-going,
+.attach-stopped {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.attach-pct {
+  font-size: calc(40px * var(--text-scale));
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.attach-bar {
+  display: block;
+  height: 14px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--panel);
+}
+
+.attach-fill {
+  display: block;
+  height: 100%;
+  border-radius: 7px;
+  background: var(--accent);
+  transition: width 0.3s linear;
+}
+
+.attach-going.waiting .attach-fill {
+  background: var(--muted);
+}
+
+.attach-amount,
+.attach-left,
+.attach-error {
+  margin: 0;
+  font-size: var(--fs-3xl);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.attach-left {
+  color: var(--muted);
+}
+
+.attach-left[hidden] {
+  display: none;
+}
+
+.attach-going.waiting .attach-left {
+  color: var(--accent);
+}
+
+.attach-error {
+  color: var(--no);
+}
+
+.attach-cancel,
+.attach-retry {
+  justify-self: start;
+  min-height: var(--tap);
+  font-size: var(--fs-xl);
 }
 
 .sheet-attach {

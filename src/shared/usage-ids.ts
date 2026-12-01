@@ -342,6 +342,8 @@ const CONTROLS: UsageId[] = [
     ["attach", "Attach a photo or file"],
     ["attach.preview", "Preview an attachment"],
     ["attach.remove", "Remove an attachment"],
+    ["attach.retry", "Try a stopped upload again", { added: "2026-12-01" }],
+    ["attach.cancel", "Cancel an upload", { added: "2026-12-01" }],
     ["chat.msg.thing-link", "Open a thing from chat", { removed: "2026-11-19" }],
     ["chat.msg.answer-line", "An answer line in chat", { removed: "2026-11-19" }],
     ["talk.fable.new", "Talk: start a new talk", { added: "2026-12-01" }],

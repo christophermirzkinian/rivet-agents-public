@@ -193,7 +193,7 @@ export function createApp(
   registerRoutes(router);
   keepCommented();
 
-  // A 500 MB file from a phone on a slow uplink takes far longer than Node's 300 s default to arrive, so the request
+  // A big file sent whole from a phone on a slow uplink takes far longer than Node's 300 s default to arrive, so the request
   // timeout is the hour a sent file gets (Node has one timeout for every route); every other request is cut at twenty
   // minutes in handle(), the media store cuts a photo or a card's media at twenty minutes itself, and readJson cuts a
   // JSON body at its own deadline and charges it to the body budget. Headers still arrive inside 10 s, checked every second.

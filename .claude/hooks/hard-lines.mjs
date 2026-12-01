@@ -307,7 +307,7 @@ function parse(src, asText = false, depth = 0) {
       // a body closed by a plain delimiter, since a misread one (`'EOF'$(echo)`) or none would run on over live text.
       if (doc.quoted && closed && /^[A-Za-z0-9_.-]+$/.test(doc.delim)) literal.push({ src, start, end, input: inputs.length - 1 });
       fed.push(doc.reader());
-      if (feedsShell(doc.reader())) nested(body);
+      if (feedsShell(doc.reader())) feed(body, doc.reader());
       if (!doc.quoted) nested(body, true);
     }
   }
@@ -1562,7 +1562,8 @@ function nudges(command, cwd) {
       for (let k = 1; k < words.length; k += 1) {
         const flag = words[k].match(/^(--body-file|-F|--file)(?:=(.+))?$/);
         const file = flag && (flag[2] ?? words[k + 1]);
-        if (!file || file === "-") continue;
+        // STDIN_MESSAGE's pattern, written out: its block stays out of the public export.
+        if (!file || /^(?:-|\/dev\/stdin)$/.test(file)) continue;
         try {
           const path = isAbsolute(file) ? file : resolve(cwd ?? process.cwd(), file);
           const stat = statSync(path);
@@ -1609,6 +1610,7 @@ advisory(async () => {
   const root = process.env.CLAUDE_PROJECT_DIR ?? input.cwd ?? "";
   const chat = CHAT_NAME.test(basename(root)) ? basename(root) : "unknown";
   const hits = breaches(command);
+  const reasons = hits.map((h) => `Hard line (${h.rule}): ${h.reason}`);
   const notes = nudges(command, input.cwd);
   if (!hits.length && !notes.length) return;
 
@@ -1617,7 +1619,6 @@ advisory(async () => {
       log(chat, { at: new Date().toISOString(), mode, rules: hits.map((h) => h.rule), command: command.slice(0, 500) });
     } catch {}
   }
-  const reasons = hits.map((h) => `Hard line (${h.rule}): ${h.reason}`);
   if (mode === "deny" && hits.length) {
     emit({ hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: [...reasons, ...notes].join("\n\n") });
     return;

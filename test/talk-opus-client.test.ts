@@ -76,6 +76,13 @@ class FakeRecognition {
   hear(text: string) {
     this.onresult?.({ resultIndex: 0, results: [Object.assign([{ transcript: text }], { isFinal: true })] });
   }
+  /** The phone's guess so far, in pieces as a recogniser reports them, none of them final. */
+  partial(...pieces: string[]) {
+    this.onresult?.({ resultIndex: 0, results: pieces.map((piece) => Object.assign([{ transcript: piece }], { isFinal: false })) });
+  }
+  end() {
+    this.onend?.();
+  }
 }
 
 const json = (status: number, value: unknown) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
@@ -864,6 +871,64 @@ test("Send again in a call stops the phone listening while it goes", async () =>
   await vi.waitFor(() => expect(posted(TALK_PATH.lines(talk.id))).toHaveLength(2));
   expect(listening.aborted).toBe(true);
   expect(listening.onresult).toBeNull();
+});
+
+test("in a call his words show as he says them and only the final words are sent", async () => {
+  const talk = talks[0]!;
+  start();
+  await type("what first?");
+  await vi.waitFor(() => expect(sources.some((source) => source.url.endsWith(TALK_PATH.stream(talk.id)))).toBe(true));
+  find(TALK_USE.call)!.click();
+  const ear = await vi.waitFor(() => {
+    const listening = ears.at(-1)!;
+    expect(listening.onresult).not.toBeNull();
+    return listening;
+  });
+  expect(ear.interimResults).toBe(true);
+  ear.partial("keep the");
+  expect(host.querySelector(".talk-heard")?.textContent).toBe("keep the");
+  ear.partial("keep the", " banner");
+  expect(host.querySelectorAll(".talk-heard")).toHaveLength(1);
+  expect(host.querySelector(".talk-heard")?.textContent).toBe("keep the banner");
+  expect(host.querySelector(".talk-heard")?.getAttribute("aria-hidden")).toBe("true");
+  expect(host.querySelector(".talk-lines")?.lastElementChild?.classList.contains("talk-heard")).toBe(true);
+  // A line that comes in while he speaks goes above his words, which stay last.
+  streamOf(talk).tell("line", { id: "r0", talk: talk.id, who: "rivet", text: "Go on.", at: talk.startedAt, state: "done" });
+  await vi.waitFor(() => expect(host.querySelector('[data-line="r0"]')).not.toBeNull());
+  expect(host.querySelector(".talk-lines")?.lastElementChild?.classList.contains("talk-heard")).toBe(true);
+  expect(posted(TALK_PATH.lines(talk.id))).toHaveLength(1);
+  ear.hear("keep the banner");
+  await vi.waitFor(() => expect(posted(TALK_PATH.lines(talk.id))).toHaveLength(2));
+  expect(posted(TALK_PATH.lines(talk.id))[1]!.body.text).toBe("keep the banner");
+  expect(host.querySelector(".talk-heard")).toBeNull();
+});
+
+test("his half-heard words go when the phone stops listening or the call ends, and a stopped ear's late guess is not shown", async () => {
+  start();
+  find(TALK_USE.call)!.click();
+  const first = await vi.waitFor(() => {
+    const listening = ears.at(-1)!;
+    expect(listening.onresult).not.toBeNull();
+    return listening;
+  });
+  first.partial("keep the");
+  expect(host.querySelector(".talk-heard")).not.toBeNull();
+  first.end();
+  expect(host.querySelector(".talk-heard")).toBeNull();
+  const second = await vi.waitFor(() => {
+    const listening = ears.at(-1)!;
+    expect(listening).not.toBe(first);
+    expect(listening.onresult).not.toBeNull();
+    return listening;
+  });
+  const onresult = second.onresult!;
+  second.partial("and the");
+  expect(host.querySelector(".talk-heard")?.textContent).toBe("and the");
+  find(TALK_USE.callEnd)!.click();
+  expect(host.querySelector(".talk-heard")).toBeNull();
+  // A guess the phone sends after the call ended (the handler held before it was cleared) draws nothing.
+  onresult({ resultIndex: 0, results: [Object.assign([{ transcript: "tiles" }], { isFinal: false })] });
+  expect(host.querySelector(".talk-heard")).toBeNull();
 });
 
 test("a late answer to an older card never replaces the newer card of the same talk", async () => {

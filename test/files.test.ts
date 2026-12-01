@@ -62,7 +62,7 @@ let server: TestServer;
 let cookie: string;
 let clock: ReturnType<typeof fakeClock>;
 let seq = 0;
-/** The cap these tests run under, a little over the old 25 MB one: MAX_SEND_BYTES itself (500 MB) is too much to stream in a test. */
+/** The cap these tests run under, a little over the old 25 MB one: MAX_SEND_BYTES itself (2 GB) is too much to stream in a test. */
 const SEND_CAP = MAX_MEDIA_BYTES + 4 * 1024 * 1024;
 const clientId = () => `client-${Date.now()}-${(seq += 1)}`;
 
@@ -281,8 +281,8 @@ describe("upload", () => {
     expect((await upload(PDF, "a.pdf", bearer(BOARD_TOKEN))).status).toBe(403);
   });
 
-  it("caps every sent file at 500 MB", () => {
-    expect(MAX_SEND_BYTES).toBe(500 * 1024 * 1024);
+  it("caps every sent file at 2 GB", () => {
+    expect(MAX_SEND_BYTES).toBe(2 * 1024 * 1024 * 1024);
   });
 
   it("refuses a file over the cap, declared or streamed", async () => {
@@ -415,7 +415,7 @@ describe("upload", () => {
     expect(asks({ "transfer-encoding": "chunked" })).toBe(true);
   });
 
-  it("lets the Mac's fetch take any file up to 500 MB, not over", () => {
+  it("lets the Mac's fetch take any file up to 2 GB, not over", () => {
     const listing = (type: string, name: string, size: number) => ({ files: [{ sha256: "a".repeat(64), name, type, size }], images: [] });
     expect(checkListing(listing("video/mp4", "music.mp4", 60 * 1024 * 1024)).items).toHaveLength(1);
     expect(checkListing(listing("application/zip", "art.zip", MAX_SEND_BYTES)).items).toHaveLength(1);

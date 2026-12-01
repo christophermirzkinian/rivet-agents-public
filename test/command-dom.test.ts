@@ -19,9 +19,11 @@ import { closeSheet } from "../web/src/views/sheet.js";
 import { mountToasts } from "../web/src/views/toast.js";
 import { closeWorkerSheet, openChatSheet, openWorkerSheet } from "../web/src/views/worker-sheet.js";
 import * as chat from "../web/src/views/chat.js";
-import { ACCEPT, catchStrayDrops, DROP_IDLE_MS, FILE_REFUSED, PAGE_DRAG, PHOTO_FAILED, sortPick } from "../web/src/views/attach.js";
+import { MAX_SEND_BYTES } from "../src/shared/board.js";
+import { ACCEPT, amountSent, AV_TOO_BIG, capWords, catchStrayDrops, FILE_TOO_BIG, DROP_IDLE_MS, FILE_REFUSED, leftWords, newProgress, noteSent, PAGE_DRAG, PHOTO_FAILED, sortPick } from "../web/src/views/attach.js";
 import { cardMedia } from "../web/src/views/card-media.js";
 import { detailBody, EMPTY_LIST } from "./conversations-fake.js";
+import { useFetchXhr } from "./fake-xhr.js";
 
 vi.mock("../web/src/image.js", async (original) => ({
   ...(await original<typeof import("../web/src/image.js")>()),
@@ -43,6 +45,12 @@ let cancels: string[] = [];
 const IMAGE = "c".repeat(64);
 const FILE_SHA = "f".repeat(64);
 let fileUploads: string[] = [];
+/** Held before POST /api/files answers; a rejection is a dropped connection. */
+let fileAnswer: (() => Promise<void>) | null = null;
+/** The requests a big file's upload in pieces made. */
+let pieceCalls: string[] = [];
+let piecesUpload: { name: string; size: number } | null = null;
+let piecesDrop = false;
 let posts: { url: string; body: Record<string, unknown> }[] = [];
 let messages: ChatMessage[] = [];
 let actions: Record<string, AuditEntry> = {};
@@ -67,7 +75,26 @@ function fakeFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Re
     expect(headers["x-rivet"]).toBe("1");
     const name = decodeURIComponent(headers["x-file-name"]!);
     fileUploads.push(name);
-    return Promise.resolve(json({ sha256: FILE_SHA, name: `Server ${name}`, type: "application/pdf", size: 10 }, 201));
+    const stored = () => json({ sha256: FILE_SHA, name: `Server ${name}`, type: "application/pdf", size: 10 }, 201);
+    return fileAnswer ? fileAnswer().then(stored) : Promise.resolve(stored());
+  }
+  if (url.startsWith("/api/uploads")) {
+    pieceCalls.push(`${method} ${url}`);
+    if (method === "POST" && url === "/api/uploads") {
+      const { name, size } = JSON.parse(String(init.body)) as { name: string; size: number };
+      piecesUpload = { name, size };
+      return Promise.resolve(json({ id: "u1", offset: 0, size }, 201));
+    }
+    // With piecesDrop, the first piece lands and the signal is gone for every request after it.
+    if (piecesDrop && pieceCalls.length > 2) return Promise.reject(new TypeError("network"));
+    const { name, size } = piecesUpload!;
+    // Counted by the piece's place, not its bytes: a test's big file is a small one that says it is big.
+    if (method === "PATCH") return Promise.resolve(json({ id: "u1", offset: Math.min(size, Number((init.headers as Record<string, string>)["upload-offset"]) + 8 * 1024 * 1024), size }));
+    if (url === "/api/uploads/u1/finish") {
+      fileUploads.push(name);
+      return Promise.resolve(json({ sha256: FILE_SHA, name: `Server ${name}`, type: "video/mp4", size }, 201));
+    }
+    return Promise.resolve(new Response(null, { status: 204 }));
   }
   if (url === "/api/images") {
     const headers = init.headers as Record<string, string>;
@@ -110,6 +137,10 @@ beforeEach(() => {
   posts = [];
   uploads = [];
   fileUploads = [];
+  fileAnswer = null;
+  pieceCalls = [];
+  piecesUpload = null;
+  piecesDrop = false;
   chatAnswer = null;
   cancelAnswer = () => Promise.resolve(json({ error: "not found" }, 404));
   cancels = [];
@@ -119,6 +150,7 @@ beforeEach(() => {
   actions = {};
   chatPage = null;
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
+  useFetchXhr();
   vi.stubGlobal("EventSource", undefined);
   // Each test's lines reuse ids: a line one test cancelled is not gone for the next.
   endSession();
@@ -818,30 +850,30 @@ describe("chat files", () => {
     expect(link.getAttribute("rel")).toBe("noopener");
   });
 
-  it("refuses a file over 500 MB without uploading it, and removes a chip with its ×", async () => {
+  it("refuses a file over the send cap without uploading it, and removes a chip with its ×", async () => {
     chat.mount(root);
     await settle();
     const big = new File(["x"], "huge.pdf", { type: "application/pdf" });
-    Object.defineProperty(big, "size", { value: 500 * 1024 * 1024 + 1 });
+    Object.defineProperty(big, "size", { value: MAX_SEND_BYTES + 1 });
     pick([big, new File(["a,b"], "sheet.csv", { type: "text/csv" })]);
     const preview = root.querySelector<HTMLElement>(".attach-preview")!;
-    expect(preview.querySelector(".attach-notice")!.textContent).toBe("That file is over 500 MB. Send a smaller one.");
+    expect(preview.querySelector(".attach-notice")!.textContent).toBe(`That file is over ${capWords(MAX_SEND_BYTES)}. Send a smaller one.`);
     await settle();
     expect(fileUploads).toEqual(["sheet.csv"]);
     preview.querySelector<HTMLButtonElement>(".attach-doc .attach-remove")!.click();
     expect(preview.querySelector(".attach-tile")).toBeNull();
   });
 
-  it("takes a video or sound file up to 500 MB as a file", async () => {
+  it("takes a video or sound file up to the send cap as a file", async () => {
     chat.mount(root);
     await settle();
     const video = new File(["x"], "monkey.mp4", { type: "video/mp4" });
     Object.defineProperty(video, "size", { value: 250 * 1024 * 1024 });
     const huge = new File(["x"], "long.mov", { type: "video/quicktime" });
-    Object.defineProperty(huge, "size", { value: 500 * 1024 * 1024 + 1 });
+    Object.defineProperty(huge, "size", { value: MAX_SEND_BYTES + 1 });
     pick([video, huge, new File(["x"], "beat.m4a", { type: "audio/mp4" })]);
     const preview = root.querySelector<HTMLElement>(".attach-preview")!;
-    expect(preview.querySelector(".attach-notice")!.textContent).toBe("That video or sound file is over 500 MB. Send a shorter one.");
+    expect(preview.querySelector(".attach-notice")!.textContent).toBe(`That video or sound file is over ${capWords(MAX_SEND_BYTES)}. Send a shorter one.`);
     await settle();
     await settle();
     expect(fileUploads).toEqual(["monkey.mp4", "beat.m4a"]);
@@ -859,6 +891,137 @@ describe("chat files", () => {
     expect(preview.querySelectorAll(".attach-tile.attach-doc")).toHaveLength(2);
     expect(preview.querySelector(".attach-thumb")).toBeNull();
     expect(preview.textContent).not.toContain("Couldn't read that image");
+  });
+});
+
+describe("a file's upload as it goes (a-18)", () => {
+  const MB = 1024 * 1024;
+  const pickBig = (megabytes: number) => {
+    const file = new File(["x"], "monkey.mp4", { type: "video/mp4" });
+    Object.defineProperty(file, "size", { value: megabytes * MB });
+    const input = root.querySelector<HTMLInputElement>(".attach-input")!;
+    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    input.dispatchEvent(new Event("change"));
+  };
+  const panel = () => root.querySelector<HTMLElement>(".attach-doc .attach-going");
+
+  it("shows the share sent in big words, a bar and the megabytes, and Cancel drops it", async () => {
+    let release!: () => void;
+    fileAnswer = () => new Promise((resolve) => (release = resolve));
+    chat.mount(root);
+    await settle();
+    pickBig(20);
+    await settle();
+    await settle();
+    expect(panel()!.querySelector(".attach-pct")!.textContent).toBe("50%");
+    expect(panel()!.querySelector(".attach-bar")!.getAttribute("aria-valuenow")).toBe("50");
+    expect(panel()!.querySelector(".attach-amount")!.textContent).toBe("10 of 20 MB");
+    // No time is guessed in the first seconds.
+    expect(panel()!.querySelector<HTMLElement>(".attach-left")!.hidden).toBe(true);
+    panel()!.querySelector<HTMLButtonElement>(".attach-cancel")!.click();
+    expect(root.querySelector(".attach-tile")).toBeNull();
+    release();
+    await settle();
+    expect(root.querySelector(".attach-tile")).toBeNull();
+  });
+
+  it("a dropped connection says where it stopped in plain words, with Try again", async () => {
+    fileAnswer = () => Promise.reject(new TypeError("network"));
+    chat.mount(root);
+    await settle();
+    pickBig(20);
+    for (let i = 0; i < 4; i += 1) await settle();
+    const tile = root.querySelector<HTMLElement>(".attach-doc")!;
+    expect(tile.classList.contains("failed")).toBe(true);
+    expect(tile.querySelector(".attach-error")!.textContent).toBe("The upload stopped at 10 of 20 MB. Check your signal and try again.");
+    expect(root.textContent).not.toContain("Request failed");
+    expect(root.querySelector<HTMLElement>(".attach-preview > .attach-note")!.hidden).toBe(true);
+
+    fileAnswer = null;
+    tile.querySelector<HTMLButtonElement>(".attach-retry")!.click();
+    for (let i = 0; i < 4; i += 1) await settle();
+    expect(fileUploads).toEqual(["monkey.mp4", "monkey.mp4"]);
+    expect(root.querySelector(".attach-doc .file-chip-name")!.textContent).toBe("Server monkey.mp4");
+    expect(root.querySelector(".attach-error")).toBeNull();
+    expect(root.querySelector(".attach-preview > .attach-note")!.textContent).toBe("File attached");
+  });
+
+  it("a server fault reads as a stop too, never as Request failed (502)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => (String(input) === "/api/files" ? Promise.resolve(new Response("<html>Bad gateway</html>", { status: 502 })) : fakeFetch(input, init))),
+    );
+    chat.mount(root);
+    await settle();
+    pickBig(20);
+    for (let i = 0; i < 4; i += 1) await settle();
+    expect(root.querySelector(".attach-error")!.textContent).toBe("The upload stopped at 20 of 20 MB. Check your signal and try again.");
+  });
+
+  it("a big file goes in pieces: a lost signal shows the wait and what is safe, and Cancel deletes it", async () => {
+    piecesDrop = true;
+    chat.mount(root);
+    await settle();
+    const input = root.querySelector<HTMLInputElement>(".attach-input")!;
+    Object.defineProperty(input, "files", { value: [new File([new Uint8Array(30 * MB)], "monkey.mp4", { type: "video/mp4" })], configurable: true });
+    input.dispatchEvent(new Event("change"));
+    for (let i = 0; i < 20 && !panel()?.classList.contains("waiting"); i += 1) await settle();
+    expect(panel()!.classList.contains("waiting")).toBe(true);
+    expect(panel()!.querySelector(".attach-left")!.textContent).toBe("No signal. Waiting to carry on.");
+    expect(panel()!.querySelector(".attach-amount")!.textContent).toBe("8 MB is safe on the server.");
+    // The % agrees with what is safe (8 of 30 MB), not with bytes sent before the drop.
+    expect(panel()!.querySelector(".attach-pct")!.textContent).toBe("26%");
+    expect(root.querySelector(".attach-error")).toBeNull();
+    expect(root.querySelector(".attach-note:not(.attach-notice)")!.textContent).toBe("Waiting for signal…");
+
+    panel()!.querySelector<HTMLButtonElement>(".attach-cancel")!.click();
+    await settle();
+    await settle();
+    expect(root.querySelector(".attach-tile")).toBeNull();
+    // A slow run may have tried again (GET the offset) before the Cancel.
+    expect(pieceCalls.filter((call) => !call.startsWith("GET"))).toEqual(["POST /api/uploads", "PATCH /api/uploads/u1", "PATCH /api/uploads/u1", "DELETE /api/uploads/u1"]);
+  });
+
+  it("keeps the screen on while a file uploads, and lets it go after", async () => {
+    const release = vi.fn(() => Promise.resolve());
+    const request = vi.fn(() => Promise.resolve(Object.assign(new EventTarget(), { release, released: false, type: "screen" })));
+    Object.defineProperty(navigator, "wakeLock", { value: { request }, configurable: true });
+    let done!: () => void;
+    fileAnswer = () => new Promise((resolve) => (done = resolve));
+    try {
+      chat.mount(root);
+      await settle();
+      pickBig(20);
+      await settle();
+      await settle();
+      expect(request).toHaveBeenCalledWith("screen");
+      expect(release).not.toHaveBeenCalled();
+      done();
+      for (let i = 0; i < 4; i += 1) await settle();
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (navigator as { wakeLock?: unknown }).wakeLock;
+    }
+  });
+});
+
+describe("the time left", () => {
+  it("is hidden until the rate settles, then read over the last few seconds", () => {
+    const progress = newProgress(180 * 1024 * 1024, 0);
+    noteSent(progress, 1024 * 1024, 1000);
+    noteSent(progress, 2 * 1024 * 1024, 2000);
+    expect(progress.left).toBeNull();
+    // 1 MB a second, 30 MB in: 150 MB to go.
+    for (let second = 3; second <= 30; second += 1) noteSent(progress, second * 1024 * 1024, second * 1000);
+    expect(progress.left).toBe("About 3 minutes left");
+    expect(amountSent(progress.sent, progress.total)).toBe("30 of 180 MB");
+    // Bursts as the send buffer fills (8 MB at once, then nothing for 8 s) still read as the line's 1 MB a second.
+    for (let second = 38; second <= 70; second += 8) noteSent(progress, second * 1024 * 1024, second * 1000);
+    expect(progress.left).toBe("About 2 minutes left");
+    expect(leftWords(35)).toBe("About 35 seconds left");
+    expect(leftWords(58)).toBe("About a minute left");
+    expect(leftWords(4)).toBe("A few seconds left");
+    expect(leftWords(3 * 3600)).toBe("About 3 hours left");
   });
 });
 
@@ -2138,7 +2301,7 @@ describe("sorting a pick", () => {
     expect(sortPick(new File(["x"], "page.html", { type: "" }))).toMatchObject({ kind: "refused" });
   });
 
-  it("sends a GIF as it is, a HEIC or a WebP as a photo, a ZIP or a model up to 500 MB, and never an SVG", () => {
+  it("sends a GIF as it is, a HEIC or a WebP as a photo, a ZIP or a model up to the send cap, and never an SVG", () => {
     expect(sortPick(new File(["x"], "20261006_075301.heic", { type: "image/heic" }))).toEqual({ kind: "photo" });
     expect(sortPick(new File(["x"], "IMG_2.HEIF", { type: "" }))).toEqual({ kind: "photo" });
     expect(sortPick(new File(["x"], "dance.gif", { type: "image/gif" }))).toEqual({ kind: "file" });
@@ -2149,26 +2312,28 @@ describe("sorting a pick", () => {
     expect(sortPick(new File(["x"], "monkey.glb", { type: "" }))).toEqual({ kind: "file" });
     const big = (name: string) => {
       const file = new File(["x"], name);
-      Object.defineProperty(file, "size", { value: 500 * 1024 * 1024 + 1 });
+      Object.defineProperty(file, "size", { value: MAX_SEND_BYTES + 1 });
       return file;
     };
     // A 250 MB zip goes.
     const zip = new File(["x"], "art.zip");
     Object.defineProperty(zip, "size", { value: 250 * 1024 * 1024 });
     expect(sortPick(zip)).toEqual({ kind: "file" });
-    expect(sortPick(big("art.zip"))).toEqual({ kind: "refused", reason: "That file is over 500 MB. Send a smaller one." });
-    expect(sortPick(big("note.ogg"))).toEqual({ kind: "refused", reason: "That video or sound file is over 500 MB. Send a shorter one." });
+    expect(sortPick(big("art.zip"))).toEqual({ kind: "refused", reason: FILE_TOO_BIG });
+    expect(sortPick(big("note.ogg"))).toEqual({ kind: "refused", reason: AV_TOO_BIG });
+    // The cap is the server's (a-18 raises it to 2 GiB): the words follow it.
+    expect([capWords(500 * 1024 * 1024), capWords(2 * 1024 ** 3), capWords(1.5 * 1024 ** 3)]).toEqual(["500 MB", "2 GB", "1.5 GB"]);
     expect(sortPick(new File(["x"], "logo.svg", { type: "" }))).toMatchObject({ kind: "refused" });
     expect(ACCEPT.split(",")).toEqual(expect.arrayContaining([".heic", ".heif", ".gif", ".ogg", ".opus", ".flac", ".zip", ".glb", "image/heic", "audio/ogg", "model/gltf-binary"]));
     expect(ACCEPT).not.toMatch(/svg/);
   });
 
-  it("sends an email as a file up to 500 MB, and the picker offers it", () => {
+  it("sends an email as a file up to the send cap, and the picker offers it", () => {
     expect(sortPick(new File(["x"], "Logo from Sam.eml", { type: "message/rfc822" }))).toEqual({ kind: "file" });
     expect(sortPick(new File(["x"], "Invoice.MSG", { type: "" }))).toEqual({ kind: "file" });
     const big = new File(["x"], "big.eml");
-    Object.defineProperty(big, "size", { value: 500 * 1024 * 1024 + 1 });
-    expect(sortPick(big)).toEqual({ kind: "refused", reason: "That file is over 500 MB. Send a smaller one." });
+    Object.defineProperty(big, "size", { value: MAX_SEND_BYTES + 1 });
+    expect(sortPick(big)).toEqual({ kind: "refused", reason: FILE_TOO_BIG });
     expect(ACCEPT.split(",")).toEqual(expect.arrayContaining([".eml", ".msg", "message/rfc822", "application/vnd.ms-outlook"]));
   });
 });

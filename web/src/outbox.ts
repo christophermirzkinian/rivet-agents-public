@@ -122,5 +122,18 @@ export function unconfirmed(entries: readonly OutboxEntry[], landed: ReadonlySet
 function isEntry(value: unknown): value is OutboxEntry {
   if (!value || typeof value !== "object") return false;
   const entry = value as Record<string, unknown>;
-  return ["clientId", "itemId", "decision", "rev", "title"].every((key) => typeof entry[key] === "string");
+  const optional = (key: string, is: (field: unknown) => boolean) => entry[key] === undefined || is(entry[key]);
+  const isString = (field: unknown) => typeof field === "string";
+  // A photo's or file's sha256, as the board's schema holds it: recovery puts a photo's into a /media/ URL, which
+  // a string that is not one (a lone surrogate) would make throw.
+  const isSha = (field: unknown) => isString(field) && /^[0-9a-f]{64}$/.test(field as string);
+  const isFile = (file: unknown) => !!file && typeof file === "object" && isSha((file as Record<string, unknown>).sha256) && isString((file as Record<string, unknown>).name);
+  return (
+    ["clientId", "itemId", "decision", "rev", "title"].every((key) => isString(entry[key])) &&
+    ["choice", "text"].every((key) => optional(key, isString)) &&
+    optional("image", isSha) &&
+    optional("images", (images) => Array.isArray(images) && images.every(isSha)) &&
+    optional("files", (files) => Array.isArray(files) && files.every(isFile)) &&
+    ["parked", "confirm"].every((key) => optional(key, (field) => typeof field === "boolean"))
+  );
 }

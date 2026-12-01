@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -7,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { HttpError, readJson } from "../src/server/httputil.js";
 import { MAX_IMAGE_BYTES, MAX_MEDIA_BYTES } from "../src/shared/command.js";
+import { UPLOAD_PIECE_BYTES } from "../src/shared/uploads.js";
 import { probeBodyBudget } from "./body-budget-probe.js";
 import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, putBoard, startServer, type TestServer } from "./helpers.js";
 
 let server: TestServer;
-/** Under MAX_SEND_BYTES (500 MB), which is too much to stream in a test. */
+/** Under MAX_SEND_BYTES (2 GB), which is too much to stream in a test. */
 const SEND_CAP = MAX_MEDIA_BYTES;
 beforeEach(async () => { server = await startServer({}, { sendCapBytes: SEND_CAP }); });
 afterEach(async () => { await server.close(); });
@@ -76,6 +77,24 @@ describe("body limits over HTTP", () => {
     expect(response.headers.connection).toBe("close");
     expect(JSON.parse(response.body).error).toMatch(/over /);
     expect(readdirSync(join(server.webRoot, "..", "data", "media"))).toEqual([]);
+  });
+
+  it("returns 413 for a chunked resumable piece over UPLOAD_PIECE_BYTES and cuts its part file back", async () => {
+    const headers = browser(server.cookie());
+    const opened = await fetch(`${server.base}/api/uploads`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "big.mp4", size: UPLOAD_PIECE_BYTES + 100, lastModified: 1 }),
+    });
+    const { id } = (await opened.json()) as { id: string };
+    const response = await unfinishedUpload("PATCH", `/api/uploads/${id}`, { ...headers, "upload-offset": "0" }, UPLOAD_PIECE_BYTES + 1);
+    expect(response.status).toBe(413);
+    expect(response.requestDestroyedBeforeResponse).toBe(false);
+    expect(response.headers.connection).toBe("close");
+    expect(JSON.parse(response.body).error).toMatch(/over /);
+    const media = join(server.webRoot, "..", "data", "media");
+    expect(readdirSync(media)).toEqual([`.part-${id}`]);
+    expect(statSync(join(media, `.part-${id}`)).size).toBe(0);
   });
 
   it("returns a declared-size refusal before receiving any body", async () => {

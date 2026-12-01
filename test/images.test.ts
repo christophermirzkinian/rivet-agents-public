@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BATCH_QUIET_MS, CommandStore } from "../src/server/commandstore.js";
 import { BridgeChannel } from "../src/server/events.js";
 import { HttpError } from "../src/server/httputil.js";
-import { MEDIA_GRACE_MS, MediaStore } from "../src/server/media.js";
+import { MEDIA_KEEP_NEW_MS, MediaStore } from "../src/server/media.js";
 import type { Reply } from "../src/shared/board.js";
 import { MAX_CHAT_IMAGES, MAX_IMAGE_BYTES, type AuditEntry, type ChatPage } from "../src/shared/command.js";
 import {
@@ -235,8 +235,8 @@ describe("store pruning", () => {
     const pinned = "f".repeat(64);
     store.putMedia(pinned, "image/png", 100, 1);
     let clock = 1_000;
-    // Each upload is past the grace period by the next, so only the board's media are held.
-    const media = new MediaStore(dataDir, store, () => new Set([pinned]), 400, () => (clock += MEDIA_GRACE_MS + 1));
+    // Each upload is past the grace period and the new-file day by the next, so only the board's media are held.
+    const media = new MediaStore(dataDir, store, () => new Set([pinned]), 400, () => (clock += MEDIA_KEEP_NEW_MS + 1));
     const host = createServer((request, response) => {
       media.uploadImage(request, response).catch((error: unknown) => {
         request.resume();

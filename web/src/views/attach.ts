@@ -1,6 +1,7 @@
 import { FILE_EXTENSIONS, fileTypeOf, isAvType, MAX_CHAT_FILES, MAX_SEND_BYTES, type FileRef } from "../../../src/shared/board.js";
 import { MAX_CHAT_IMAGES, type ChatFile } from "../../../src/shared/command.js";
-import { ApiError, uploadFile, uploadImage } from "../api.js";
+import { ApiError, uploadImage } from "../api.js";
+import { uploadResumable } from "../uploads.js";
 import { agentNoun } from "../cloud-agent.js";
 import { button, describe, h, keepFocus, svg } from "../dom.js";
 import { prepareImage } from "../image.js";
@@ -23,9 +24,13 @@ const PHOTO =
 
 export const PHOTO_FAILED = "The photo didn't upload. Try again or remove it.";
 export const FILE_FAILED = "The file didn't upload. Try again or remove it.";
+/** The server out of room (507): no signal problem, so the owner is told so rather than to check it. */
+export const FILE_NO_ROOM = "There's no room on the server for this file right now. Try again later or remove it.";
 export const FILE_REFUSED = "That file type can't be sent. Attach photos, videos, music, PDFs, text files, Office documents, emails, ZIPs or GLB models.";
-export const FILE_TOO_BIG = "That file is over 500 MB. Send a smaller one.";
-export const AV_TOO_BIG = "That video or sound file is over 500 MB. Send a shorter one.";
+/** The send cap in words: "500 MB", "2 GB". */
+export const capWords = (bytes: number) => (bytes >= 1024 ** 3 ? `${+(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`);
+export const FILE_TOO_BIG = `That file is over ${capWords(MAX_SEND_BYTES)}. Send a smaller one.`;
+export const AV_TOO_BIG = `That video or sound file is over ${capWords(MAX_SEND_BYTES)}. Send a shorter one.`;
 
 /** What the picker offers: photos, and the documents, videos and sound the server takes, by extension and by type (iOS lists both). */
 export const ACCEPT = ["image/*", ...Object.keys(FILE_EXTENSIONS).map((extension) => `.${extension}`), ...new Set(Object.values(FILE_EXTENSIONS))].join(",");
@@ -86,6 +91,137 @@ export interface Photo {
   cancel?: () => void;
   /** A document rather than a photo: its name to show (the picked file's, then the server's), and its ref once uploaded. */
   doc?: { name: string; file: FileRef | null };
+  /** A document's upload as it goes. */
+  progress?: Progress;
+  /** Starts a document's stopped upload again. */
+  retry?: () => void;
+}
+
+/** How far a document's upload has got (a-18). */
+export interface Progress {
+  sent: number;
+  total: number;
+  /** Bytes the server is known to hold: what a dropped connection cannot lose. */
+  safe: number;
+  /** The connection dropped: the upload carries on by itself when it comes back. */
+  waiting: boolean;
+  /** [time, bytes sent] over the last few seconds, for the rate. */
+  readings: [number, number][];
+  /** When this run of sending began: no time is guessed in its first seconds. */
+  since: number;
+  /** The time left in words, once the rate has settled. */
+  left: string | null;
+}
+
+const MB = 1024 * 1024;
+/**
+ * The rate is read over this long, so the time left holds steady: the browser counts bytes as they fill its send
+ * buffer, in bursts, and over 5 s a steady 1 MB/s line read anywhere from 10 to 50 seconds left (a-18 repro).
+ */
+const RATE_WINDOW_MS = 20_000;
+/** No time left is shown until sending has gone on this long. */
+const RATE_SETTLE_MS = 3000;
+
+export function newProgress(total: number, now = Date.now()): Progress {
+  return { sent: 0, total, safe: 0, waiting: false, readings: [], since: now, left: null };
+}
+
+/** Megabytes in whole numbers once a file is 10 MB or more; a part sent is rounded down, so it never reads as done early. */
+function megabytes(bytes: number, total: number, down = true): string {
+  const digits = total >= 10 * MB ? 0 : 1;
+  const scale = 10 ** digits;
+  const value = (down ? Math.floor : Math.round)((bytes / MB) * scale) / scale;
+  return value.toFixed(digits);
+}
+
+/** "112 of 180 MB". */
+export function amountSent(sent: number, total: number): string {
+  if (total < MB) return `${Math.floor(sent / 1024)} of ${Math.max(1, Math.round(total / 1024))} KB`;
+  return `${megabytes(sent, total)} of ${megabytes(total, total, false)} MB`;
+}
+
+/** "112 MB is safe on the server." */
+export function safeWords(progress: Progress): string {
+  const amount = progress.total < MB ? `${Math.floor(progress.safe / 1024)} KB` : `${megabytes(progress.safe, progress.total)} MB`;
+  return `${amount} is safe on the server.`;
+}
+
+export const stoppedAt = (progress: Progress) => `The upload stopped at ${amountSent(progress.sent, progress.total)}. Check your signal and try again.`;
+export const WAITING = "No signal. Waiting to carry on.";
+
+export function leftWords(seconds: number): string {
+  if (seconds < 10) return "A few seconds left";
+  if (seconds < 57.5) return `About ${Math.round(seconds / 5) * 5} seconds left`;
+  if (seconds < 90 * 60) {
+    const minutes = Math.round(seconds / 60);
+    return minutes === 1 ? "About a minute left" : `About ${minutes} minutes left`;
+  }
+  const hours = Math.round(seconds / 3600);
+  return `About ${hours} hours left`;
+}
+
+/** Takes a new count of bytes sent, and works the time left out again from the last few seconds' rate. */
+export function noteSent(progress: Progress, sent: number, now = Date.now()): void {
+  progress.sent = sent;
+  progress.readings.push([now, sent]);
+  while (progress.readings.length > 2 && progress.readings[0]![0] < now - RATE_WINDOW_MS) progress.readings.shift();
+  const [from, to] = [progress.readings[0]!, progress.readings[progress.readings.length - 1]!];
+  const span = to[0] - from[0];
+  if (now - progress.since < RATE_SETTLE_MS || span < 1000 || to[1] <= from[1]) return;
+  const rate = (to[1] - from[1]) / (span / 1000);
+  progress.left = leftWords((progress.total - sent) / rate);
+}
+
+/** The connection dropped (true) or came back (false): the rate starts again from the next reading. */
+export function noteWaiting(progress: Progress, waiting: boolean, now = Date.now()): void {
+  progress.waiting = waiting;
+  progress.readings = [];
+  progress.left = null;
+  progress.since = now;
+}
+
+/** What a document's failed upload says: a dropped connection or a server fault in plain words, else the server's own. */
+function uploadError(error: unknown, progress: Progress): string {
+  if (error instanceof ApiError && error.status === 507) return FILE_NO_ROOM;
+  if (error instanceof ApiError && (error.status === 0 || error.status >= 500)) return stoppedAt(progress);
+  if (error instanceof ApiError && error.message.startsWith("Request failed")) return FILE_FAILED;
+  return describe(error);
+}
+
+/** The documents uploading now, in every strip: the screen stays on while there is one (a-18). */
+const uploading = new Set<Photo>();
+let screenLock: WakeLockSentinel | null = null;
+let askingLock = false;
+let watchingVisibility = false;
+
+/** A phone that sleeps mid-upload drops its connection, so the screen is kept on while any document uploads. */
+async function keepAwake(): Promise<void> {
+  if (!("wakeLock" in navigator)) return;
+  if (!watchingVisibility) {
+    watchingVisibility = true;
+    // The browser lets the lock go whenever the page is hidden; it is asked for again when the page shows.
+    document.addEventListener("visibilitychange", () => void keepAwake());
+  }
+  if (!uploading.size) {
+    const held = screenLock;
+    screenLock = null;
+    await held?.release().catch(() => undefined);
+    return;
+  }
+  if (screenLock || askingLock || document.visibilityState !== "visible") return;
+  askingLock = true;
+  try {
+    const lock = await navigator.wakeLock.request("screen");
+    lock.addEventListener("release", () => {
+      if (screenLock === lock) screenLock = null;
+    });
+    screenLock = lock;
+    if (!uploading.size) await keepAwake();
+  } catch {
+    // Refused (low battery, a browser setting): the upload goes on without it.
+  } finally {
+    askingLock = false;
+  }
 }
 
 /** The photos and documents to send, in the order they were picked. */
@@ -192,12 +328,8 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
       if (doc) fileRoom -= 1;
       else photoRoom -= 1;
       const photo: Photo = { image: null, preview: null, busy: true, error: null, ...(doc ? { doc: { name: file.name, file: null } } : {}) };
-      const abort = new AbortController();
-      // A removed photo leaves the queue at once, even mid-upload, so the photos after it never wait on it.
-      const removed = new Promise<void>((resolve) => abort.signal.addEventListener("abort", () => resolve(), { once: true }));
-      photo.cancel = () => abort.abort();
       state.photos.push(photo);
-      queue = queue.then(() => Promise.race([load(photo, file, abort.signal), removed]));
+      start(photo, file);
     }
     const notices = [
       ...extra,
@@ -209,6 +341,48 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
     update();
   }
 
+  function start(photo: Photo, file: File): void {
+    const abort = new AbortController();
+    // A removed photo leaves the queue at once, even mid-upload, so the photos after it never wait on it.
+    const removed = new Promise<void>((resolve) => abort.signal.addEventListener("abort", () => resolve(), { once: true }));
+    photo.cancel = () => abort.abort();
+    photo.retry = () => {
+      photo.error = null;
+      photo.busy = true;
+      start(photo, file);
+      update();
+    };
+    queue = queue.then(() => Promise.race([load(photo, file, abort.signal), removed]));
+  }
+
+  /** Uploads a document with its progress showing, the screen kept on while it goes. */
+  async function sendDoc(photo: Photo, file: File, signal: AbortSignal): Promise<void> {
+    const progress = newProgress(file.size);
+    photo.progress = progress;
+    uploading.add(photo);
+    void keepAwake();
+    render();
+    try {
+      const { sha256, name } = await uploadResumable(file, {
+        signal,
+        onProgress(sent) {
+          noteSent(progress, sent);
+          paint(photo);
+        },
+        onState(phase, safe) {
+          progress.safe = safe;
+          noteWaiting(progress, phase === "waiting");
+          if (present(photo)) render();
+        },
+      });
+      if (!present(photo)) return;
+      photo.doc = { name, file: { sha256, name } };
+    } finally {
+      uploading.delete(photo);
+      void keepAwake();
+    }
+  }
+
   /** Whether a photo the browser could not draw can go as a file instead: a HEIC or HEIF, with room for one more file. */
   const asFile = (file: File) => {
     const type = fileTypeOf(file.name);
@@ -218,12 +392,7 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
   async function load(photo: Photo, file: File, signal: AbortSignal): Promise<void> {
     if (!present(photo)) return;
     try {
-      if (photo.doc) {
-        const { sha256, name } = await uploadFile(file, signal);
-        if (!present(photo)) return;
-        photo.doc = { name, file: { sha256, name } };
-        return;
-      }
+      if (photo.doc) return await sendDoc(photo, file, signal);
       const prepared = await prepareImage(file).catch((error: unknown) => {
         if (asFile(file)) return null;
         throw error;
@@ -233,10 +402,7 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
         // A HEIC this browser cannot draw (Chrome's) goes as it is, a file a chat can convert.
         photo.doc = { name: file.name, file: null };
         update();
-        const { sha256, name } = await uploadFile(file, signal);
-        if (!present(photo)) return;
-        photo.doc = { name, file: { sha256, name } };
-        return;
+        return await sendDoc(photo, file, signal);
       }
       photo.preview = URL.createObjectURL(prepared);
       update();
@@ -247,7 +413,7 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
       if (!present(photo)) return;
       if (photo.preview) URL.revokeObjectURL(photo.preview);
       photo.preview = null;
-      photo.error = describe(error);
+      photo.error = photo.doc && photo.progress ? uploadError(error, photo.progress) : describe(error);
       if (error instanceof ApiError && error.status === 401) options.onSignedOut();
     } finally {
       if (present(photo)) {
@@ -261,9 +427,22 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
     if (!tileIds.has(photo)) tileIds.set(photo, ++tilesMade);
     // Photos are numbered among the photos, as their alt text and remove labels always were.
     const number = state.photos.slice(0, index + 1).filter((other) => !other.doc).length;
+    const going = photo.doc && photo.busy && photo.progress ? progressPanel(photo) : null;
+    const stopped =
+      photo.doc && photo.error && photo.retry
+        ? h(
+            "div",
+            { class: "attach-stopped" },
+            h("p", { class: "attach-error" }, photo.error),
+            button("Try again", () => photo.retry?.(), "primary attach-retry", false, "attach.retry"),
+          )
+        : null;
     return h(
       "li",
-      { class: `attach-tile${photo.doc ? " attach-doc" : ""}${photo.error ? " failed" : ""}`, attrs: { "data-attach": String(tileIds.get(photo)) } },
+      {
+        class: `attach-tile${photo.doc ? " attach-doc" : ""}${going || stopped ? " attach-big" : ""}${photo.error ? " failed" : ""}`,
+        attrs: { "data-attach": String(tileIds.get(photo)) },
+      },
       photo.doc
         ? fileChip(photo.doc.name)
         : photo.preview
@@ -277,6 +456,8 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
               h("img", { class: "attach-thumb", attrs: { src: photo.preview, alt: `Photo ${number} to send`, decoding: "async" } }),
             )
           : h("span", { class: "attach-wait", attrs: { "aria-hidden": "true" } }, photo.error ? "!" : "…"),
+      going,
+      stopped,
       h(
         "button",
         {
@@ -292,6 +473,52 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
         svg(CROSS, "attach-remove-icon"),
       ),
     );
+  }
+
+  /** Each uploading document's panel, kept across redraws so a finger already on its Cancel is not lost. */
+  const panels = new WeakMap<Photo, { root: HTMLElement; percent: HTMLElement; bar: HTMLElement; fill: HTMLElement; amount: HTMLElement; left: HTMLElement }>();
+
+  function progressPanel(photo: Photo): HTMLElement {
+    let panel = panels.get(photo);
+    if (!panel) {
+      const percent = h("span", { class: "attach-pct" });
+      const fill = h("span", { class: "attach-fill" });
+      const bar = h("span", { class: "attach-bar", attrs: { role: "progressbar", "aria-label": "Uploaded", "aria-valuemin": "0", "aria-valuemax": "100" } }, fill);
+      const amount = h("p", { class: "attach-amount" });
+      const left = h("p", { class: "attach-left", attrs: { role: "status" } });
+      const cancel = button(
+        "Cancel",
+        () => {
+          dropPhotos(state, [photo]);
+          update();
+        },
+        "attach-cancel",
+        false,
+        "attach.cancel",
+      );
+      panel = { root: h("div", { class: "attach-going" }, percent, bar, amount, left, cancel), percent, bar, fill, amount, left };
+      panels.set(photo, panel);
+    }
+    paint(photo);
+    return panel.root;
+  }
+
+  /** Puts a document's progress on its panel in place: a progress event comes many times a second. */
+  function paint(photo: Photo): void {
+    const panel = panels.get(photo);
+    const progress = photo.progress;
+    if (!panel || !progress) return;
+    // While waiting, the % and bar show what the server holds, so they agree with "48 MB is safe on the server."
+    const done = progress.waiting ? progress.safe : progress.sent;
+    const percent = progress.total ? Math.min(100, Math.floor((done / progress.total) * 100)) : 0;
+    panel.percent.textContent = `${percent}%`;
+    panel.fill.style.width = `${percent}%`;
+    panel.bar.setAttribute("aria-valuenow", String(percent));
+    panel.root.classList.toggle("waiting", progress.waiting);
+    panel.amount.textContent = progress.waiting ? safeWords(progress) : amountSent(progress.sent, progress.total);
+    const left = progress.waiting ? WAITING : progress.left;
+    panel.left.textContent = left ?? "";
+    panel.left.hidden = left === null;
   }
 
   /** The ready previews full screen, from this photo's; the lightbox reads the local blob, so nothing is fetched. */
@@ -310,6 +537,7 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
     const photos = total - docs;
     const busy = state.photos.filter((photo) => photo.busy).length;
     if (busy) {
+      if (state.photos.some((photo) => photo.busy && photo.progress?.waiting)) return "Waiting for signal…";
       if (total === 1) return docs ? "Uploading the file…" : "Getting the photo ready…";
       return `Getting ${busy} of ${total} ${docs === 0 ? "photos" : photos === 0 ? "files" : "attachments"} ready…`;
     }
@@ -328,10 +556,12 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
     strip.hidden = strip.childElementCount === 0;
     docs.hidden = docs.childElementCount === 0;
     for (const put of refocus) put();
-    const failed = state.photos.find((photo) => photo.error !== null);
+    // A document's stopped upload says so on its own tile, beside its Try again.
+    const failed = state.photos.find((photo) => photo.error !== null && !(photo.doc && photo.retry));
+    const docStopped = state.photos.some((photo) => photo.error !== null);
     note.classList.toggle("error", failed !== undefined);
-    note.textContent = failed?.error ?? (state.photos.length ? status() : "");
-    note.hidden = state.photos.length === 0;
+    note.textContent = failed?.error ?? (state.photos.length && !docStopped ? status() : "");
+    note.hidden = note.textContent === "";
     notice.textContent = state.notice ?? "";
     notice.hidden = state.notice === null;
   }

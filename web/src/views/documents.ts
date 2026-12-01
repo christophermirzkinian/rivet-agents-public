@@ -6,9 +6,9 @@ import { openPdf, openText } from "./lightbox.js";
 
 export type PreviewKind = "pdf" | "markdown" | "text";
 
-/** The most the viewer reads of a document into the phone's memory: card media's cap, and what a sent document could be before any file could be 500 MB. */
+/** The most the viewer reads of a document into the phone's memory: card media's cap, and what a sent document could be before the send cap rose to MAX_SEND_BYTES. */
 export const VIEWER_MAX_BYTES = MAX_MEDIA_BYTES;
-/** The most fetchDocument reads of anything else (a clip or picture to share or save): what a sent clip could be before any file could be 500 MB. */
+/** The most fetchDocument reads of anything else (a clip or picture to share or save): what a sent clip could be before the send cap rose to MAX_SEND_BYTES. */
 export const FETCH_MAX_BYTES = 100 * 1024 * 1024;
 /** What fetchDocument answers for a file over `max`, which it never reads. */
 export const tooBigToShow = (max: number): string => `That file is over ${Math.round(max / (1024 * 1024))} MB, too big to open here.`;
@@ -45,7 +45,7 @@ export async function fetchDocument(src: string, name: string, type: string, sig
       return response.status === 401 ? `Sign in again to get the ${noun}.` : response.status === 404 ? `That ${noun} is no longer on the server.` : `Could not get the ${noun}. Try again.`;
     }
     const served = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
-    // A sent file may be 500 MB and a chat line does not carry its size: the length is read here, and counted as the
+    // A sent file may be up to MAX_SEND_BYTES and a chat line does not carry its size: the length is read here, and counted as the
     // bytes come when the server gave none, so no more than `max` is ever held.
     if (Number(response.headers.get("content-length") ?? 0) > max) {
       stop.abort();

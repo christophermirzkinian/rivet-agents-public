@@ -25,6 +25,7 @@ import { closeSheet, closeTallSheet } from "../web/src/views/sheet.js";
 import { clearUndo, flash, mountToasts, showUndo } from "../web/src/views/toast.js";
 import { stubCanvas } from "./canvas-stub.js";
 import { detailBody } from "./conversations-fake.js";
+import { useFetchXhr } from "./fake-xhr.js";
 import { openConversation, showChatThing, showConversation } from "../web/src/views/chat.js";
 
 vi.mock("../web/src/image.js", async (original) => ({
@@ -304,6 +305,7 @@ beforeEach(() => {
   // Noon in: fixtures dated minutes or hours "ago" stay on the same local day, whenever CI runs (main run 40694019454 began 00:12).
   vi.useFakeTimers({ now: new Date("2026-10-28T01:00:00.000Z"), toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
+  useFetchXhr();
   stubCanvas();
   localStorage.clear();
   localStorage.setItem("rivet.installHint", "dismissed");

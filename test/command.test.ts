@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BATCH_CAP_MS, BATCH_MAX_TEXT, BATCH_QUIET_MS, CommandStore } from "../src/server/commandstore.js";
 import { HttpError } from "../src/server/httputil.js";
 import { LOG_LEASE_MS, LogLeases } from "../src/server/logs.js";
-import { MAX_TEXT_UPLOADS, MediaStore, parseRange, pdfDisposition, sniffMedia } from "../src/server/media.js";
+import { MAX_TEXT_UPLOADS, MEDIA_KEEP_NEW_MS, MediaStore, parseRange, pdfDisposition, sniffMedia } from "../src/server/media.js";
 import { rivetPayload } from "../src/server/push.js";
 import { actionAckSchema, chatImages as chatImagesOf, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_TEXT, type AuditEntry, type ChatMessage, type ChatPage, type SavedLine } from "../src/shared/command.js";
 import { rankSearch, type SearchItem } from "../src/shared/search.js";
@@ -1576,7 +1576,7 @@ describe("media", () => {
     rmSync(dataDir, { recursive: true, force: true });
   });
 
-  it("never evicts a file uploaded in the last 15 minutes, and refuses an upload that would need to", async () => {
+  it("never evicts a file uploaded in the last day, and refuses an upload that would need to", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "rivet-media-"));
     const store = new CommandStore(dataDir);
     let clock = Date.parse("2026-09-30T00:00:00Z");
@@ -1600,11 +1600,14 @@ describe("media", () => {
     clock += 14 * 60_000;
     const refused = await send(second);
     expect(refused.status).toBe(507);
-    expect(((await refused.json()) as { error: string }).error).toMatch(/last 15 minutes/);
+    expect(((await refused.json()) as { error: string }).error).toMatch(/last day's uploads/);
     expect(store.getMedia(sha(first))).not.toBeNull();
     expect(existsSync(join(dataDir, "media", sha(first)))).toBe(true);
     expect(existsSync(join(dataDir, "media", sha(second)))).toBe(false);
+    // Past the 15 minutes' grace, a file stored today is still kept.
     clock += 2 * 60_000;
+    expect((await send(second)).status).toBe(507);
+    clock += MEDIA_KEEP_NEW_MS;
     expect((await send(second)).status).toBe(201);
     expect(store.getMedia(sha(first))).toBeNull();
     expect(existsSync(join(dataDir, "media", sha(first)))).toBe(false);

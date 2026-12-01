@@ -1,17 +1,33 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, createReadStream, createWriteStream, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from "node:fs";
+import {
+  closeSync,
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  fstatSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  truncateSync,
+} from "node:fs";
+import { open } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream";
 
 import { attachmentName, FILE_TYPES, fileTypeOf, isAvType, isBigType, MAX_SEND_BYTES, pdfFileName, type FileRef, type FileType } from "../shared/board.js";
 import { IMAGE_TYPES, MAX_IMAGE_BYTES, MAX_MEDIA_BYTES, MEDIA_SHA_PATTERN, MEDIA_TYPES, type MediaType } from "../shared/command.js";
-import type { CommandStore } from "./commandstore.js";
+import { MAX_OPEN_UPLOADS, UPLOAD_EXPIRY_MS, UPLOAD_PIECE_BYTES, type UploadedFile, type UploadStart, type UploadState } from "../shared/uploads.js";
+import type { CommandStore, Upload } from "./commandstore.js";
 import { HttpError, json } from "./httputil.js";
 import { redactorChanges, TEXT_DOCUMENT_MAX, TEXT_DOCUMENT_TOO_BIG, textDocumentRefusal } from "./redact.js";
 
 /**
- * 17 GB of the 20 GB volume. Past it, eviction keeps the board's files and recent uploads (below), then drops files
+ * 17 GB of the 30 GB volume. Past it, eviction keeps the board's files and recent uploads (below), then drops files
  * the Media tab does not record, least recently used first, and only then Media's photos and videos, oldest sent first.
  */
 export const MEDIA_CAP_BYTES = 17 * 1024 * 1024 * 1024;
@@ -20,14 +36,22 @@ export const MEDIA_CAP_BYTES = 17 * 1024 * 1024 * 1024;
  * push-board upload cannot evict its own earlier files before the board PUT names them.
  */
 export const MEDIA_GRACE_MS = 15 * 60 * 1000;
-const NO_ROOM = "no room for media: the board's own clips and the last 15 minutes' uploads fill the store";
+/** A file stored this recently is never evicted either: one the owner attached may wait unsent, or for the Mac to fetch it. */
+export const MEDIA_KEEP_NEW_MS = 24 * 60 * 60 * 1000;
+const NO_ROOM = "no room for media: the board's own clips, the last day's uploads and the open uploads fill the store";
 
 const IMAGE_TOO_BIG = "The image is over 8 MB. Pick a smaller one or take a screenshot of it.";
-const FILE_TOO_BIG = "The file is over 500 MB. Send a smaller one.";
-const AV_TOO_BIG = "The video or sound file is over 500 MB. Send a shorter one.";
+const FILE_TOO_BIG = "The file is over 2 GB. Send a smaller one.";
+const AV_TOO_BIG = "The video or sound file is over 2 GB. Send a shorter one.";
+/** How often open uploads are checked for UPLOAD_EXPIRY_MS. */
+export const UPLOAD_SWEEP_MS = 60 * 60 * 1000;
+const TEXT_IN_PIECES = "Text files and emails are small, so they are sent whole, not in pieces.";
+const UPLOADS_OPEN = "Other big files are still uploading. Send this one when one of them is done; one that has stopped gives way after 15 minutes.";
+const PIECE_TOO_BIG = `A piece is over ${UPLOAD_PIECE_BYTES / (1024 * 1024)} MB.`;
+const PIECE_PAST_END = "The piece runs past the end of the file.";
 /**
- * How long a body may take to arrive. A file the owner sends gets the hour the server allows any request
- * (SEND_TIMEOUT_MS: 500 MB on a slow phone line); a photo and a card's media, small, keep twenty minutes.
+ * How long a body may take to arrive. A file the owner sends in one body gets the hour the server allows any request
+ * (SEND_TIMEOUT_MS); a photo, a card's media and each piece of a resumable upload, small, keep twenty minutes.
  */
 export const SEND_TIMEOUT_MS = 60 * 60 * 1000;
 export const BODY_TIMEOUT_MS = 20 * 60 * 1000;
@@ -73,6 +97,33 @@ const MP4_BOXES = new Set(["ftyp", "moov", "mdat", "wide", "free", "skip"]);
 const HEIF_BRANDS = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs", "mif1", "msf1", "mif2", "mif3"]);
 
 const isFileType = (type: string): type is FileType => (FILE_TYPES as readonly string[]).includes(type);
+
+/**
+ * The type a document sent as `type` keeps when its bytes are already stored as `stored`. The same bytes under another
+ * document type (a .txt sent again as .md) keep their first type; an email is only ever downloaded, so one whose bytes
+ * are already here as anything else (text, an MP3 opening on an "ID3:" header) is refused rather than shown as that.
+ */
+function storedAs(type: FileType, stored: string): FileType {
+  if (!isFileType(stored)) throw new HttpError(415, FILE_REFUSED);
+  if (type === "message/rfc822" && stored !== type) throw new HttpError(409, EMAIL_IS_OTHER);
+  return stored;
+}
+
+const stateOf = (upload: Upload): UploadState => ({ id: upload.id, offset: upload.offset, size: upload.size });
+
+/** A file's sha256, first 16 bytes and length, read as a stream. */
+async function hashFile(path: string): Promise<{ sha: string; head: Buffer; size: number }> {
+  const hash = createHash("sha256");
+  let head = Buffer.alloc(0);
+  let size = 0;
+  for await (const chunk of createReadStream(path)) {
+    const buffer = chunk as Buffer;
+    if (head.length < 16) head = Buffer.concat([head, buffer.subarray(0, 16 - head.length)]);
+    hash.update(buffer);
+    size += buffer.length;
+  }
+  return { sha: hash.digest("hex"), head, size };
+}
 
 /**
  * The documents a chat message or reply names, each still stored and named again for its stored type, so a name
@@ -203,6 +254,8 @@ export class MediaStore {
   private readonly dir: string;
   private avUploads = 0;
   private textUploads = 0;
+  /** Resumable uploads a request is writing, hashing or dropping now: `cut` stops it, `done` settles once it has unwound. */
+  private readonly writing = new Map<string, { cut(): void; done: Promise<void> }>();
 
   constructor(
     dataDir: string,
@@ -222,17 +275,35 @@ export class MediaStore {
     return join(this.dir, sha);
   }
 
-  /** A file eviction must keep: one the board still shows, or one used within MEDIA_GRACE_MS. */
-  private held(used: Set<string>): (item: { sha: string; lastUsed: number }) => boolean {
-    const since = this.now() - MEDIA_GRACE_MS;
-    return (item) => used.has(item.sha) || item.lastUsed >= since;
+  private part(id: string): string {
+    return join(this.dir, `.part-${id}`);
   }
 
-  /** Bytes an upload may use: the cap less what eviction must keep. */
-  private room(): number {
+  /**
+   * A file eviction must keep: one the board still shows, one used within MEDIA_GRACE_MS, or one stored within
+   * MEDIA_KEEP_NEW_MS, or sent again within it (a re-sent file waits for the Mac's fetch as a new one does). Part files
+   * are no media rows, so eviction never sees them.
+   */
+  private held(used: Set<string>): (item: { sha: string; lastUsed: number; keptAt: number }) => boolean {
+    const now = this.now();
+    return (item) => used.has(item.sha) || item.lastUsed >= now - MEDIA_GRACE_MS || item.keptAt >= now - MEDIA_KEEP_NEW_MS;
+  }
+
+  /** Whether an upload has been written within MEDIA_GRACE_MS: one going now, or waiting out a short loss of signal. */
+  private live(upload: Upload): boolean {
+    return this.writing.has(upload.id) || upload.updatedAt >= this.now() - MEDIA_GRACE_MS;
+  }
+
+  /**
+   * Bytes an upload may use: the cap less what eviction must keep and every open upload but `except` — a live one's whole
+   * size, as it is kept new once it finishes, and an idle one's bytes on disk only, so an upload left when the app closed
+   * does not hold a day's room. An idle one going on again checks its room first (appendUpload).
+   */
+  private room(except?: string): number {
     const held = this.held(this.inUse());
     let pinned = 0;
     for (const item of this.store.mediaByAge()) if (held(item)) pinned += item.size;
+    for (const upload of this.store.uploads()) if (upload.id !== except) pinned += this.live(upload) ? upload.size : upload.offset;
     return this.capBytes - pinned;
   }
 
@@ -264,7 +335,8 @@ export class MediaStore {
         const read = stored.end();
         if (redactorChanges(read)) throw new HttpError(422, textDocumentRefusal(read));
       }
-      this.store.touchMedia(sha, this.now());
+      // Sent again for a new card: held a day from now, as a new file is.
+      this.store.keepMedia(sha, this.now());
       json(response, 200, { sha256: sha, type: this.store.getMedia(sha)!.type, existed: true });
       return;
     }
@@ -333,7 +405,7 @@ export class MediaStore {
       if (body.size > this.room()) throw new HttpError(507, "no room for images: the board's own clips fill the store");
       return this.file(body.sha);
     });
-    if (existed) this.store.touchMedia(sha, this.now());
+    if (existed) this.store.keepMedia(sha, this.now());
     else {
       this.store.putMedia(sha, type!, size, this.now());
       this.evict(sha);
@@ -393,12 +465,7 @@ export class MediaStore {
         if (!sniffFile(type, body.head)) throw new HttpError(415, FILE_MISLABELLED);
         const meta = this.store.getMedia(body.sha);
         if (meta) {
-          // The same bytes under another document type (a .txt sent again as .md) keep their first type; an email is
-          // only ever downloaded, so one whose bytes are already here as anything else (text, an MP3 opening on an
-          // "ID3:" header) is refused rather than shown as that.
-          if (!isFileType(meta.type)) throw new HttpError(415, FILE_REFUSED);
-          if (type === "message/rfc822" && meta.type !== type) throw new HttpError(409, EMAIL_IS_OTHER);
-          stored = meta.type;
+          stored = storedAs(type, meta.type);
           existed = true;
           return null;
         }
@@ -408,7 +475,7 @@ export class MediaStore {
       text ? (chunk) => text.chunk(chunk) : undefined,
       SEND_TIMEOUT_MS,
     );
-    if (existed) this.store.touchMedia(sha, this.now());
+    if (existed) this.store.keepMedia(sha, this.now());
     else {
       this.store.putMedia(sha, type, size, this.now());
       this.evict(sha);
@@ -429,6 +496,11 @@ export class MediaStore {
     inspect?: (chunk: Buffer) => void,
     timeoutMs = BODY_TIMEOUT_MS,
   ): Promise<{ size: number; sha: string }> {
+    return this.watched(request, timeoutMs, (seen) => this.receiveBody(request, maxBytes, tooBig, keep, seen), inspect);
+  }
+
+  /** Runs `read` on the request's body, cutting it at `timeoutMs` or after idleMs without a byte; `read` calls `seen` per chunk. */
+  private async watched<T>(request: IncomingMessage, timeoutMs: number, read: (seen: (chunk: Buffer) => void) => Promise<T>, inspect?: (chunk: Buffer) => void): Promise<T> {
     // The server's own request timeout is the longest any route may take (SEND_TIMEOUT_MS); a body still arriving
     // after this route's share is cut the same way, by closing the connection.
     const late = setTimeout(() => request.destroy(new HttpError(408, "the upload took too long")), timeoutMs);
@@ -444,7 +516,7 @@ export class MediaStore {
       inspect?.(chunk);
     };
     try {
-      return await this.receiveBody(request, maxBytes, tooBig, keep, seen);
+      return await read(seen);
     } finally {
       clearTimeout(late);
       clearInterval(idle);
@@ -510,6 +582,285 @@ export class MediaStore {
         out.destroy();
       });
       rmSync(temp, { force: true });
+      if ((error as NodeJS.ErrnoException).code === "ENOSPC") throw new HttpError(507, "the media volume is full");
+      throw error;
+    }
+  }
+
+  /**
+   * Opens a resumable upload of a file the owner attaches, typed by its name as uploadFile types it, or answers 200 with
+   * this session's open upload of the same file so it resumes. Room for its whole size is held until it ends.
+   */
+  openUpload(response: ServerResponse, session: string, start: UploadStart): void {
+    const type = fileTypeOf(start.name);
+    if (!type) throw new HttpError(415, FILE_REFUSED);
+    if (CHECKED_TYPES.includes(type)) throw new HttpError(415, TEXT_IN_PIECES);
+    if (start.size > this.sendCapBytes) throw new HttpError(413, isAvType(type) ? AV_TOO_BIG : FILE_TOO_BIG);
+    this.sweepUploads();
+    const open = this.store.uploads().filter((upload) => upload.session === session);
+    const same = open.find((upload) => upload.name === start.name && upload.size === start.size && upload.lastModified === start.lastModified);
+    if (same) {
+      json(response, 200, stateOf(same));
+      return;
+    }
+    // An upload left open when the app closed would hold the session's place until it expired, so the oldest idle one
+    // gives way; one written within MEDIA_GRACE_MS may only be waiting for its signal, and keeps its place.
+    const stale = open.length >= MAX_OPEN_UPLOADS ? open.find((upload) => !this.live(upload)) : undefined;
+    if (open.length >= MAX_OPEN_UPLOADS && !stale) throw new HttpError(429, UPLOADS_OPEN);
+    if (start.size > this.room(stale?.id)) throw new HttpError(507, NO_ROOM);
+    if (stale) this.dropUpload(stale.id);
+    const upload: Upload = { id: randomBytes(16).toString("hex"), session, ...start, offset: 0, type, updatedAt: this.now() };
+    try {
+      closeSync(openSync(this.part(upload.id), "wx", 0o600));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOSPC") throw new HttpError(507, "the media volume is full");
+      throw error;
+    }
+    this.store.addUpload(upload);
+    json(response, 201, stateOf(upload));
+  }
+
+  uploadState(response: ServerResponse, session: string, id: string): void {
+    json(response, 200, stateOf(this.ownUpload(session, id)));
+  }
+
+  /**
+   * Writes the next piece at the offset its `upload-offset` header names, which must be the stored one. The offset moves
+   * only once the whole piece is on disk; a piece cut short is cut from the part file. A newer piece for the same upload
+   * (a phone back on its network) cuts one still arriving.
+   */
+  async appendUpload(request: IncomingMessage, response: ServerResponse, session: string, id: string): Promise<void> {
+    const header = request.headers["upload-offset"];
+    if (typeof header !== "string" || !/^\d{1,16}$/.test(header)) throw new HttpError(400, "the piece has no upload-offset");
+    this.ownUpload(session, id);
+    for (let busy = this.writing.get(id); busy; busy = this.writing.get(id)) {
+      busy.cut();
+      await busy.done;
+    }
+    const upload = this.ownUpload(session, id);
+    if (Number(header) !== upload.offset) {
+      json(response, 409, stateOf(upload), request.complete ? {} : { connection: "close" });
+      return;
+    }
+    const left = upload.size - upload.offset;
+    const [maxBytes, tooBig] = left < UPLOAD_PIECE_BYTES ? [left, PIECE_PAST_END] : [UPLOAD_PIECE_BYTES, PIECE_TOO_BIG];
+    if (Number(request.headers["content-length"] ?? 0) > maxBytes) throw new HttpError(413, tooBig);
+    // An idle upload held room for its bytes on disk only (room()); going on again, it needs its whole size. The piece
+    // is read and dropped first: a connection closed under a phone still sending reads as no signal, not as no room.
+    if (!this.live(upload) && upload.size > this.room(id)) {
+      await this.discard(request, maxBytes);
+      throw new HttpError(507, NO_ROOM);
+    }
+    await this.holding(id, () => request.destroy(new HttpError(409, "a newer piece replaced this one")), async () => {
+      const { size, head } = await this.watched(request, BODY_TIMEOUT_MS, (seen) => this.receivePiece(request, this.part(id), upload.offset, maxBytes, tooBig, seen));
+      if (size === 0) throw new HttpError(400, "the piece is empty");
+      if (upload.offset === 0 && !sniffFile(upload.type, head)) {
+        this.dropUpload(id);
+        throw new HttpError(415, FILE_MISLABELLED);
+      }
+      this.store.setUploadOffset(id, upload.offset + size, this.now());
+      json(response, 200, { id, offset: upload.offset + size, size: upload.size } satisfies UploadState);
+    });
+  }
+
+  /**
+   * Keeps a whole upload as uploadFile keeps a file, answering as it does: its bytes hashed and sniffed again, then
+   * stored under their sha256, or the stored copy's name and type when they are already here.
+   */
+  async finishUpload(response: ServerResponse, session: string, id: string): Promise<void> {
+    // A finish tried again (its answer lost, or its deadline passed while a big file hashed) waits for the one still
+    // running, then answers as it did, so the phone never sends a stored file again.
+    // Its answer is kept in the store, so this holds across a restart too.
+    for (let busy = this.writing.get(id); busy; busy = this.writing.get(id)) await busy.done;
+    const done = this.store.uploadAnswer(id);
+    if (done?.session === session) {
+      // A file gone since (evicted after its day) is no answer: the phone is told the upload is unknown.
+      if (this.store.getMedia(done.answer.sha256)) {
+        this.store.keepMedia(done.answer.sha256, this.now());
+        json(response, done.status, done.answer);
+        return;
+      }
+      this.store.deleteUploadAnswer(id);
+    }
+    const upload = this.ownUpload(session, id);
+    if (upload.offset !== upload.size) {
+      json(response, 409, stateOf(upload));
+      return;
+    }
+    await this.holding(id, () => {}, async () => {
+      const path = this.part(id);
+      const { sha, head, size } = await hashFile(path);
+      if (size !== upload.size) {
+        this.dropUpload(id);
+        throw new HttpError(400, "the upload's bytes are not all there; send the file again");
+      }
+      if (!sniffFile(upload.type, head)) {
+        this.dropUpload(id);
+        throw new HttpError(415, FILE_MISLABELLED);
+      }
+      const meta = this.store.getMedia(sha);
+      if (meta) {
+        let stored: FileType;
+        try {
+          stored = storedAs(upload.type, meta.type);
+        } catch (error) {
+          this.dropUpload(id);
+          throw error;
+        }
+        const answer: UploadedFile = { sha256: sha, name: attachmentName(upload.name, stored), type: stored, size };
+        this.store.keepMedia(sha, this.now());
+        this.store.finishUpload(id, { session, status: 200, answer, at: this.now() });
+        rmSync(path, { force: true });
+        json(response, 200, answer);
+        return;
+      }
+      // Kept for another try: the room may come back before the upload expires.
+      if (size > this.room(id)) throw new HttpError(507, "no room for files: the board's own clips fill the store");
+      // Linked, not moved: the part file stays until the answer is stored, so a finish cut short here (a throw, or the
+      // process killed) is tried again from it rather than finding the row with no bytes. A file already under this
+      // sha has the same bytes, since every file is renamed into place whole.
+      try {
+        linkSync(path, this.file(sha));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOSPC") throw new HttpError(507, "the media volume is full");
+        if (code !== "EEXIST") throw error;
+      }
+      this.store.putMedia(sha, upload.type, size, this.now());
+      const answer: UploadedFile = { sha256: sha, name: attachmentName(upload.name, upload.type), type: upload.type, size };
+      this.store.finishUpload(id, { session, status: 201, answer, at: this.now() });
+      rmSync(path, { force: true });
+      this.evict(sha);
+      json(response, 201, answer);
+    });
+  }
+
+  async cancelUpload(response: ServerResponse, session: string, id: string): Promise<void> {
+    this.ownUpload(session, id);
+    for (let busy = this.writing.get(id); busy; busy = this.writing.get(id)) {
+      busy.cut();
+      await busy.done;
+    }
+    if (this.store.getUpload(id)) this.dropUpload(id);
+    response.writeHead(204, { "cache-control": "no-store" });
+    response.end();
+  }
+
+  /** Drops uploads not written for UPLOAD_EXPIRY_MS, rows whose part file is gone, part files with no row, and finish answers a day old. */
+  sweepUploads(): void {
+    const since = this.now() - UPLOAD_EXPIRY_MS;
+    this.store.pruneUploadAnswers(since);
+    const open = new Set<string>();
+    for (const upload of this.store.uploads()) {
+      if (this.writing.has(upload.id) || (upload.updatedAt >= since && existsSync(this.part(upload.id)))) open.add(upload.id);
+      else this.dropUpload(upload.id);
+    }
+    for (const name of readdirSync(this.dir)) {
+      if (name.startsWith(".part-") && !open.has(name.slice(".part-".length))) rmSync(join(this.dir, name), { force: true });
+    }
+  }
+
+  /** The session's upload `id`; another session's is as unknown as one that never was. */
+  private ownUpload(session: string, id: string): Upload {
+    const upload = this.store.getUpload(id);
+    if (!upload || upload.session !== session) throw new HttpError(404, "no such upload");
+    return upload;
+  }
+
+  /** Reads a refused piece to its end and keeps none of it; one over `maxBytes`, or slow past the piece's deadline, is cut. */
+  private async discard(request: IncomingMessage, maxBytes: number): Promise<void> {
+    // A request already ended or dropped fires no more 'end' or 'close', so waiting on it would never settle.
+    if (request.complete || request.destroyed) return;
+    await this.watched(request, BODY_TIMEOUT_MS, (seen) =>
+      new Promise<void>((resolve) => {
+        let size = 0;
+        request.on("data", (chunk: Buffer) => {
+          seen(chunk);
+          size += chunk.length;
+          if (size > maxBytes) request.destroy();
+        });
+        request.once("end", () => resolve());
+        request.once("close", () => resolve());
+      }),
+    );
+  }
+
+  private dropUpload(id: string): void {
+    this.store.deleteUpload(id);
+    rmSync(this.part(id), { force: true });
+  }
+
+  /** Runs `work` as the one request on upload `id`; the caller has waited out any other. */
+  private async holding(id: string, cut: () => void, work: () => Promise<void>): Promise<void> {
+    let release!: () => void;
+    this.writing.set(id, { cut, done: new Promise<void>((resolve) => (release = resolve)) });
+    try {
+      await work();
+    } finally {
+      this.writing.delete(id);
+      release();
+    }
+  }
+
+  /**
+   * Streams a piece into the part file from `start`, at most `maxBytes`, and syncs it to disk. On any failure the part
+   * file is cut back to `start`, so it never holds bytes past the stored offset.
+   */
+  private async receivePiece(
+    request: IncomingMessage,
+    path: string,
+    start: number,
+    maxBytes: number,
+    tooBig: string,
+    seen: (chunk: Buffer) => void,
+  ): Promise<{ size: number; head: Buffer }> {
+    const out = createWriteStream(path, { flags: "r+", start });
+    let writeError: Error | null = null;
+    out.on("error", (error) => {
+      writeError ??= error;
+    });
+    const drained = () =>
+      new Promise<void>((resolve, reject) => {
+        const onDrain = () => {
+          out.off("error", onError);
+          resolve();
+        };
+        const onError = (error: Error) => {
+          out.off("drain", onDrain);
+          reject(error);
+        };
+        out.once("drain", onDrain);
+        out.once("error", onError);
+      });
+    let size = 0;
+    let head = Buffer.alloc(0);
+    try {
+      for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+        if (writeError) throw writeError;
+        const buffer = chunk as Buffer;
+        size += buffer.length;
+        if (size > maxBytes) throw new HttpError(413, tooBig);
+        if (head.length < 16) head = Buffer.concat([head, buffer.subarray(0, 16 - head.length)]);
+        seen(buffer);
+        if (!out.write(buffer)) await drained();
+      }
+      if (writeError) throw writeError;
+      await new Promise<void>((resolve, reject) => out.end((error?: Error | null) => (error ? reject(error) : resolve())));
+      if (writeError) throw writeError;
+      const handle = await open(path, "r+");
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      return { size, head };
+    } catch (error) {
+      request.pause();
+      if (!out.closed) await new Promise<void>((resolve) => {
+        out.once("close", resolve);
+        out.destroy();
+      });
+      if (existsSync(path)) truncateSync(path, start);
       if ((error as NodeJS.ErrnoException).code === "ENOSPC") throw new HttpError(507, "the media volume is full");
       throw error;
     }

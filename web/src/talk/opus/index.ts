@@ -341,7 +341,9 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
       row = el("p", `talk-line talk-${line.who}`, undefined, TALK_USE.line);
       row.dataset.line = line.id;
       row.dataset.who = line.who;
-      list.append(row);
+      // His words as he says them stay the last row: a line that comes in meanwhile goes above them.
+      if (heardRow.parentNode === list) list.insertBefore(row, heardRow);
+      else list.append(row);
     }
     row.textContent = line.text;
     row.classList.toggle("talk-streaming", line.state === "streaming");
@@ -357,6 +359,18 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
       again.addEventListener("click", () => void sendAgain(line.id, again));
       row.after(again);
     } else if (!kept && shown) shown.remove();
+    list.scrollTop = list.scrollHeight;
+  };
+
+  /** His words in a call while he is still saying them: one dimmed row of his at the end of the talk, gone when the
+   * line goes or the listener stops. Screen readers skip it; his sent line is read once it is in the talk. */
+  const heardRow = el("p", "talk-line talk-you talk-heard");
+  heardRow.setAttribute("aria-hidden", "true");
+  const clearHeard = () => heardRow.remove();
+  const showHeard = (words: string) => {
+    if (!words.trim()) return clearHeard();
+    heardRow.textContent = words;
+    if (list.lastElementChild !== heardRow) list.append(heardRow);
     list.scrollTop = list.scrollHeight;
   };
 
@@ -948,6 +962,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
   const stopEar = () => {
     if (hearTimer) clearTimeout(hearTimer);
     hearTimer = null;
+    clearHeard();
     const was = ear;
     ear = null;
     if (was) {
@@ -972,15 +987,20 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     const next = new Kind();
     next.lang = voiceToUse()?.lang ?? "en-AU";
     next.continuous = false;
-    next.interimResults = false;
+    // The phone's guesses as he speaks are shown as they come; only the final words are sent.
+    next.interimResults = true;
     let heard = false;
     next.onresult = (event) => {
+      if (ear !== next) return;
       let text = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const result = event.results[i];
         if (result?.isFinal) text += result[0]?.transcript ?? "";
       }
-      if (!text.trim()) return;
+      if (!text.trim()) {
+        showHeard(Array.from(event.results, (result) => result[0]?.transcript ?? "").join(""));
+        return;
+      }
       heard = true;
       stopEar();
       setCall("sending", "Thinking…");
@@ -990,6 +1010,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     next.onend = () => {
       if (ear !== next) return;
       ear = null;
+      clearHeard();
       if (!heard && call === "listening") hearLater(250);
     };
     // As dictation does: only a silence or an abort listens again. Anything else (a denied microphone, no connection

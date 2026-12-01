@@ -43,6 +43,7 @@ import { probeCloud } from "../cloud-agent.js";
 import { mindPreview } from "./mind.preview.js";
 import { mindSetupPreview } from "./mind-setup.preview.js";
 import { mountShell } from "./shell.js";
+import { uploadsPreview } from "./uploads.preview.js";
 
 const now = new Date();
 /** `mac=off`: the bridge reads offline (read once: the app rewrites the address as it moves). */
@@ -1284,6 +1285,7 @@ window.fetch = async (input, init) => {
     const name = decodeURIComponent((init?.headers as Record<string, string>)["x-file-name"] ?? "file.pdf");
     return json({ sha256: (15 - (++seq % 16)).toString(16).repeat(64), name, type: "application/pdf", size: 10 }, 201);
   }
+  if (url.startsWith("/api/uploads")) return (await uploadsPreview(url, method, init)) ?? json({ error: "not found" }, 404);
   if (url.startsWith("/api/workers")) return json(workers);
   if (url.startsWith("/api/asks")) return json({ asks });
   if (url === "/api/ops/status")

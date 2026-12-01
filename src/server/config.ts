@@ -27,7 +27,7 @@ export interface Config {
   monitorChat: string;
   /** RIVET_OVERNIGHT_NOTICE_SEEN=1: only marks the retired overnight-jobs notice seen; the app shows nothing for it. */
   overnightNoticeSeen?: boolean;
-  /** Tests only, never read from the environment: a cap under MAX_SEND_BYTES, so a test need not stream 500 MB to pass it. */
+  /** Tests only, never read from the environment: a cap under MAX_SEND_BYTES, so a test need not stream 2 GB to pass it. */
   sendCapBytes?: number;
   /** Tests only, never read from the environment: how long an upload may send nothing, under UPLOAD_IDLE_MS. */
   uploadIdleMs?: number;

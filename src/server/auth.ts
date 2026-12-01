@@ -63,14 +63,15 @@ export interface Auth {
   createSession(): string;
 }
 
+/** The hash the store keeps for the request's session cookie, or null without one; it says nothing of whether it is live. */
+export function sessionHash(request: IncomingMessage): string | null {
+  const value = readCookie(request, SESSION_COOKIE);
+  if (!value || !/^[A-Za-z0-9_-]{43}$/.test(value)) return null;
+  return sha256(value).toString("hex");
+}
+
 export function createAuth(config: Config, store: Store): Auth {
   const flows = new Map<string, Flow>();
-
-  function sessionHash(request: IncomingMessage): string | null {
-    const value = readCookie(request, SESSION_COOKIE);
-    if (!value || !/^[A-Za-z0-9_-]{43}$/.test(value)) return null;
-    return sha256(value).toString("hex");
-  }
 
   function hasSession(request: IncomingMessage): boolean {
     const hash = sessionHash(request);

@@ -116,6 +116,12 @@
   background: var(--panel);
 }
 
+/* His words while he is still saying them in a call: his bubble, dimmed, until the line goes. */
+.talk-heard {
+  opacity: 0.6;
+  font-style: italic;
+}
+
 .talk-streaming::after {
   content: " …";
   color: var(--accent);

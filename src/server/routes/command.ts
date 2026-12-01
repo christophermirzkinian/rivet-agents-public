@@ -60,7 +60,8 @@ import { registerMedia } from "./media.js";
 import { registerTalk } from "./talk.js";
 import { registerTeamRoom } from "./team.js";
 import { auditInput, ticketMedia } from "./tickets.js";
-import { MediaStore, sameFiles, storedFiles } from "../media.js";
+import { MediaStore, sameFiles, storedFiles, UPLOAD_SWEEP_MS } from "../media.js";
+import { sessionHash } from "../auth.js";
 import { rivetPayload } from "../push.js";
 import { deriveWorkers } from "../workers.js";
 import type { RouteContext, Router } from "./router.js";
@@ -81,6 +82,7 @@ const OFFLINE = "the Mac bridge is offline";
 const STREAM_PING_MS = 25_000;
 const SAVED_PREFIX = "/api/chat/saved/";
 const SWEEP_MS = 15_000;
+const uploadStartSchema = z.object({ name: z.string().min(1).max(1024), size: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), lastModified: z.number().int() });
 const BATCH_SWEEP_MS = 1_000;
 const OUTSTANDING_WINDOW_MS = 24 * 60 * 60_000;
 const OUTSTANDING_MAX = 200;
@@ -148,10 +150,14 @@ export function register(router: Router): void {
   flushDue();
   const batchSweep = setInterval(flushDue, BATCH_SWEEP_MS);
   batchSweep.unref();
+  media.sweepUploads();
+  const uploadSweep = setInterval(() => media.sweepUploads(), UPLOAD_SWEEP_MS);
+  uploadSweep.unref();
 
   router.onClose(() => {
     clearInterval(sweep);
     clearInterval(batchSweep);
+    clearInterval(uploadSweep);
     for (const stream of streams.keys()) stream.end();
     streams.clear();
     commands.close();
@@ -1082,6 +1088,47 @@ export function register(router: Router): void {
     requireSameOrigin(request, config.origin);
     requireSession(request);
     await media.uploadFile(request, response);
+  });
+
+  // Resumable uploads (shared/uploads.ts): each bound to the session that opened it, another session's id a 404.
+
+  const uploader = (request: IncomingMessage): string => {
+    requireSameOrigin(request, config.origin);
+    requireSession(request);
+    return sessionHash(request)!;
+  };
+  const uploadId = (url: URL, tail = ""): string => {
+    const match = new RegExp(`^/api/uploads/([0-9a-f]{32})${tail}$`).exec(url.pathname);
+    if (!match) throw new HttpError(404, "no such upload");
+    return match[1]!;
+  };
+
+  router.on("POST", "/api/uploads", async ({ request, response }) => {
+    const session = uploader(request);
+    const parsed = uploadStartSchema.safeParse(await readJson(request, 4096));
+    if (!parsed.success) throw new HttpError(400, "invalid upload");
+    media.openUpload(response, session, parsed.data);
+  });
+
+  // The one read, the resume after a drop: browsers send no Origin on a same-origin GET, so a missing Origin passes
+  // here alone, with the session still required; a foreign Origin is refused. Every write above and below keeps the
+  // full same-origin check.
+  router.onPrefix("GET", "/api/uploads/", ({ request, response, url }) => {
+    if (request.headers.origin !== undefined && request.headers.origin !== config.origin) throw new HttpError(403, "cross-origin request refused");
+    requireSession(request);
+    media.uploadState(response, sessionHash(request)!, uploadId(url));
+  });
+
+  router.onPrefix("PATCH", "/api/uploads/", async ({ request, response, url }) => {
+    await media.appendUpload(request, response, uploader(request), uploadId(url));
+  });
+
+  router.onPrefix("POST", "/api/uploads/", async ({ request, response, url }) => {
+    await media.finishUpload(response, uploader(request), uploadId(url, "/finish"));
+  });
+
+  router.onPrefix("DELETE", "/api/uploads/", async ({ request, response, url }) => {
+    await media.cancelUpload(response, uploader(request), uploadId(url));
   });
 
   router.onPrefix("GET", "/api/bridge/media/", ({ request, response, url }) => {

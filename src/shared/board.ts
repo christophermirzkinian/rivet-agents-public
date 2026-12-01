@@ -143,8 +143,8 @@ export type FileType = (typeof FILE_EXTENSIONS)[keyof typeof FILE_EXTENSIONS];
 export const FILE_TYPES = [...new Set(Object.values(FILE_EXTENSIONS))] as readonly FileType[];
 /** Video and sound you attach (a track, a screen recording). */
 export const AV_TYPES = ["video/mp4", "video/quicktime", "video/webm", "audio/mpeg", "audio/mp4", "audio/wav", "audio/aac", "audio/ogg", "audio/flac"] as const satisfies readonly FileType[];
-/** Each file you attach, whatever its type. The server streams it to disk, never to memory. */
-export const MAX_SEND_BYTES = 500 * 1024 * 1024;
+/** Each file you attach, whatever its type, up to 2 GB in resumable pieces. The server streams it to disk, never to memory. */
+export const MAX_SEND_BYTES = 2 * 1024 * 1024 * 1024;
 export const isAvType = (type: string): boolean => (AV_TYPES as readonly string[]).includes(type);
 /** Files that are usually big, so the server takes few at once: video, sound, a ZIP (a folder of art or sounds at once) and a 3D model. */
 export const BIG_TYPES = [...AV_TYPES, "application/zip", "model/gltf-binary"] as const satisfies readonly FileType[];

@@ -140,6 +140,32 @@ describe("outbox", () => {
     expect(readOutbox(tabA).map((e) => e.clientId)).toEqual(["y", "z"]);
   });
 
+  it("drops an entry whose optional fields have the wrong shape, keeping a well-formed one beside it", () => {
+    const sha = "a".repeat(64);
+    const good = entry("ok", "a", { text: "Note", images: [sha, sha], files: [{ sha256: sha, name: "notes.pdf" }], parked: true, confirm: false });
+    const bad = [
+      { files: {} },
+      { images: {} },
+      { images: [1] },
+      { files: [{ name: "notes.pdf" }] },
+      { files: [{ sha256: sha }] },
+      { files: [null] },
+      { text: 3 },
+      { choice: {} },
+      { image: [] },
+      // Not a sha256: recovery puts a photo's into a /media/ URL, and a lone surrogate makes that throw.
+      { image: "\ud800" },
+      { images: [sha, "photo.png"] },
+      { files: [{ sha256: "\ud800", name: "notes.pdf" }] },
+      { parked: "yes" },
+      { confirm: 1 },
+    ].map((extra, i) => ({ ...entry(`bad${i}`, "b"), ...extra }));
+    const keyed = store(Object.fromEntries([good, ...bad].map((e, i) => [`rivet.outbox.${e.clientId}`, JSON.stringify({ savedAt: i + 1, entry: e })])));
+    expect(readOutbox(keyed)).toEqual([good]);
+    const legacy = store({ "rivet.outbox": JSON.stringify([...bad, good]) });
+    expect(readOutbox(legacy)).toEqual([good]);
+  });
+
   it("treats an entry as landed only when the server holds a reply with its clientId", () => {
     const entries = [entry("c1", "a"), entry("c2", "a", { decision: "reject", text: "Stop" }), entry("c3", "b")];
     expect(unconfirmed(entries, new Set(["c1", "other"])).map((e) => e.clientId)).toEqual(["c2", "c3"]);
