@@ -58,7 +58,35 @@ export function context(opts = {}) {
     lockWaitMs: opts.lockWaitMs ?? 10_000,
     routeLists: opts.routeLists ?? (() => projectLists(env, home)),
     log: opts.log ?? ((line) => process.stderr.write(`${line}\n`)),
+    reports: opts.reports ?? reportsDir(home),
   };
+}
+
+/** Where a chat leaves its report for the main agent, one `<chat>.md` each; read ones move to read/ on close. */
+export const reportsDir = (home) => path.join(home, ".rivet-agents", "chats", "reports");
+
+/** The main agent's chat: the folder name RIVET_MONITOR_CHAT gives, or null with none set. */
+const monitorOf = (env) => env.RIVET_MONITOR_CHAT?.trim() || null;
+
+/**
+ * The lines a brief gets so its chat reports back and stays open, only while a main agent is set (RIVET_MONITOR_CHAT).
+ * A Claude chat writes a report file (it is given the folder with --add-dir) and sends a message if it can. A Codex or
+ * Copilot chat may not write outside its own folder without a prompt, so its report is its last message on screen.
+ * Then each waits. The pass timer (scripts/pass-timer.mjs) wakes the main agent on the file, or on the chat going idle.
+ */
+export function reportFooter(ctx, name, provider = "claude") {
+  const head = ["", "---", "When you finish, or are blocked on a decision, report back to the main agent:"];
+  const what = "what you did, what is left, any PR or link; 5 lines at most";
+  const stay = "Then stay open and wait. Do not exit: the main agent reads your report, and closes this chat when its work is done.";
+  if (provider !== "claude") {
+    return [...head, `1. End with your report (${what}) as your last message. Write no file outside your folder for it: the main agent reads your screen.`, `2. ${stay}`].join("\n");
+  }
+  return [
+    ...head,
+    `1. Write your report (${what}) to ${path.join(ctx.reports, `${name}.md`)}. Write it again for each later report.`,
+    `2. If you have the SendMessage tool, send the same report to the main agent too: run ListAgents and pick the session whose name starts with "${monitorOf(ctx.env)}".`,
+    `3. ${stay}`,
+  ].join("\n");
 }
 
 /**
@@ -258,9 +286,9 @@ const extraArgs = (value) => String(value ?? "").split(/\s+/).filter(Boolean);
 
 /**
  * A chat's argv: the provider's program, the user's extra args (RIVET_CLAUDE_ARGS / RIVET_CODEX_ARGS /
- * RIVET_COPILOT_ARGS), then its prompt.
+ * RIVET_COPILOT_ARGS), a Claude chat's `--add-dir` for each of `dirs`, then its prompt.
  */
-export function launchFor(ctx, provider, prompt = null) {
+export function launchFor(ctx, provider, prompt = null, dirs = []) {
   if (!PROVIDERS.has(provider)) throw new Error(`rivet-chat: --provider is claude, codex or copilot, not ${provider}`);
   if (provider === "copilot") {
     // Copilot takes a chat's first words as an option's value, and after `=` words that name a flag are never read as one.
@@ -269,7 +297,9 @@ export function launchFor(ctx, provider, prompt = null) {
   }
   const extra = extraArgs(provider === "codex" ? ctx.env.RIVET_CODEX_ARGS : ctx.env.RIVET_CLAUDE_ARGS);
   // A hosted agent's Codex chat asks as its Claude chat does (bridge/lib/job-drivers.mjs codexChatArgs).
-  const args = provider === "codex" && plansOn(ctx.env) ? [...codexChatArgs(ctx.env), ...extra] : extra;
+  const base = provider === "codex" && plansOn(ctx.env) ? [...codexChatArgs(ctx.env), ...extra] : extra;
+  // A Claude chat may write in `dirs` (its report folder) as in its own folder, with no prompt outside it.
+  const args = provider === "claude" ? [...base, ...dirs.flatMap((dir) => ["--add-dir", dir])] : base;
   // `--`: a prompt that names a subcommand (`logout`) or a flag must never run as one.
   return { command: ctx.bins[provider], args: prompt ? [...args, "--", prompt] : args };
 }
@@ -405,7 +435,7 @@ function refuseSignedOut(ctx, provider) {
  * says its caller logged it. The prompt is checked against `repo` (owner/name) when given and against the project `cwd`
  * is in: the project folder holding it, else its origin.
  */
-export function create(ctx, { name, cwd, provider = plansOn(ctx.env) ? firstProvider(ctx.env) : "claude", prompt = null, repo = null, forceProject = null, forceLogged = false }) {
+export function create(ctx, { name, cwd, provider = plansOn(ctx.env) ? firstProvider(ctx.env) : "claude", prompt = null, repo = null, forceProject = null, forceLogged = false, report = true }) {
   if (!NAME_RE.test(name ?? "")) throw new Error(`rivet-chat: bad chat name ${JSON.stringify(name)}`);
   if (prompt != null && typeof prompt !== "string") throw new Error("rivet-chat: a prompt is text");
   if (forceProject !== null && (typeof forceProject !== "string" || !forceProject.trim())) throw new Error("rivet-chat: --force-project needs a reason");
@@ -436,7 +466,12 @@ export function create(ctx, { name, cwd, provider = plansOn(ctx.env) ? firstProv
     }
   }
   if (misplaced && forceProject === null) throw new Error(`rivet-chat: ${misplacedRefusal(misplaced)}`);
-  const launch = launchFor(ctx, provider, prompt || null);
+  // The footer joins after the project check, which reads only the user's brief. With no main agent set nobody reads a
+  // report, so there is none; a chat named as the main agent gets none either.
+  const monitor = monitorOf(ctx.env);
+  const footer = Boolean(prompt) && report !== false && monitor !== null && name !== monitor;
+  const launch = launchFor(ctx, provider, footer ? `${prompt}\n${reportFooter(ctx, name, provider)}` : prompt || null, footer ? [ctx.reports] : []);
+  if (footer && provider === "claude") fs.mkdirSync(ctx.reports, { recursive: true, mode: 0o700 });
   const held = readRegistry(ctx).chats[name];
   if (held && held.status !== "finished") throw new Error(`rivet-chat: ${name} is already a chat (${held.status}); close it first`);
   if (sessions(ctx).has(name)) throw new Error(`rivet-chat: tmux session ${name} already exists`);
@@ -667,5 +702,37 @@ export function close(ctx, ref) {
     if (e && e.status !== "finished") Object.assign(e, { status: "finished", finishedAt: iso(ctx.now()) });
     return { ...(e ?? entry) };
   });
-  return { ...done, sessionLeft: stopSession(ctx, done) };
+  const sessionLeft = stopSession(ctx, done);
+  return { ...done, sessionLeft, ...(archiveReport(ctx, entry.name) ? { reportArchived: true } : {}) };
+}
+
+/** Marks a chat's report read without closing the chat (a plan waiting on a go, a chat blocked on a decision). */
+export function archive(ctx, ref) {
+  return archiveReport(ctx, chatHere(ctx, ref).name);
+}
+
+/**
+ * Moves a chat's report to read/<chat>-<stamp>.md, so the reports folder holds only unread ones. A missing
+ * report is no error; a failed move is logged and never undoes the close.
+ */
+export function archiveReport(ctx, name) {
+  const from = path.join(ctx.reports, `${name}.md`);
+  try {
+    if (!fs.lstatSync(from).isFile()) return false;
+  } catch {
+    return false;
+  }
+  try {
+    const read = path.join(ctx.reports, "read");
+    fs.mkdirSync(read, { recursive: true, mode: 0o700 });
+    const stamp = `${name}-${iso(ctx.now()).replace(/[:.]/g, "-")}`;
+    let to = path.join(read, `${stamp}.md`);
+    // Two reads in one millisecond never overwrite the first.
+    for (let n = 2; fs.existsSync(to); n += 1) to = path.join(read, `${stamp}-${n}.md`);
+    fs.renameSync(from, to);
+    return true;
+  } catch (error) {
+    ctx.log(`rivet-chat: ${name}'s report was not moved to read/ (${error.message})`);
+    return false;
+  }
 }

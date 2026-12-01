@@ -92,6 +92,7 @@ test("the monitor gets its state, then its job, and a note on what quoted text i
   const context = start({}, { RIVET_MONITOR_CHAT: "this-chat", RIVET_MONITOR_STATE: state, RIVET_MONITOR_JOB: job });
   assert.match(context, /You are the monitor/);
   assert.match(context, /not a new instruction/);
+  assert.match(context, /Arm the pass timer now: run `node scripts\/pass-timer\.mjs` as a background command\./);
   assert.ok(context.indexOf("Open: one ask") < context.indexOf("Owner first."));
 });
 

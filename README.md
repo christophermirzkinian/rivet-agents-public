@@ -140,6 +140,15 @@ another target. The bridge calls only the services you list. See `home-automatio
 **Monitor.** Set `RIVET_MONITOR_CHAT` to the folder name of the chat that should run it. The session-start hook hands
 it `docs/monitor-job.md` and its state file. Point `RIVET_MONITOR_JOB` at your own copy to change the job.
 
+**Report-back.** With `RIVET_MONITOR_CHAT` set, the main agent keeps `node scripts/pass-timer.mjs` running in the
+background. It exits when a pass is worth doing (a chat reported, went idle or shows a prompt, the board or a PR in
+`RIVET_REPOS` changed, or an hour passed), so the main agent works without being asked. Every `rivet-chat new` brief
+then ends with a short footer: report to `~/.rivet-agents/chats/reports/<chat>.md` (a Claude chat gets that folder
+with `--add-dir`; it also messages the main agent where it can; a Codex or Copilot chat ends with its report on
+screen instead), then stay open until the main agent closes the chat.
+`rivet-chat archive <chat>` marks a report read and leaves the chat open. `--no-report` leaves the footer off. The PR
+check uses `gh` and is skipped without it.
+
 ## Security
 
 - **One passkey.** The server takes one owner. The one-time sign-in link stops working once it has been used.

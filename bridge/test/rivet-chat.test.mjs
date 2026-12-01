@@ -139,6 +139,55 @@ test("new, ls, send, read and close a chat on a throwaway socket", { skip }, asy
   assert.throws(() => runner.send(ctx, "first", "x"), /no tmux session/);
 });
 
+test("reportFooter names the report file, the main agent by its folder prefix, and says to stay open", () => {
+  const c = runner.context({ env: { RIVET_MONITOR_CHAT: "main-agent", TMUX_TMPDIR: os.tmpdir() }, home: "/h", socket: "unused" });
+  const footer = runner.reportFooter(c, "fix-a");
+  assert.match(footer, /1\. Write your report .* to \/h\/\.rivet-agents\/chats\/reports\/fix-a\.md\./);
+  assert.match(footer, /2\. If you have the SendMessage tool, .*whose name starts with "main-agent"\./);
+  assert.match(footer, /3\. Then stay open and wait\. Do not exit/);
+  for (const provider of ["codex", "copilot"]) {
+    const other = runner.reportFooter(c, "fix-a", provider);
+    assert.match(other, /1\. End with your report .* as your last message\. Write no file outside your folder/);
+    assert.match(other, /2\. Then stay open and wait/);
+    assert.doesNotMatch(other, /reports|SendMessage/);
+  }
+});
+
+test("launchFor gives a Claude chat --add-dir for each folder before the prompt, and no other provider", () => {
+  const c = runner.context({ env: { TMUX_TMPDIR: os.tmpdir() }, home: "/h", socket: "unused" });
+  assert.deepEqual(runner.launchFor(c, "claude", "go", ["/h/reports"]).args, ["--add-dir", "/h/reports", "--", "go"]);
+  assert.deepEqual(runner.launchFor(c, "codex", "go", ["/h/reports"]).args, ["--", "go"]);
+  assert.deepEqual(runner.launchFor(c, "claude", "go").args, ["--", "go"]);
+});
+
+test("new adds the report footer only with a main agent set, never for --no-report or the main agent's own name; archive and close move the report to read/", { skip }, async () => {
+  const c = runner.context({ env: { ...ctx.env, RIVET_MONITOR_CHAT: "main-agent" }, home: ctx.home, socket: "rivet-chat-test", bins: ctx.bins });
+  const out = () => {};
+  assert.equal(await main(["new", "rep-1", "--cwd", workdir, "--prompt", "fix the build"], { ctx: c, out }), 0);
+  assert.ok(await waitFor(() => /stay open and wait/.test(runner.read(c, "rep-1", { lines: 200 }))), runner.read(c, "rep-1", { lines: 200 }));
+  assert.ok(fs.statSync(c.reports).isDirectory(), "the reports folder is there for the chat to write to");
+  assert.equal(await main(["new", "rep-2", "--cwd", workdir, "--prompt", "plain brief", "--no-report"], { ctx: c, out }), 0);
+  assert.equal(await main(["new", "main-agent", "--cwd", workdir, "--prompt", "you are the main agent"], { ctx: c, out }), 0);
+  assert.equal(await main(["new", "rep-4", "--cwd", workdir, "--prompt", "no main agent here"], { ctx, out }), 0);
+  for (const chat of ["rep-2", "main-agent", "rep-4"]) {
+    assert.ok(await waitFor(() => /agent up as/.test(runner.read(c, chat))), runner.read(c, chat));
+    assert.doesNotMatch(runner.read(c, chat, { lines: 200 }), /report back/);
+  }
+  fs.writeFileSync(path.join(c.reports, "rep-1.md"), "Plan: two steps.\n");
+  const said = [];
+  assert.equal(await main(["archive", "rep-1"], { ctx: c, out: (line) => said.push(line) }), 0);
+  assert.deepEqual(said, ["rep-1's report moved to read/"]);
+  assert.equal(runner.ps(c).find((chat) => chat.name === "rep-1").state, "alive", "archive leaves the chat open");
+  fs.writeFileSync(path.join(c.reports, "rep-1.md"), "Done.\n");
+  const closed = runner.close(c, "rep-1");
+  assert.equal(closed.reportArchived, true);
+  assert.equal(fs.existsSync(path.join(c.reports, "rep-1.md")), false);
+  assert.equal(fs.readdirSync(path.join(c.reports, "read")).filter((name) => /^rep-1-.*\.md$/.test(name)).length, 2);
+  assert.equal(runner.close(c, "rep-2").reportArchived, undefined, "no report: nothing to move");
+  runner.close(c, "main-agent");
+  runner.close(ctx, "rep-4");
+});
+
 test("new refuses a missing directory and a bad name, and leaves no entry", { skip }, async () => {
   await assert.rejects(main(["new", "nodir", "--cwd", path.join(root, "missing")], { ctx }), /does not exist/);
   await assert.rejects(main(["new", "-bad"], { ctx, cwd: workdir }), /bad chat name/);
@@ -330,13 +379,14 @@ test("a hosted agent's Copilot chat starts on copilot with every tool and path a
   };
 
   const on = hosted({ claude: claudeOut, codex: codexOut, "copilot-status": copilotOn });
-  const entry = runner.create(on, { name: "cp-1", cwd: workdir, prompt: "hello there" });
+  // No report footer, so the screen's one line is the whole command line.
+  const entry = runner.create(on, { name: "cp-1", cwd: workdir, prompt: "hello there", report: false });
   assert.deepEqual([entry.provider, entry.status], ["copilot", "running"], "with no provider named, the plan that goes first");
   assert.equal(fs.readFileSync(reads, "utf8").trim(), `${fs.realpathSync(home)}|0|0`, "copilot-status is run once, in the home folder, with no arguments and none of Copilot's variables");
   const up = "agent up as cp-1: --allow-all-tools --allow-all-paths --no-auto-update --disable-builtin-mcps --secret-env-vars=COPILOT_GITHUB_TOKEN --interactive=hello there [0 copilot vars]";
   assert.ok(await waitFor(() => runner.read(on, "cp-1").replace(/\n/g, "").includes(up.replace(/\n/g, ""))), runner.read(on, "cp-1"));
   assert.doesNotMatch(runner.read(on, "cp-1", { lines: 200 }), /not-for-the-pane/);
-  assert.equal(await main(["new", "cp-2", "--cwd", workdir, "--provider", "copilot", "--prompt", "--help"], { ctx: on, out: () => {} }), 0);
+  assert.equal(await main(["new", "cp-2", "--cwd", workdir, "--provider", "copilot", "--prompt", "--help", "--no-report"], { ctx: on, out: () => {} }), 0);
   assert.ok(await waitFor(() => runner.read(on, "cp-2").replace(/\n/g, "").includes("--disable-builtin-mcps --secret-env-vars=COPILOT_GITHUB_TOKEN --interactive=--help [0 copilot vars]")), runner.read(on, "cp-2"));
   assert.equal(runner.list(on).find((one) => one.name === "cp-2").provider, "copilot");
   // A phone message starts its chat as the bridge does, with no --provider: the plan that goes first, though Claude is
@@ -395,7 +445,7 @@ test("a hosted agent's Copilot chat starts on copilot with every tool and path a
   // With no agent file: no status is read and nothing is allowed.
   fs.rmSync(reads, { force: true });
   const plain = runner.context({ env: callerEnv, home, socket: "rivet-chat-test", bins: { claude: claudeOut, codex: codexOut, copilot, "copilot-status": copilotOut } });
-  assert.equal(runner.create(plain, { name: "cp-plain", cwd: workdir, provider: "copilot", prompt: "logout" }).provider, "copilot");
+  assert.equal(runner.create(plain, { name: "cp-plain", cwd: workdir, provider: "copilot", prompt: "logout", report: false }).provider, "copilot");
   assert.ok(await waitFor(() => runner.read(plain, "cp-plain").replace(/\n/g, "").includes("agent up as cp-plain: --no-auto-update --disable-builtin-mcps --secret-env-vars=COPILOT_GITHUB_TOKEN --interactive=logout [0 copilot vars]")), runner.read(plain, "cp-plain"));
   assert.equal(fs.existsSync(reads), false, "with no agent file no status is read");
   assert.equal(runner.create(plain, { name: "cp-default", cwd: workdir }).provider, "claude", "and a chat with no provider named is Claude's");

@@ -3,17 +3,20 @@
 // Every command runs through the chat runner (scripts/chat-runner.mjs), which owns the registry
 // (~/.rivet-agents/chats/registry.json) and every tmux call.
 //
-//   new <name> [--cwd <dir>] [--prompt <text> | --prompt-file <f|->] [--provider claude|codex|copilot]
+//   new <name> [--cwd <dir>] [--prompt <text> | --prompt-file <f|->] [--provider claude|codex|copilot] [--no-report]
 //                                plain `claude` (or `codex`, or `copilot`) on your own login, in an existing directory
 //                                (default the current one), with RIVET_CLAUDE_ARGS / RIVET_CODEX_ARGS /
 //                                RIVET_COPILOT_ARGS before the prompt. With no --provider it is `claude`, or a hosted
-//                                agent's first plan
+//                                agent's first plan. With a main agent set (RIVET_MONITOR_CHAT), a prompt gets a short
+//                                footer: report back in ~/.rivet-agents/chats/reports/<name>.md, then stay open until
+//                                closed. --no-report leaves it off; a chat named as the main agent never gets it
 //   ls [--json]                  every chat and whether its session is alive, dead (its agent exited) or gone
 //   send <chat> --text <t> | --text-file <f|->
 //                                types the text, then Enter
 //   interrupt <chat>             Escape
 //   read <chat> [--lines N]      the last N lines of its screen
-//   close <chat>                 ends its own process group and session; it is finished
+//   close <chat>                 ends its own process group and session; it is finished, and its report moves to read/
+//   archive <chat>               moves its report to read/ and leaves the chat open (it still has work)
 //   open <chat>                  attaches this terminal
 //
 // A file named - is stdin: text from another program goes there, never in this command's arguments.
@@ -22,19 +25,20 @@ import fs from "node:fs";
 import * as runner from "./chat-runner.mjs";
 import { isMain } from "./is-main.mjs";
 
-const USAGE = "usage: rivet-chat.mjs new|ls|send|interrupt|read|close|open (see the header)";
+const USAGE = "usage: rivet-chat.mjs new|ls|send|interrupt|read|close|archive|open (see the header)";
 const HELP = [
   "usage: rivet-chat.mjs <command>",
-  "  new <name> [--cwd <dir>] [--prompt <text> | --prompt-file <f|->] [--provider claude|codex|copilot]",
+  "  new <name> [--cwd <dir>] [--prompt <text> | --prompt-file <f|->] [--provider claude|codex|copilot] [--no-report]",
   "  ls [--json]",
   "  send <chat> --text <t> | --text-file <f|->",
   "  interrupt <chat>",
   "  read <chat> [--lines N]",
   "  close <chat>",
+  "  archive <chat>",
   "  open <chat>",
 ].join("\n");
 const VALUE_FLAGS = new Set(["--cwd", "--prompt", "--prompt-file", "--provider", "--text", "--text-file", "--lines"]);
-const BOOL_FLAGS = new Set(["--json"]);
+const BOOL_FLAGS = new Set(["--json", "--no-report"]);
 
 export class Usage extends Error {}
 
@@ -83,6 +87,7 @@ export async function main(argv = process.argv.slice(2), { ctx = runner.context(
         cwd: flags.cwd ?? cwd,
         provider,
         prompt: flags["prompt-file"] !== undefined ? readText(flags["prompt-file"]) : (flags.prompt ?? null),
+        report: flags["no-report"] !== true,
       });
       out(`${entry.session} running in ${entry.worktree}`);
       return 0;
@@ -106,6 +111,11 @@ export async function main(argv = process.argv.slice(2), { ctx = runner.context(
     case "close": {
       const entry = runner.close(ctx, one(args, "close"));
       out(`${entry.session} finished${entry.sessionLeft ? "; its tmux session was left running (it has no pane of the chat's)" : ""}`);
+      return 0;
+    }
+    case "archive": {
+      const name = one(args, "archive");
+      out(runner.archive(ctx, name) ? `${name}'s report moved to read/` : `${name} has no unread report`);
       return 0;
     }
     case "open":
