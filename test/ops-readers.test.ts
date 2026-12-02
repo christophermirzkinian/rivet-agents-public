@@ -24,7 +24,7 @@ import { writeOpsStatus } from "../src/server/routes/ops-status.js";
 import { SchedulesStore } from "../src/server/schedules.js";
 import { Store } from "../src/server/store.js";
 import type { StoredBacklog } from "../src/shared/backlog.js";
-import type { ClaudeLimit, ClaudeUsageSnapshot, FlySnapshot, GithubSnapshot, MacSnapshot, OpsResponse } from "../src/shared/ops.js";
+import { flyRead, type ClaudeLimit, type ClaudeUsageSnapshot, type FlySnapshot, type GithubSnapshot, type MacSnapshot, type OpsResponse } from "../src/shared/ops.js";
 import { readerBehaviourId, READERS, READERS_FIX_ID, type ReaderSpec } from "../src/shared/readers.js";
 import { NO_REPO } from "../src/shared/repos.js";
 import type { BridgeSchedule, Schedule } from "../src/shared/schedules.js";
@@ -151,6 +151,46 @@ describe("a bridge reader", () => {
     expect(redOf("fly", flyReading({ ...fly(-MIN, []), source: { failed: ["rivet", "web-api"], at: null } }, NOW))).toBe("reader wrong: flyctl failed for every app (auth?)");
     expect(redOf("fly", flyReading({ ...fly(-MIN, ["rivet"]), source: { failed: ["rivet"], at: iso(-MIN) } }, NOW))).toBeNull();
     expect(redOf("fly", flyReading({ ...fly(-MIN, ["rivet"]), source: { failed: ["rivet"], at: iso(-3 * HOUR) } }, NOW))).toBe("reader stale: no good reading for 3 h (wanted within 1 h)");
+  });
+
+  it("Fly: a failed app ages from its last good read on the server, which a bridge restart does not reset", () => {
+    const STALE = "reader stale: no good reading for 3 h (wanted within 1 h)";
+    const SANDBOX = "rivet-operator-sandbox";
+    // Passes as the server stores them (putFly): each folds into flyRead at the server's time.
+    const pass = (read: Record<string, string>, ms: number, apps: string[], failed: string[], keptAt: string | null) => {
+      const snapshot = { ...fly(ms, apps), source: { failed, at: keptAt } };
+      return { snapshot, read: flyRead(read, snapshot, iso(ms)) };
+    };
+    // 2 Dec 2026: every app read, then the bridge restarted and its first pass got one flyctl exit 1 for the sandbox:
+    // nothing kept for it, so the bridge's own `source.at` is null. Minutes old, never "never ran".
+    const before = pass({}, -10 * MIN, ["rivet", "web-api", SANDBOX], [], null);
+    const restarted = pass(before.read, -MIN, ["rivet", "web-api"], [SANDBOX], null);
+    expect(restarted.read).toEqual({ rivet: iso(-MIN), "web-api": iso(-MIN), [SANDBOX]: iso(-10 * MIN) });
+    expect(redOf("fly", flyReading(restarted.snapshot, NOW, restarted.read))).toBeNull();
+    // An app first seen failing with nothing kept ages from that first sight, however often the bridge restarts.
+    const unseen = pass({}, -3 * HOUR, ["rivet"], [SANDBOX], null);
+    const later = pass(unseen.read, -MIN, ["rivet"], [SANDBOX], null);
+    expect(later.read).toEqual({ rivet: iso(-MIN), [SANDBOX]: iso(-3 * HOUR) });
+    expect(redOf("fly", flyReading(later.snapshot, NOW, later.read))).toBe(STALE);
+    // Read at -3 h, then failing with its data kept; the bridge restarts and keeps nothing: still 3 h old, not fresh.
+    const good = pass({}, -3 * HOUR, ["rivet", "web-api"], [], null);
+    const kept = pass(good.read, -2 * HOUR, ["rivet", "web-api"], ["rivet"], iso(-3 * HOUR));
+    const wiped = pass(kept.read, -MIN, ["web-api"], ["rivet"], null);
+    expect(redOf("fly", flyReading(wiped.snapshot, NOW, wiped.read))).toBe(STALE);
+    // A failing app first seen here with data kept is dated by that data; one no longer listed drops out.
+    expect(flyRead({}, { ...fly(-MIN, ["rivet"]), source: { failed: ["rivet"], at: iso(-3 * HOUR) } }, iso(-MIN))).toEqual({ rivet: iso(-3 * HOUR) });
+    expect(flyRead({ gone: iso(-HOUR) }, { ...fly(-MIN, ["rivet"]), source: { failed: [], at: null } }, iso(-MIN))).toEqual({ rivet: iso(-MIN) });
+    // A pass listing nothing (the checks failed to load) keeps every last good read.
+    expect(flyRead(later.read, { ...fly(-MIN, []), source: { failed: [], at: null } }, iso(-MIN))).toEqual(later.read);
+    // An app named like an Object member is still only its own entry.
+    const proto = pass({}, -3 * HOUR, ["rivet"], ["constructor"], null);
+    expect(proto.read).toEqual({ rivet: iso(-3 * HOUR), constructor: iso(-3 * HOUR) });
+    expect(redOf("fly", flyReading({ ...fly(-MIN, ["rivet"]), source: { failed: ["constructor"], at: null } }, NOW, proto.read))).toBe(STALE);
+    // The pass's own time counts: a Mac clock 3 h behind reads 3 h old with a failed app as without one.
+    expect(redOf("fly", flyReading({ ...fly(-3 * HOUR, ["rivet"]), source: { failed: [SANDBOX], at: null } }, NOW, { [SANDBOX]: iso(-MIN) }))).toBe(STALE);
+    // A snapshot stored before flyRead: its own times, as before.
+    expect(redOf("fly", flyReading({ ...fly(-MIN, ["rivet"]), source: { failed: [SANDBOX], at: null } }, NOW))).toBeNull();
+    expect(redOf("fly", flyReading({ ...fly(-MIN, ["rivet"]), source: { failed: ["rivet"], at: iso(-3 * HOUR) } }, NOW))).toBe(STALE);
   });
 
   it("Backlog: quiet when fresh, else stale, empty or wrong; a repo whose fetch failed keeps its own older time", () => {
@@ -458,6 +498,27 @@ describe("a reader that keeps going wrong", () => {
     ops.settleFixes();
     ops.clearStale();
     expect(store.getOpsStatus("schedule", FLY)!.state).toBe("fixed");
+    ops.close();
+  });
+
+  it("Fly: a bridge restart's pass with one app failing and nothing kept sends no fix chat; that app failing for hours does", async () => {
+    const { ops, sends, tick } = setup();
+    const FLY = "reader-fly";
+    const SANDBOX = "rivet-operator-sandbox";
+    // tick first sets the server clock putFly stamps flyRead with.
+    const put = async (ms: number, apps: string[], failed: string[]) => {
+      tick(ms);
+      await ops.putFly({ ...fly(ms, apps), source: { failed, at: null } });
+      tick(ms);
+    };
+    // The real 2 Dec pass: all read, the bridge restarts, the sandbox fails once with nothing kept.
+    await put(0, ["rivet", SANDBOX], []);
+    await put(10 * MIN, ["rivet"], [SANDBOX]);
+    expect(sends.filter((sent) => sent.key === FLY)).toEqual([]);
+    // It keeps failing (and the bridge keeps restarting): stale from its last good read at 0, held red past the wait.
+    await put(3 * HOUR, ["rivet"], [SANDBOX]);
+    await put(4 * HOUR, ["rivet"], [SANDBOX]);
+    expect(sends.filter((sent) => sent.key === FLY)).toHaveLength(1);
     ops.close();
   });
 });

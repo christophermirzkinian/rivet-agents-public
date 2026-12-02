@@ -312,6 +312,8 @@ export interface ActionRequest {
   conversation?: string | null;
   /** Feed's Fix it line: its record is already set investigating, so Cancel never takes it back. Never sent to the bridge. */
   fixIt?: true;
+  /** A PR's Fix it: the head Ops showed the PR with when the owner tapped, which rivet fix opens on and no other. Never sent to the bridge. */
+  fixItHead?: string;
   /** Your question asked again by "Not an answer" on the Rivet line it replies to. */
   notAnswer?: true;
   /** That re-ask's question: the lead of the chat window Rivet's answer replied to. */
@@ -397,7 +399,7 @@ const SEND_DELAY_KEY = "chat.sendDelay";
 
 function toEntry(row: Row): AuditEntry {
   // The Fix it mark is the store's own: no answer carries it.
-  const { fixIt: _fixIt, ...request } = JSON.parse(row.request as string) as ActionRequest;
+  const { fixIt: _fixIt, fixItHead: _fixItHead, ...request } = JSON.parse(row.request as string) as ActionRequest;
   const entry: AuditEntry = {
     id: row.id as string,
     clientId: row.client_id as string,
@@ -875,6 +877,21 @@ export class CommandStore {
         )
         .all(since) as Row[]
     ).map(toEntry);
+  }
+
+  /**
+   * The owner's Fix it taps since `since`, newest first, taken-back ones out: each one's text, and a PR's the head it was
+   * for (null: none). Only POST /api/ops/fix stores the fixIt flag, and only on the owner's session: the board token can
+   * neither write one nor fake it.
+   */
+  fixItTaps(since: string, limit: number): { text: string; head: string | null }[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT json_extract(request, '$.text') AS text, json_extract(request, '$.fixItHead') AS head FROM audit WHERE kind = 'chat' AND json_extract(request, '$.fixIt') = 1 AND status != 'cancelled' AND at >= ? ORDER BY at DESC, rowid DESC LIMIT ?",
+        )
+        .all(since, limit) as { text: unknown; head: unknown }[]
+    ).flatMap((row) => (typeof row.text === "string" ? [{ text: row.text, head: typeof row.head === "string" ? row.head : null }] : []));
   }
 
   /** Chat lines the bridge has not typed yet, oldest first: each window's lead with the whole window, never a member. */

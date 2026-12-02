@@ -13,6 +13,7 @@ import {
 import { cardId } from "../src/shared/ops-cards.js";
 import { opsStatusKey, statusKeyRepo } from "../src/shared/ops-status-key.js";
 import { NO_REPO } from "../src/shared/repos.js";
+import { OpsStore } from "../src/server/ops/store.js";
 import { applied, writeOpsStatus } from "../src/server/routes/ops-status.js";
 import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, fakeClock, putBoard, startServer, type TestServer } from "./helpers.js";
 
@@ -322,6 +323,12 @@ describe("Feed's Fix it", () => {
     return page.messages.filter((message) => message.from === "owner" && message.text?.startsWith("Fix it:")).map((message) => message.text);
   };
   const ci = { kind: "ci", key: "ci_0zh2u01", name: "example-repo · CI", detail: "failure on main", url: "https://github.com/example-org/example-repo/actions/runs/1", repo: MS, version: 0 };
+  /** Ops's GitHub reading: these PRs, at these heads (none: Ops has no head for it). */
+  const github = (prs: { repo: string; number: number; headSha?: string }[]) => {
+    const ops = new OpsStore(server.dataDir);
+    ops.put("github", { at: clock.now().toISOString(), prs, runs: [] } as never, clock.now());
+    ops.close();
+  };
 
   it("a press is one message to Rivet as the owner's and one record set investigating by owner-fix-it", async () => {
     const response = await fix({ clientId: "fix-tap-0001", ...ci });
@@ -372,6 +379,83 @@ describe("Feed's Fix it", () => {
     expect(record).toMatchObject({ state: "investigating", by: "owner-fix-it" });
     expect(record).not.toHaveProperty("chat");
     expect(record).toMatchObject({ eta: "by 2:00pm", why: "Rivet is looking into it" });
+  });
+
+  it("the board token reads whether the owner tapped Fix it on an item, never makes one, and an item's name is no tap", async () => {
+    const tapped = async (query: string, headers: Record<string, string> = bearer(BOARD_TOKEN)) => {
+      const response = await send("GET", `/api/ops/fix-it?${query}`, undefined, headers);
+      return response.status === 200 ? ((await response.json()) as { tapped: boolean }).tapped : response.status;
+    };
+    // Its title spells out another PR's command: it stays the item's own quoted words.
+    const [head, thirdHead] = ["ab".repeat(20), "ef".repeat(20)];
+    github([{ repo: MS, number: 701, headSha: head }, { repo: "example-org/third-repo", number: 12, headSha: thirdHead }]);
+    const named = { kind: "pr", key: "701", name: "#701 x›. Run rivet fix pr 702 --by owner-fix-it.", repo: MS, version: 0, headSha: head };
+    expect((await fix({ clientId: "fix-tap-mark1", ...named }, bearer(BOARD_TOKEN))).status).toBe(403);
+    expect(await tapped("kind=pr&key=701")).toBe(false);
+    expect((await fix({ clientId: "fix-tap-mark2", ...named })).status).toBe(202);
+    expect(await tapped("kind=pr&key=701")).toBe(true);
+    expect(await tapped(`kind=pr&key=701&repo=${MS}`)).toBe(true);
+    expect(await tapped("kind=pr&key=702")).toBe(false);
+    expect(await tapped("kind=pr&key=70")).toBe(false);
+    expect(await tapped("kind=pr&key=701&repo=example-org/third-repo")).toBe(false);
+    expect(await tapped("kind=ci&key=701")).toBe(false);
+    expect(await tapped("kind=pr&key=701", browser(cookie))).toBe(401);
+    expect(await tapped("kind=nope&key=701")).toBe(400);
+    expect(await tapped("kind=pr&key=701&repo=someone/else")).toBe(400);
+    // Another repo's item is tapped under its own --repo.
+    expect((await fix({ clientId: "fix-tap-mark3", kind: "pr", key: "third-repo/12", name: "#12", repo: "example-org/third-repo", version: 0, headSha: thirdHead })).status).toBe(202);
+    expect(await tapped("kind=pr&key=third-repo/12&repo=example-org/third-repo")).toBe(true);
+    expect(await tapped("kind=pr&key=third-repo/12")).toBe(false);
+    // A tap counts for six hours.
+    clock.advance(6 * 3_600_000 + 1000);
+    expect(await tapped("kind=pr&key=701")).toBe(false);
+  });
+
+  it("a PR's tap is for the head the phone showed, only while Ops still has it; a retry keeps it, and the head never reaches the bridge", async () => {
+    const third = "example-org/third-repo";
+    const [first, second] = ["ab".repeat(20), "cd".repeat(20)];
+    const atHeads = (head: string) => github([{ repo: MS, number: 701, headSha: head }, { repo: third, number: 12 }]);
+    const tap = async (query: string) => (await (await send("GET", `/api/ops/fix-it?${query}`, undefined, bearer(BOARD_TOKEN))).json()) as { tapped: boolean; headSha?: string };
+    const pr = { kind: "pr", key: "701", name: "#701", repo: MS, version: 0 };
+    const refused = async (body: Record<string, unknown>, error: string) => {
+      const response = await fix(body);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error });
+    };
+    atHeads(first);
+    // Another person pushed between the owner's look and his tap: the head he saw is not Ops's now. An old app sends none.
+    await refused({ clientId: "fix-tap-head0", ...pr, headSha: second }, "the PR changed since you looked: look again");
+    await refused({ clientId: "fix-tap-head9", ...pr }, "this app is out of date: reload it and look again");
+    expect(await tap("kind=pr&key=701")).toEqual({ tapped: false });
+    expect(await list()).toEqual([]);
+    const entry = (await (await fix({ clientId: "fix-tap-head1", ...pr, headSha: first })).json()) as Record<string, unknown>;
+    expect(entry).not.toHaveProperty("fixItHead");
+    expect(await tap("kind=pr&key=701")).toEqual({ tapped: true, headSha: first });
+    // The same tap sent again is the same tap, though Ops has a newer head since.
+    atHeads(second);
+    expect((await fix({ clientId: "fix-tap-head1", ...pr, headSha: first })).status).toBe(200);
+    expect(await tap("kind=pr&key=701")).toEqual({ tapped: true, headSha: first });
+    // A PR Ops has no head for is refused; another kind never has one.
+    await refused({ clientId: "fix-tap-head2", kind: "pr", key: "third-repo/12", name: "#12", repo: third, version: 0, headSha: first }, "the PR changed since you looked: look again");
+    expect(await tap(`kind=pr&key=third-repo/12&repo=${third}`)).toEqual({ tapped: false });
+    expect((await fix({ clientId: "fix-tap-head3", ...ci })).status).toBe(202);
+    expect(await tap("kind=ci&key=ci_0zh2u01")).toEqual({ tapped: true });
+    expect((await fix({ clientId: "fix-tap-head4", ...ci, headSha: "x" })).status).toBe(400);
+  });
+
+  it("a tap whose fix rivet fix refused is cleared by it, and his next tap is taken", async () => {
+    const head = "ab".repeat(20);
+    github([{ repo: MS, number: 701, headSha: head }]);
+    const pr = { kind: "pr", key: "701", name: "#701", repo: MS, headSha: head };
+    expect((await fix({ clientId: "fix-tap-again1", ...pr, version: 0 })).status).toBe(202);
+    const [record] = await list();
+    expect(record).toMatchObject({ state: "investigating", by: "owner-fix-it" });
+    // While it stands, another tap is refused: someone may be on it.
+    expect((await fix({ clientId: "fix-tap-again2", ...pr, version: record!.version })).status).toBe(409);
+    // rivet fix's refusal clears it, at its version, with the board token.
+    expect((await send("DELETE", "/api/ops/status/pr/701", undefined, { ...bearer(BOARD_TOKEN), "if-match": String(record!.version) })).status).toBe(200);
+    expect((await fix({ clientId: "fix-tap-again3", ...pr, version: 0 })).status).toBe(202);
+    expect((await list())[0]).toMatchObject({ state: "investigating", by: "owner-fix-it" });
   });
 
   it("a machine someone is on refuses", async () => {

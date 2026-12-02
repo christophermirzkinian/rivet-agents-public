@@ -13,6 +13,7 @@ import type { OpsStatus, OpsStatusKind, OpsStatusPut } from "../../shared/ops-st
 import {
   brokenOnMain,
   databaseTrouble,
+  flyRead,
   GITHUB_STALE_MS,
   gradeAccounts,
   longRed,
@@ -28,7 +29,7 @@ import {
   type PullRequest,
   type TimelineResponse,
 } from "../../shared/ops.js";
-import { NO_REPO } from "../../shared/repos.js";
+import { NO_REPO, isOwnerLogin } from "../../shared/repos.js";
 import { rankSearch, type SearchItem } from "../../shared/search.js";
 import type { Worker } from "../../shared/workers.js";
 import { askLateId, askOfLateId, asksPastDue } from "../asks/late.js";
@@ -80,7 +81,7 @@ export interface OpsDeps {
   /** Posts an update card, create-only (http.ts); without it no Fix result card is posted. */
   addUpdate?: (card: { id: string } & Record<string, unknown>) => { status: number; error?: string };
   /** The auto pick-up's way to the monitor chat (ops/pickup.ts); without it nothing is picked up. */
-  pickup?: { send: (pickup: { kind: string; key: string; repo: string; detail?: string }) => string | null; monitorChat: string };
+  pickup?: { send: (pickup: { kind: string; key: string; repo: string; detail?: string; notAuto?: true }) => string | null; monitorChat: string };
   /** Makes the wait cards again from the records and asks (http.ts); writes the board only when they changed. */
   refreshWaits?: () => void;
   /** Settings › Behaviours' Promise keeper, read each sweep; without it no ask is warned before its time. */
@@ -343,6 +344,7 @@ export function createOps(deps: OpsDeps) {
     opsStore.put("fly", snapshot, at);
     // Server time, as the runners' offline times are: the Mac's clock cannot make a trouble older or younger.
     opsStore.put("databaseTrouble", databaseTrouble(opsStore.get("databaseTrouble") ?? {}, databases, snapshot, at.toISOString()), at);
+    opsStore.put("flyRead", flyRead(opsStore.get("flyRead") ?? {}, snapshot, at.toISOString()), at);
     await raise(deployAlerts({ now: at, fly: snapshot, github: null, owned: ownedNow() }));
   }
 
@@ -705,7 +707,7 @@ export function createOps(deps: OpsDeps) {
     const failed = new Set(github?.sources?.prs.failed ?? []);
     for (const pr of github?.prs ?? []) {
       const item = prItem(pr);
-      if (!held.has(itemId(item)) && fresh && !pr.draft && !failed.has(pr.repo.split("/").pop() ?? pr.repo) && longRed(pr, at.getTime())) red.push(item);
+      if (!held.has(itemId(item)) && fresh && !pr.draft && !failed.has(pr.repo.split("/").pop() ?? pr.repo) && longRed(pr, at.getTime())) red.push(isOwnerLogin(pr.author) ? item : { ...item, notAuto: true });
     }
     for (const app of apps()) {
       if (app.health.state === "down" && app.health.since && !isDev(app.name)) red.push({ ...appOwnedItem(app.id), name: app.name });
@@ -806,6 +808,12 @@ export function createOps(deps: OpsDeps) {
       // Rivet's own ask for it, beside yours on Progress with the same stage and time.
       if (!pickupAsk(deps.store, item, at, PICKUP_DUE_MINUTES)) logger.error(`[ops] pick-up of ${item.kind} ${item.key}: its ask was refused`);
     }
+    for (const item of plan.tell) {
+      // No record and no start: nothing is picked up. With no bridge that knows the notice, a later tick tries again.
+      const id = pickup.send({ kind: item.kind, key: item.key, repo: item.repo, notAuto: true });
+      if (id === null) break;
+      state = { ...state, told: { ...state.told, [itemId(item)]: { at: iso, event: id } } };
+    }
     for (const { item, episode, tries } of plan.keepsBreaking) {
       // The pick-up's own notes say nothing was tried.
       const note = deps.store.getOpsStatus(item.kind, item.key)?.note;
@@ -820,9 +828,16 @@ export function createOps(deps: OpsDeps) {
   /** The bridge's word on a pick-up: typed into the monitor chat, or not, when its record is taken back. False for an unknown id. */
   function ackPickup(id: string, delivered: boolean): boolean {
     const state = opsStore.get("pickup") ?? NO_PICKUPS;
+    const at = now();
+    const told = Object.entries(state.told ?? {}).find(([, one]) => one.event === id);
+    if (told) {
+      // A notice the bridge could not type is forgotten, so a later tick tells the monitor again.
+      const { [told[0]]: _one, ...rest } = state.told!;
+      opsStore.put("pickup", { ...state, told: delivered ? { ...rest, [told[0]]: { at: told[1].at } } : rest }, at);
+      return true;
+    }
     if (!state.sent[id]) return false;
     const { [id]: acked, ...sent } = state.sent;
-    const at = now();
     opsStore.put("pickup", delivered ? { ...state, sent, acked: [...(state.acked ?? []), { item: itemId(acked!), at: at.toISOString() }] } : takeBack(state, id), at);
     return true;
   }

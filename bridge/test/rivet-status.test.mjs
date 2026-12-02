@@ -14,7 +14,7 @@ const NOW = "2026-10-01T02:00:00.000Z";
  * An ops status server in memory: GET, PUT and DELETE like the real routes.
  * @param {any[]} [seed]
  */
-function stubServer(seed = []) {
+function stubServer(seed = [], { tapped = /** @type {string[]} */ ([]), tapHead = /** @type {string | null} */ (PR_SHA) } = {}) {
   const state = { statuses: /** @type {any[]} */ ([...seed]), calls: /** @type {{ method: string, path: string, body?: any, ifMatch?: string }[]} */ ([]) };
   /** @param {number} status @param {unknown} doc */
   const reply = (status, doc) => new Response(JSON.stringify(doc), { status, headers: { "content-type": "application/json" } });
@@ -27,6 +27,11 @@ function stubServer(seed = []) {
     state.calls.push({ method, path: u.pathname, body, ifMatch: headers["if-match"] });
     if (headers.authorization !== `Bearer ${TOKEN}`) return reply(401, { error: "unauthorized" });
     if (u.pathname === "/api/ops/status" && method === "GET") return reply(200, { statuses: state.statuses });
+    // The owner's Fix it taps, as `<kind> <key> <repo>`, each for the head `tapHead` (null: Ops had none).
+    if (u.pathname === "/api/ops/fix-it" && method === "GET") {
+      const hit = tapped.includes(["kind", "key", "repo"].map((name) => u.searchParams.get(name)).join(" "));
+      return reply(200, { tapped: hit, ...(hit && tapHead ? { headSha: tapHead } : {}) });
+    }
     const m = /^\/api\/ops\/status\/([^/]+)\/(.+)$/.exec(u.pathname);
     if (!m) return reply(404, { error: "not found" });
     const [kind, key] = [m[1], decodeURIComponent(m[2])];
@@ -226,8 +231,44 @@ function fakeRunner({ chats = /** @type {any[]} */ ([]), fail = /** @type {strin
   };
 }
 
-/** gh answering one open PR with the given body and no comments, and its head branch. @param {string} [body] @param {string} [head] */
-const ghWith = (body = "", head = "example-org/pr-branch", labels = /** @type {string[]} */ ([])) => async (/** @type {string} */ _file, /** @type {string[]} */ args) => {
+/** A PR's head in the fake GitHub, and the before of its branch's creation. */
+const PR_SHA = "ab".repeat(20);
+const ZERO_SHA = "0".repeat(40);
+
+/**
+ * gh answering one open PR with the given body and no comments, its head branch and its author, and (`code`) whether it
+ * is from a fork, its head as first read and as read again, who pushed to its branch and who wrote and committed its
+ * commits (one row each).
+ * @param {string} [body] @param {string} [head]
+ */
+const ghWith = (
+  body = "",
+  head = "example-org/pr-branch",
+  labels = /** @type {string[]} */ ([]),
+  author = "example-org",
+  {
+    crossRepo = false,
+    heads = [PR_SHA],
+    bases = ["main"],
+    defaultBranch = "main",
+    activity = [["branch_creation", ZERO_SHA, PR_SHA, "example-org"]],
+    commits = [["example-org", "example-org"]],
+  } = {},
+) => async (/** @type {string} */ _file, /** @type {string[]} */ args) => {
+  // The repo's default branch, read with the PR just before its fix chat opens.
+  if (args[0] === "repo" && args[1] === "view") return { stdout: `${defaultBranch}\n`, stderr: "" };
+  // Who wrote it, from which repo into which base, and its branch and head; then read again just before the chat opens.
+  if (args[0] === "pr" && args[1] === "view" && args.includes("author,baseRefName,headRefName,headRefOid,isCrossRepository")) {
+    return { stdout: JSON.stringify({ author: author === "" ? null : { login: author }, baseRefName: bases[0], headRefName: head, headRefOid: heads[0], isCrossRepository: crossRepo }), stderr: "" };
+  }
+  if (args[0] === "pr" && args[1] === "view" && args.includes("baseRefName,headRefName,headRefOid,isCrossRepository")) {
+    return { stdout: JSON.stringify({ baseRefName: bases[bases.length - 1], headRefName: head, headRefOid: heads[heads.length - 1], isCrossRepository: crossRepo }), stderr: "" };
+  }
+  // Who pushed to the PR's branch, and who wrote and committed its commits: one tab-separated line each.
+  if (args[0] === "api" && args[1] === "--paginate") {
+    const rows = /\/activity\?/.test(String(args[2])) ? activity : commits;
+    return { stdout: rows.map((row) => `${row.join("\t")}\n`).join(""), stderr: "" };
+  }
   // The PR's head branch, for the chat that may hold it.
   if (args[0] === "pr" && args[1] === "view") return { stdout: `${head}\n`, stderr: "" };
   const route = String(args[1]);
@@ -404,7 +445,7 @@ test("fix of a PR opens with one warning when GitHub cannot say whose branch it 
   const runner = fakeRunner();
   const hold = ghWith();
   const exec = /** @type {typeof hold} */ (async (file, args) => {
-    if (args[0] === "pr") throw new Error("HTTP 504");
+    if (args[0] === "pr" && args.includes("headRefName")) throw new Error("HTTP 504");
     return hold(file, args);
   });
   const server = stubServer();
@@ -415,12 +456,212 @@ test("fix of a PR opens with one warning when GitHub cannot say whose branch it 
   assert.equal(server.state.statuses[0]?.chat, "fix-pr-42");
 });
 
+test("a PR's fix opens only on code all the owner's, read from GitHub, or on his own Fix it tap", async () => {
+  const REPO = "example-org/example-repo";
+  const view = `pr view 42 --repo ${REPO} --json author,baseRefName,headRefName,headRefOid,isCrossRepository`;
+  const record = (/** @type {ReturnType<typeof ghWith>} */ gh, /** @type {string[][]} */ calls) => /** @type {ReturnType<typeof ghWith>} */ (async (file, args) => (calls.push(args), gh(file, args)));
+  const refused = (/** @type {string} */ why) =>
+    `rivet: pr 42 is not all example-org's code (${why}), so no fix chat opens on it: one would run another person's code. Do not start a fix chat for it by any route; ask the owner on a card: only his Fix it in the app opens one\n`;
+  const other = "cd".repeat(20);
+  /** @type {[string, string, NonNullable<Parameters<typeof ghWith>[4]>, string][]} */
+  const cases = [
+    // A collaborator's PR, a bot's, and one GitHub names no author for.
+    ["collaborator", "someone-else", {}, "it was written by someone-else, not example-org"],
+    ["bot", "app/dependabot", {}, "it was written by app/dependabot, not example-org"],
+    ["look-alike", "example-org-bot", {}, "it was written by example-org-bot, not example-org"],
+    ["no author", "", {}, "it was written by nobody GitHub names, not example-org"],
+    ["fork", "example-org", { crossRepo: true }, "its branch is not in this repo"],
+    // Into another branch than main, or a base GitHub did not give.
+    ["into dev", "example-org", { bases: ["dev"] }, "it merges into dev, not main"],
+    ["no base", "example-org", { bases: [""] }, "it merges into a base GitHub did not name, not main"],
+    ["no head", "example-org", { heads: ["main"] }, "GitHub did not give its branch and head"],
+    // His PR with another person's push on it, one with no actor, and a force push over another's.
+    ["pushed by another", "example-org", { activity: [["push", other, PR_SHA, "someone-else"], ["branch_creation", ZERO_SHA, other, "example-org"]] }, "someone-else pushed to its branch, not example-org alone"],
+    ["pusher unnamed", "example-org", { activity: [["push", other, PR_SHA, ""], ["branch_creation", ZERO_SHA, other, "example-org"]] }, "nobody GitHub names pushed to its branch, not example-org alone"],
+    ["force-pushed over another's", "example-org", { activity: [["force_push", other, PR_SHA, "example-org"], ["push", "ef".repeat(20), other, "someone-else"], ["branch_creation", ZERO_SHA, "ef".repeat(20), "example-org"]] }, "someone-else pushed to its branch, not example-org alone"],
+    // The record does not reach the head, or does not reach the branch's creation.
+    ["no activity", "example-org", { activity: [] }, "GitHub gave 0 changes to its branch"],
+    ["head not pushed", "example-org", { activity: [["branch_creation", ZERO_SHA, other, "example-org"]] }, `GitHub's record of its branch does not reach ${PR_SHA.slice(0, 12)} back to its creation`],
+    ["creation missing", "example-org", { activity: [["push", other, PR_SHA, "example-org"]] }, `GitHub's record of its branch does not reach ${other.slice(0, 12)} back to its creation`],
+    // A commit by another person, or committed by one, and none at all.
+    ["commit author", "example-org", { commits: [["example-org", "example-org"], ["someone-else", "example-org"]] }, "a commit in it is by someone-else, not example-org"],
+    ["commit unlinked", "example-org", { commits: [["", "example-org"]] }, "a commit in it is by nobody GitHub names, not example-org"],
+    ["committer", "example-org", { commits: [["example-org", "someone-else"]] }, "a commit in it was committed by someone-else, not example-org"],
+    ["no commits", "example-org", { commits: [] }, "GitHub gave 0 commits for it"],
+    ["too many commits", "example-org", { commits: Array.from({ length: 250 }, () => ["example-org", "example-org"]) }, "GitHub gave 250 commits for it"],
+  ];
+  for (const [name, author, code, why] of cases) {
+    // The auto pick-up, the monitor's own, a bare fix, and a Fix it the server has no tap for.
+    for (const by of [["--by", "rivet"], ["--by", "monitor"], [], ["--by", "owner-fix-it"]]) {
+      const calls = /** @type {string[][]} */ ([]);
+      const runner = fakeRunner();
+      const server = stubServer();
+      const out = await cli(["fix", "pr", "42", ...by], { env: FIX_ENV, fetch: server.fetch, runner, exec: record(ghWith("", undefined, [], author, code), calls), bin: () => "gh" });
+      assert.equal(out.code, 1, `${name} ${by.join(" ")}`);
+      assert.equal(out.stderr, refused(why), `${name} ${by.join(" ")}`);
+      // Nothing written; only a Fix it asks the server, for its tap and then for a tap record to clear (none here).
+      assert.deepEqual(server.state.calls.map((call) => `${call.method} ${call.path}`), by[1] === "owner-fix-it" ? ["GET /api/ops/fix-it", "GET /api/ops/status"] : [], name);
+      assert.deepEqual(runner.made, []);
+      assert.equal(calls[0]?.join(" "), view, name);
+    }
+  }
+  // GitHub down: unread is not the owner's.
+  const down = fakeRunner();
+  const blind = stubServer();
+  const unread = await cli(["fix", "pr", "42", "--by", "rivet"], { env: FIX_ENV, fetch: blind.fetch, runner: down, exec: async () => { throw new Error("gh pr view 502"); }, bin: () => "gh" });
+  assert.equal(unread.code, 1);
+  assert.equal(unread.stderr, refused("gh pr view 502"));
+  assert.deepEqual(blind.state.calls, []);
+  assert.deepEqual(down.made, []);
+  // No owner set: nothing is his.
+  const ownerless = fakeRunner();
+  const none = await cli(["fix", "pr", "42", "--repo", REPO], { env: { ...FIX_ENV, RIVET_REPOS: "" }, fetch: stubServer().fetch, runner: ownerless, exec: ghWith(), bin: () => "gh" });
+  assert.equal(none.code, 1);
+  assert.match(none.stderr, /no owner: RIVET_REPOS names no repo/);
+  assert.deepEqual(ownerless.made, []);
+  // His own, pushed by him alone through a force push, a merge from his web page and a commit made there: it opens, and
+  // his login in another case is still his.
+  const calls = /** @type {string[][]} */ ([]);
+  const mine = fakeRunner();
+  const own = ghWith("", undefined, [], "Example-Org", {
+    activity: [["force_push", other, PR_SHA, "example-org"], ["push", "ef".repeat(20), other, "Example-Org"], ["branch_creation", ZERO_SHA, "ef".repeat(20), "example-org"]],
+    commits: [["example-org", "web-flow"], ["example-org", "example-org"]],
+  });
+  const opened = await cli(["fix", "pr", "42", "--by", "rivet"], { env: FIX_ENV, fetch: stubServer().fetch, runner: mine, exec: record(own, calls), bin: () => "gh" });
+  assert.equal(opened.code, 0, opened.stderr);
+  assert.equal(mine.made[0]?.name, "fix-pr-42");
+  assert.ok(calls.some((args) => args[0] === "api" && args[2] === `repos/${REPO}/activity?ref=${encodeURIComponent("refs/heads/example-org/pr-branch")}&per_page=100`));
+  assert.ok(calls.some((args) => args[0] === "api" && args[2] === `repos/${REPO}/pulls/42/commits?per_page=100`));
+  // His, but pushed to while the fix was opening: the head read again has moved, and its record goes back.
+  const raced = stubServer();
+  const late = fakeRunner();
+  const moved = await cli(["fix", "pr", "42", "--by", "rivet"], { env: FIX_ENV, fetch: raced.fetch, runner: late, exec: ghWith("", undefined, [], "example-org", { heads: [PR_SHA, other] }), bin: () => "gh" });
+  assert.equal(moved.code, 1);
+  assert.equal(moved.stderr, refused(`its head moved from ${PR_SHA.slice(0, 12)} while the fix was opening`));
+  assert.deepEqual(late.made, []);
+  assert.deepEqual(raced.state.statuses, []);
+  // Its base moved off main while the fix was opening: refused too, and its record goes back.
+  const based = stubServer();
+  const offMain = fakeRunner();
+  const off = await cli(["fix", "pr", "42", "--by", "rivet"], { env: FIX_ENV, fetch: based.fetch, runner: offMain, exec: ghWith("", undefined, [], "example-org", { bases: ["main", "dev"] }), bin: () => "gh" });
+  assert.equal(off.code, 1);
+  assert.equal(off.stderr, refused("it merges into dev, not main now"));
+  assert.deepEqual(offMain.made, []);
+  assert.deepEqual(based.state.statuses, []);
+  // The chat opened is pinned to the head checked: it starts there, in a worktree of its own (a repo's chats share one
+  // checkout, which it never resets), pushes only on a lease at it, and merges only what it last pushed.
+  const prompt = mine.made[0]?.prompt ?? "";
+  const dir = new RegExp(`"(${FIX_HOME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/\\.rivet-agents/fixes/fix-pr-42-\\d{12})"`).exec(prompt)?.[1];
+  assert.ok(dir, prompt);
+  assert.ok(prompt.includes("This chat's checkout is shared with other chats: never reset, check out, commit or push anything in it."), prompt);
+  assert.ok(prompt.includes(`git fetch origin ${PR_SHA} and git worktree add --detach "${dir}" ${PR_SHA}, then work, commit and push only in "${dir}"`), prompt);
+  assert.ok(!prompt.includes("git reset --hard"), prompt);
+  assert.ok(prompt.includes(`git push --force-with-lease=example-org/pr-branch:${PR_SHA} origin HEAD:example-org/pr-branch`));
+  assert.ok(
+    prompt.includes(
+      `Merge only the commit this chat last pushed, or ${PR_SHA} if it pushed nothing: just before merging, read GitHub's head (gh pr view 42 --repo ${REPO} --json headRefOid), and if it is not that commit, stop: merge nothing, push nothing, and say so in one line; merge it with gh pr merge 42 --repo ${REPO} --match-head-commit <that commit>.`,
+    ),
+    prompt,
+  );
+  assert.ok(prompt.includes(`When you are done, run git worktree remove "${dir}" from the checkout.`), prompt);
+  // The owner's own Fix it tap, as the server records it, opens on another person's PR without reading who wrote it;
+  // the tap is for that item in that repo only, and no other --by uses it.
+  const tapCalls = /** @type {string[][]} */ ([]);
+  const tapRunner = fakeRunner();
+  const fixIt = await cli(["fix", "pr", "42", "--by", "owner-fix-it"], { env: FIX_ENV, fetch: stubServer([], { tapped: [`pr 42 ${REPO}`] }).fetch, runner: tapRunner, exec: record(ghWith("", undefined, [], "someone-else"), tapCalls), bin: () => "gh" });
+  assert.equal(fixIt.code, 0, fixIt.stderr);
+  assert.ok(!tapCalls.some((args) => args.some((arg) => arg.includes("author"))));
+  assert.equal(tapRunner.made[0]?.name, "fix-pr-42");
+  assert.ok(tapRunner.made[0]?.prompt.includes(`git worktree add --detach "`));
+  // The tap was for one head: a push since refuses it, and his tap's record (investigating, no chat) is cleared rather
+  // than put back, so his next tap is taken and not refused as someone on it.
+  const tapRecord = { kind: "pr", key: "42", state: "investigating", by: "owner-fix-it", note: "The owner tapped Fix it", since: NOW, updatedAt: NOW, version: 1 };
+  const since = stubServer([tapRecord], { tapped: [`pr 42 ${REPO}`] });
+  const pushed = fakeRunner();
+  const stale = await cli(["fix", "pr", "42", "--by", "owner-fix-it"], { env: FIX_ENV, fetch: since.fetch, runner: pushed, exec: ghWith("", undefined, [], "someone-else", { heads: [other] }), bin: () => "gh" });
+  assert.equal(stale.code, 1);
+  assert.equal(
+    stale.stderr,
+    `rivet: pr 42 is not at the head the owner's Fix it tap was for (his tap was for ${PR_SHA.slice(0, 12)}, and its head is ${other.slice(0, 12)} now), so no fix chat opens on it. Do not start a fix chat for it by any route; ask the owner on a card to tap Fix it again if he wants one\n`,
+  );
+  assert.deepEqual(pushed.made, []);
+  assert.deepEqual(since.state.statuses, []);
+  assert.deepEqual(since.state.calls.at(-1), { method: "DELETE", path: "/api/ops/status/pr/42", body: undefined, ifMatch: "2" });
+  // A tap Ops had no head for is no tap: another person's PR is refused, and his tap's record is cleared too.
+  const headless = fakeRunner();
+  const noHeadServer = stubServer([tapRecord], { tapped: [`pr 42 ${REPO}`], tapHead: null });
+  const noHead = await cli(["fix", "pr", "42", "--by", "owner-fix-it"], { env: FIX_ENV, fetch: noHeadServer.fetch, runner: headless, exec: ghWith("", undefined, [], "someone-else"), bin: () => "gh" });
+  assert.equal(noHead.stderr, refused("it was written by someone-else, not example-org"));
+  assert.deepEqual(headless.made, []);
+  assert.deepEqual(noHeadServer.state.statuses, []);
+  assert.deepEqual(noHeadServer.state.calls.at(-1), { method: "DELETE", path: "/api/ops/status/pr/42", body: undefined, ifMatch: "1" });
+  // Another chat's record is never cleared by a refused tap, nor his tap's record by another --by.
+  const working = { ...tapRecord, by: "monitor", state: "in-progress", chat: "someone" };
+  const kept = stubServer([working], { tapped: [`pr 42 ${REPO}`], tapHead: null });
+  assert.equal((await cli(["fix", "pr", "42", "--by", "owner-fix-it"], { env: FIX_ENV, fetch: kept.fetch, runner: fakeRunner(), exec: ghWith("", undefined, [], "someone-else"), bin: () => "gh" })).code, 1);
+  assert.deepEqual(kept.state.statuses, [working]);
+  const notHis = stubServer([tapRecord]);
+  assert.equal((await cli(["fix", "pr", "42", "--by", "rivet"], { env: FIX_ENV, fetch: notHis.fetch, runner: fakeRunner(), exec: ghWith("", undefined, [], "someone-else"), bin: () => "gh" })).code, 1);
+  assert.deepEqual(notHis.state.statuses, [tapRecord]);
+  // The tap opens on a PR into another base, never on a branch a fix chat may not push to: a fork's, main, dev, the
+  // repo's default, or a name that is not plain. Each is refused for the owner to fix by hand, and his tap's record is cleared.
+  const intoRunner = fakeRunner();
+  const into = await cli(["fix", "pr", "42", "--by", "owner-fix-it"], { env: FIX_ENV, fetch: stubServer([], { tapped: [`pr 42 ${REPO}`] }).fetch, runner: intoRunner, exec: ghWith("", undefined, [], "someone-else", { bases: ["dev"] }), bin: () => "gh" });
+  assert.equal(into.code, 0, into.stderr);
+  assert.ok(intoRunner.made[0]?.prompt.includes(`git push --force-with-lease=example-org/pr-branch:${PR_SHA}`));
+  const barred = (/** @type {string} */ why) =>
+    `rivet: pr 42 is not one a fix chat may push to (${why}), so no fix chat opens on it. Do not start a fix chat for it by any route; ask the owner on a card: he fixes this one by hand\n`;
+  for (const [name, head, code, why] of /** @type {[string, string, NonNullable<Parameters<typeof ghWith>[4]>, string][]} */ ([
+    ["fork", "example-org/pr-branch", { crossRepo: true }, "its branch is in another repo"],
+    ["main", "main", { bases: ["release"] }, "its branch is main, which a fix chat never pushes to"],
+    ["dev", "dev", {}, "its branch is dev, which a fix chat never pushes to"],
+    ["default", "trunk", { defaultBranch: "trunk", bases: ["dev"] }, "its branch is trunk, which a fix chat never pushes to"],
+    ["odd name", "a..b", {}, 'its branch name "a..b" is not a plain one'],
+    ["option name", "-x", {}, 'its branch name "-x" is not a plain one'],
+  ])) {
+    const runner = fakeRunner();
+    const server = stubServer([tapRecord], { tapped: [`pr 42 ${REPO}`] });
+    const out = await cli(["fix", "pr", "42", "--by", "owner-fix-it"], { env: FIX_ENV, fetch: server.fetch, runner, exec: ghWith("", head, [], "someone-else", code), bin: () => "gh" });
+    assert.equal(out.code, 1, name);
+    assert.equal(out.stderr, barred(why), name);
+    assert.deepEqual(runner.made, [], name);
+    assert.deepEqual(server.state.statuses, [], name);
+  }
+  // His own PR from dev into main is refused the same way, and an unread default branch refuses any.
+  const ownDev = await cli(["fix", "pr", "42", "--by", "rivet"], { env: FIX_ENV, fetch: stubServer().fetch, runner: fakeRunner(), exec: ghWith("", "dev"), bin: () => "gh" });
+  assert.equal(ownDev.stderr, barred("its branch is dev, which a fix chat never pushes to"));
+  const unreadDefault = await cli(["fix", "pr", "42", "--by", "rivet"], { env: FIX_ENV, fetch: stubServer().fetch, runner: fakeRunner(), exec: ghWith("", undefined, [], "example-org", { defaultBranch: "" }), bin: () => "gh" });
+  assert.equal(unreadDefault.stderr, refused("it could not be read again: GitHub did not give the repo's default branch"));
+  for (const [argv, tap] of /** @type {[string[], string][]} */ ([
+    [["fix", "pr", "42", "--by", "rivet"], `pr 42 ${REPO}`],
+    [["fix", "pr", "42", "--by", "owner-fix-it"], `pr 43 ${REPO}`],
+    [["fix", "pr", "42", "--by", "owner-fix-it"], "pr 42 example-org/second-repo"],
+  ])) {
+    const runner = fakeRunner();
+    const out = await cli(argv, { env: FIX_ENV, fetch: stubServer([], { tapped: [tap] }).fetch, runner, exec: ghWith("", undefined, [], "someone-else"), bin: () => "gh" });
+    assert.equal(out.code, 1, argv.join(" "));
+    assert.match(out.stderr, /it was written by someone-else/);
+    assert.deepEqual(runner.made, []);
+  }
+  // A server from before the tap's record (404), or one that does not answer: no tap.
+  const deadFetch = /** @type {typeof fetch} */ (async (url, init) => {
+    if (String(url).includes("/api/ops/fix-it")) throw new Error("ECONNRESET");
+    return stubServer().fetch(url, init);
+  });
+  for (const fetch of [stubServer().fetch, deadFetch]) {
+    const runner = fakeRunner();
+    const out = await cli(["fix", "pr", "42", "--by", "owner-fix-it"], { env: FIX_ENV, fetch, runner, exec: ghWith("", undefined, [], "someone-else"), bin: () => "gh" });
+    assert.equal(out.code, 1);
+    assert.deepEqual(runner.made, []);
+  }
+});
+
 test("fix's hold deadline starts at its first hold read, so a slow branch read before it leaves the hold reads their time", async () => {
   let elapsed = 0;
   const hold = ghWith();
   const exec = /** @type {typeof hold} */ (async (file, args) => {
     // GitHub's branch read takes longer than the whole hold deadline on the test's clock.
-    if (args[0] === "pr" && args[1] === "view") elapsed += 1500;
+    if (args[0] === "pr" && args[1] === "view" && args.includes("headRefName")) elapsed += 1500;
     // The hold reads yield to the timers, so a deadline already past would fire before they answer.
     if (args[0] === "api") await new Promise((resolve) => setTimeout(resolve, 20));
     return hold(file, args);
@@ -456,9 +697,12 @@ test("a PR with a hold label opens no fix chat and writes no record", async () =
 
 test("a PR whose holds cannot be read opens no fix chat", async () => {
   const runner = fakeRunner();
-  const exec = async () => {
-    throw new Error("gh exit 1");
-  };
+  // The PR is the owner's own, as GitHub says; its holds do not read.
+  const own = ghWith();
+  const exec = /** @type {typeof own} */ (async (file, args) => {
+    if (args[0] === "api" && args[1] !== "--paginate") throw new Error("gh exit 1");
+    return own(file, args);
+  });
   const r = await cli(["fix", "pr", "42"], { env: FIX_ENV, fetch: stubServer().fetch, runner, exec, bin: () => "gh" });
   assert.equal(r.code, 1);
   assert.match(r.stderr, /held: could not read its holds \(gh exit 1\): no fix chat opens/);

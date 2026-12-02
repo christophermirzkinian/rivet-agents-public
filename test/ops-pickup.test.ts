@@ -8,7 +8,7 @@ import { createOps } from "../src/server/ops/service.js";
 import { Store } from "../src/server/store.js";
 import { type OpsResponse, type PullRequest, type WorkflowRun } from "../src/shared/ops.js";
 import { opsStatusKey } from "../src/shared/ops-status-key.js";
-import { setKnownRepos } from "../src/shared/repos.js";
+import { NO_REPO, setDefaultRepo, setKnownRepos } from "../src/shared/repos.js";
 import {
   CHAT_CLOSED,
   itemId,
@@ -229,6 +229,28 @@ describe("auto pick-up", () => {
     expect([tick.start, tick.queueFull]).toEqual([[], []]);
   });
 
+  it("never starts an item marked not-auto: the monitor is told after ten minutes with nobody on it, once a day, whatever the caps say", () => {
+    const theirs = red("6103", { kind: "pr", name: "PR 6103", notAuto: true });
+    const id = "pr/6103";
+    const first = plan({ red: [theirs], now: 0 });
+    expect([first.start, first.tell]).toEqual([[], []]);
+    const due = plan({ red: [theirs], state: first.state, now: 10 * MIN });
+    expect([due.start, due.tell, due.queueFull, due.keepsBreaking]).toEqual([[], [theirs], [], []]);
+    // Told: nothing more until a day on, and a told one from a day ago is told again.
+    const told = { ...due.state, told: { [id]: { at: iso(10 * MIN) } } };
+    expect(plan({ red: [theirs], state: { ...told, unowned: { [id]: iso(0) } }, now: 23 * 60 * MIN }).tell).toEqual([]);
+    expect(plan({ red: [theirs], state: { ...told, unowned: { [id]: iso(0) } }, now: 24 * 60 * MIN + 10 * MIN }).tell).toEqual([theirs]);
+    // Past its key's cap and the hour's, with ten chats working: still only told, never started, queued or carded.
+    const starts = [1, 2, 3].map((n) => ({ item: id, at: iso(n * MIN) }));
+    const busy = Array.from({ length: 10 }, (_, n) => worker(`chat-${n}`));
+    const capped = plan({ red: [theirs], workers: [worker("monitor"), ...busy], state: { ...NO_PICKUPS, unowned: { [id]: iso(0) }, starts }, now: 20 * MIN });
+    expect([capped.start, capped.tell, capped.queueFull, capped.keepsBreaking]).toEqual([[], [theirs], [], []]);
+    // Someone on it, a hold, or no crew read: not told.
+    const unowned = { ...NO_PICKUPS, unowned: { [id]: iso(0) } };
+    expect(plan({ red: [theirs], statuses: [record("6103", { kind: "pr", state: "in-progress", chat: "monitor" })], state: unowned, now: 20 * MIN }).tell).toEqual([]);
+    expect(plan({ red: [theirs], held: [id], state: unowned, now: 20 * MIN }).tell).toEqual([]);
+    expect(plan({ red: [theirs], workers: [], state: unowned, now: 20 * MIN }).tell).toEqual([]);
+  });
 });
 
 describe("a parked record", () => {
@@ -343,6 +365,13 @@ describe("the reds beyond CI, PRs, apps and schedules", () => {
 });
 
 describe("auto pick-up on the server", () => {
+  // The owner is the owner of the default repo: a PR only they wrote is picked up.
+  let repoBefore = "";
+  beforeAll(() => {
+    repoBefore = NO_REPO;
+    setDefaultRepo(MS);
+  });
+  afterAll(() => setDefaultRepo(repoBefore || null));
   const failed = (workflow: string): WorkflowRun =>
     ({ repo: MS, id: 1, attempt: 1, workflow, status: "completed", conclusion: "failure", event: "push", sha: "a", createdAt: iso(-60 * MIN), updatedAt: iso(-60 * MIN), title: "main", url: "https://github.com/x" }) as WorkflowRun;
   const github = (now: Date, prs: PullRequest[] = []): NonNullable<OpsResponse["github"]> =>
@@ -479,7 +508,7 @@ describe("auto pick-up on the server", () => {
   });
 
   const pr = (number: number, extra: Partial<PullRequest> = {}): PullRequest =>
-    ({ repo: MS, number, title: `PR ${number}`, url: "https://example.com/pr", draft: false, author: "a", labels: [], headAt: iso(-3 * 60 * MIN), updatedAt: iso(0), checks: { state: "fail", passed: 0, failed: 1, pending: 0, failing: ["Tests"] }, ...extra }) as PullRequest;
+    ({ repo: MS, number, title: `PR ${number}`, url: "https://example.com/pr", draft: false, author: "example-org", labels: [], headAt: iso(-3 * 60 * MIN), updatedAt: iso(0), checks: { state: "fail", passed: 0, failed: 1, pending: 0, failing: ["Tests"] }, ...extra }) as PullRequest;
 
   it("never touches a PR held in its text or by a hold label, red or not, nor sweeps its record", () => {
     const prs = [
@@ -494,6 +523,110 @@ describe("auto pick-up on the server", () => {
     for (const minute of [0, 10, 20, 180, 181]) tick(minute * MIN);
     expect(sends.filter((one) => one.kind === "pr").map((one) => one.key)).toEqual([opsStatusKey("pr", "6005", MS)]);
     expect(store.getOpsStatus("pr", held)).toMatchObject({ state: "investigating", chat: "fix-6003", by: "monitor" });
+    ops.close();
+  });
+
+  it("picks up only a red PR the owner wrote; anyone else's is told to the monitor once a day, with no record and no start", () => {
+    const prs = [
+      pr(6101),
+      pr(6102, { author: "Example-Org" }),
+      pr(6103, { author: "someone-else" }),
+      pr(6104, { author: null as never }),
+      pr(6105, { author: "dependabot" }),
+      pr(6106, { author: "unknown" }),
+      pr(6107, { author: "example-org-bot" }),
+    ];
+    const { store, ops, sends, cards, tick } = setup(prs);
+    const key = (number: number) => opsStatusKey("pr", String(number), MS);
+    const ofPrs = () => sends.filter((one) => one.kind === "pr");
+    tick(0);
+    tick(10 * MIN);
+    const notice = (number: number) => expect.objectContaining({ key: key(number), repo: MS, notAuto: true });
+    expect(ofPrs()).toEqual([
+      expect.not.objectContaining({ notAuto: true }),
+      expect.not.objectContaining({ notAuto: true }),
+      notice(6103),
+      notice(6104),
+      notice(6105),
+      notice(6106),
+      notice(6107),
+    ]);
+    expect(ofPrs().slice(0, 2).map((one) => one.key)).toEqual([key(6101), key(6102)]);
+    expect(store.getOpsStatus("pr", key(6101))).toMatchObject({ state: "investigating", by: "rivet" });
+    for (const number of [6103, 6104, 6105, 6106, 6107]) expect(store.getOpsStatus("pr", key(number)), String(number)).toBeNull();
+    expect(ops.store.get("pickup")?.starts.map((one) => one.item).filter((item) => item.startsWith("pr/"))).toEqual([`pr/${key(6101)}`, `pr/${key(6102)}`]);
+    // The bridge typed 6103's and could not type 6104's: only the second is told again, ten minutes on.
+    for (const one of sends.slice(0, 3)) expect(ops.ackPickup(one.id, true)).toBe(true);
+    const event = (number: number) => ofPrs().find((one) => one.key === key(number))!.id;
+    expect(ops.ackPickup(event(6103), true)).toBe(true);
+    expect(ops.ackPickup(event(6103), true)).toBe(false);
+    expect(ops.ackPickup(event(6104), false)).toBe(true);
+    for (const number of [6105, 6106, 6107]) expect(ops.ackPickup(event(number), true)).toBe(true);
+    tick(11 * MIN);
+    tick(21 * MIN);
+    expect(ofPrs().slice(7)).toEqual([notice(6104)]);
+    expect(cards).toEqual([]);
+    ops.close();
+  });
+
+  // A workflow the monitor is on, so the only thing left to send is the PR.
+  const ciOwned = (store: Store) => writeOpsStatus(store, "ci", opsStatusKey("ci", "CI"), { state: "investigating", chat: "monitor", by: "monitor", eta: "600", why: "on it" }, null, iso(0));
+
+  it("tells the monitor of another's red PR once a day while it stays red, and never starts, records or cards it", () => {
+    const { store, ops, sends, cards, tick } = setup([pr(6103, { author: "someone-else" })]);
+    const key = opsStatusKey("pr", "6103", MS);
+    ciOwned(store);
+    for (let minute = 0; minute < 24 * 60; minute += 10) {
+      tick(minute * MIN);
+      // The bridge acks each notice it typed.
+      for (const one of sends) ops.ackPickup(one.id, true);
+    }
+    expect(sends).toEqual([{ id: "pickup-1", kind: "pr", key, repo: MS, notAuto: true }]);
+    for (let minute = 24 * 60; minute <= 24 * 60 + 30; minute += 10) {
+      tick(minute * MIN);
+      for (const one of sends) ops.ackPickup(one.id, true);
+    }
+    expect(sends.map((one) => one.key)).toEqual([key, key]);
+    expect(ops.store.get("pickup")?.starts).toEqual([]);
+    expect(store.getOpsStatus("pr", key)).toBeNull();
+    expect(cards).toEqual([]);
+    ops.close();
+  });
+
+  it("tells the monitor again of another's red PR when the bridge never acked the notice, once the ack is as late as an unacked pick-up's", () => {
+    const { store, ops, sends, cards, tick } = setup([pr(6103, { author: "someone-else" })]);
+    const key = opsStatusKey("pr", "6103", MS);
+    ciOwned(store);
+    tick(0);
+    tick(10 * MIN);
+    expect(sends.map((one) => one.key)).toEqual([key]);
+    // Unacked for PICKUP_ACK_MS, it runs out; the item is then unowned for PICKUP_AFTER_MS again before it is told.
+    tick(19 * MIN);
+    tick(20 * MIN);
+    expect(sends).toHaveLength(1);
+    tick(30 * MIN);
+    expect(sends.map((one) => one.key)).toEqual([key, key]);
+    expect(ops.store.get("pickup")?.told?.[`pr/${key}`]).toMatchObject({ at: iso(30 * MIN), event: "pickup-2" });
+    expect(ops.store.get("pickup")?.starts).toEqual([]);
+    expect(store.getOpsStatus("pr", key)).toBeNull();
+    expect(cards).toEqual([]);
+    ops.close();
+  });
+
+  it("tells the monitor nothing of another's red PR through a bridge that does not know the notice, and tries again", () => {
+    let knows = false;
+    let sent = 0;
+    const { store, ops, tick } = setup([pr(6103, { author: "someone-else" })], () => (knows ? `notice-${++sent}` : null));
+    ciOwned(store);
+    tick(0);
+    tick(10 * MIN);
+    expect(ops.store.get("pickup")?.told).toEqual({});
+    knows = true;
+    tick(20 * MIN);
+    tick(30 * MIN);
+    expect(sent).toBe(1);
+    expect(ops.store.get("pickup")?.told).toEqual({ [`pr/${opsStatusKey("pr", "6103", MS)}`]: { at: iso(30 * MIN), event: "notice-1" } });
+    expect(store.getOpsStatus("pr", opsStatusKey("pr", "6103", MS))).toBeNull();
     ops.close();
   });
 

@@ -48,7 +48,7 @@ export const HOLD_POLL_MS = 5_000;
  * scripts/attachments.mjs), a merge-ready card's arming answer and a Dismiss (no GitHub comment for either), late asks,
  * the owner's Reopen, the auto pick-up and the Home page's buttons.
  */
-export const FEATURES = "image,chat-window,long-chat,images,files,reply-images,card-merge,dismiss,choice-detail,ask-late,changes,reopen,ops-pickup,home-control,code-answer,ask-soon";
+export const FEATURES = "image,chat-window,long-chat,images,files,reply-images,card-merge,dismiss,choice-detail,ask-late,changes,reopen,ops-pickup,ops-not-auto,home-control,code-answer,ask-soon";
 /** Queued events an app chat line may go ahead of: the server re-sends them on reconnect. */
 const OVERTAKABLE = new Set(["reply"]);
 /**
@@ -174,14 +174,20 @@ export function opsPickupDetail(detail) {
 
 /**
  * The monitor chat's line for the server's auto pick-up: this bridge's own sentence around the item's kind, key and repo,
- * each checked here, and its reason when opsPickupDetail passes it. Null for one it does not know.
- * @param {unknown} kind @param {unknown} key @param {unknown} repo @param {unknown} [detail]
+ * each checked here, and its reason when opsPickupDetail passes it. Null for one it does not know. `notAuto` (a red PR
+ * the owner did not write) makes it a notice with no command to run; anything but true there, or on another kind, is
+ * null, never the fix ask.
+ * @param {unknown} kind @param {unknown} key @param {unknown} repo @param {unknown} [detail] @param {unknown} [notAuto]
  * @returns {string | null}
  */
-export function opsPickupLine(kind, key, repo, detail) {
+export function opsPickupLine(kind, key, repo, detail, notAuto) {
   if (typeof kind !== "string" || kind === "coming" || !OPS_STATUS_KINDS.includes(kind)) return null;
   if (typeof key !== "string" || !OPS_STATUS_KEY_RE.test(key)) return null;
   if (typeof repo !== "string" || !repoAllowlist().includes(repo)) return null;
+  if (notAuto !== undefined) {
+    if (notAuto !== true || kind !== "pr") return null;
+    return `Rivet auto pick-up: pr ${key} in ${repo} is red with nobody on it, and the owner did not write it, so no fix chat opens: one would run another person's code. Do not start a fix chat for it by any route; rivet fix refuses it. Ask the owner on a card instead: only their Fix it in the app opens one.`;
+  }
   const flag = repo === defaultRepo() ? "" : ` --repo ${repo}`;
   const why = opsPickupDetail(detail);
   // A reader's fix chat needs what is wrong with it: the detail passed the list above, so it holds no quote or shell sign.
@@ -589,7 +595,7 @@ export function createBridge(deps) {
   async function processOpsPickup(raw, receivedAt = now().getTime()) {
     const r = /** @type {any} */ (raw);
     const id = typeof r?.id === "string" && /^[A-Za-z0-9._-]{1,100}$/.test(r.id) ? r.id : "?";
-    const line = id === "?" ? null : opsPickupLine(r.kind, r.key, r.repo, r.detail);
+    const line = id === "?" ? null : opsPickupLine(r.kind, r.key, r.repo, r.detail, r.notAuto);
     if (!line) {
       log("drop", { id, reason: "bad-ops-pickup" });
       return "dropped";

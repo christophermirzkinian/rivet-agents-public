@@ -88,10 +88,20 @@ export function githubReading(github: GithubSnapshot | null | undefined, now: Da
 
 const FLY_AUTH = "flyctl failed for every app (auth?)";
 
-export function flyReading(fly: FlySnapshot | null | undefined, now: Date): ReaderReading | null {
+/**
+ * A pass with failed apps is as old as the oldest of the pass's own time and their last good reads on the server
+ * (`read`, flyRead), which a bridge restart does not reset. One flyctl error on the first pass after a bridge restart (2 Dec 2026) so reads as
+ * minutes old, not "never ran" (the bridge's own `source.at` is null while one has nothing kept), and an app that keeps
+ * failing still goes stale however often the bridge restarts. An app with no server read yet (a snapshot stored before
+ * flyRead was) falls back to the snapshot's own times.
+ */
+export function flyReading(fly: FlySnapshot | null | undefined, now: Date, read: Readonly<Record<string, string>> = {}): ReaderReading | null {
   if (!fly) return null;
-  const at = fly.source?.failed.length ? fly.source.at : fly.at;
-  if (ahead(at, now.getTime())) return { at: null, wrong: AHEAD };
+  // The pass's own time counts too, so a Mac clock behind reads as old with a failed app as without one; any time ahead
+  // of now is a wrong clock, even beside an older one.
+  const times = fly.source?.failed.length ? [fly.at, ...fly.source.failed.map((app) => (Object.hasOwn(read, app) ? read[app]! : (fly.source?.at ?? fly.at)))] : [fly.at];
+  if (times.some((time) => ahead(time, now.getTime()))) return { at: null, wrong: AHEAD };
+  const at = oldest(times);
   if (new Set(fly.apps.map((app) => app.app)).size < fly.apps.length) return { at, wrong: "an app listed twice" };
   // No app kept and every fetch failed is flyctl with no login, never an empty Fly: say auth, not no
   // apps. Kept data stays quiet until it is older than the reader's window; a bridge just restarted has none, so its
@@ -239,7 +249,7 @@ export function createReaders(deps: { dataDir: string; opsStore: OpsStore; sched
         case "github":
           return githubReading(deps.opsStore.get("github"), now);
         case "fly":
-          return flyReading(deps.opsStore.get("fly"), now);
+          return flyReading(deps.opsStore.get("fly"), now, deps.opsStore.get("flyRead") ?? {});
         case "backlog":
           return backlogReading(deps.opsStore.get("backlog"), now);
         case "usage":

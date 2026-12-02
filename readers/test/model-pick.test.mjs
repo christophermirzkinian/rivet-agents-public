@@ -16,7 +16,7 @@ process.env.RIVET_MODEL_ROUTING_FILE = picks;
 const pick = (jobs) => fs.writeFileSync(picks, JSON.stringify({ jobs, updated: { at: "2026-11-10T21:36:00Z", by: "owner", action: "set" } }));
 const flag = (args, name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const SPEC = { name: "Issues", words: "look over the open issues", kind: "task", cron: "0 9 * * 1" };
-const PATHS = { rivet: "/home/someone/rivet-rivet/bin/rivet", logDir: "/home/someone/.rivet/jobs/logs" };
+const PATHS = { rivet: "/home/someone/rivet-rivet/bin/rivet", logDir: "/home/someone/.rivet/jobs/logs", repo: "/home/someone/.rivet-agents/jobs/repo" };
 const chat = () => chatArgs("j-abc12345", "r-run-0002", SPEC, PATHS);
 
 test("with no file, or a pick its list does not allow, every job runs as before", () => {

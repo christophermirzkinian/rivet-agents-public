@@ -11,7 +11,7 @@ import { main, outputCollector, spawnRun } from "../../scripts/job-run.mjs";
 const ID = "j-abc12345";
 const RUN = "r-run-0001";
 const SPEC = { kind: "task", name: "Issues", words: "look over the open issues" };
-const PATHS = { rivet: "/home/a/rivet-rivet/bin/rivet", logDir: "/home/a/.rivet/jobs/logs" };
+const PATHS = { rivet: "/home/a/rivet-rivet/bin/rivet", logDir: "/home/a/.rivet/jobs/logs", repo: "/home/a/.rivet/jobs/repo" };
 const fixture = (name) => fs.readFileSync(path.join(import.meta.dirname, "fixtures", "codex-exec", `${name}.txt`), "utf8").split("\n");
 /** As spawnRun gives a run's output: through the redacting collector. */
 const printed = (lines) => {
@@ -851,7 +851,7 @@ async function chat({ env = {}, plan, results = {}, spec = SPEC, missing = [], a
   };
   try {
     const code = await main(["--chat", ID, RUN, JSON.stringify(spec)], d);
-    const paths = { rivet: path.resolve(import.meta.dirname, "..", "..", "scripts", "job-run.mjs"), logDir: path.join(home, ".rivet-agents", "jobs", "logs") };
+    const paths = { rivet: path.resolve(import.meta.dirname, "..", "..", "scripts", "job-run.mjs"), logDir: path.join(home, ".rivet-agents", "jobs", "logs"), repo: path.join(home, ".rivet-agents", "jobs", "repo") };
     const calls = ran.filter((call) => call.bin !== "/usr/bin/git");
     // `checked` is the status read before the chat, when there was one; `ran` is everything after it.
     const checked = calls[0] && isStatus(calls[0].bin, calls[0].args) ? calls.shift() : null;

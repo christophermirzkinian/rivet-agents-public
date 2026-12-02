@@ -56,4 +56,20 @@ describe("bridge status", () => {
     }
     expect(channel.status().connected).toBe(false);
   });
+
+  it("a red PR the owner did not write goes only to a bridge that types it as a notice: an older one would type the fix ask", () => {
+    const written: string[] = [];
+    const response = { writeHead: () => {}, write: (chunk: string) => written.push(chunk), on: () => {}, end: () => {} } as unknown as ServerResponse;
+    const pickup = { kind: "pr", key: "6103", repo: "example-org/example-repo" };
+    const old = new BridgeChannel();
+    old.attach(response, [], new Set(["ops-pickup"]));
+    expect(old.sendOpsPickup({ ...pickup, notAuto: true })).toBeNull();
+    expect(written.filter((chunk) => chunk.startsWith("event: ops-pickup"))).toEqual([]);
+    expect(old.sendOpsPickup(pickup)).not.toBeNull();
+    const current = new BridgeChannel();
+    current.attach(response, [], new Set(["ops-pickup", "ops-not-auto"]));
+    written.length = 0;
+    const id = current.sendOpsPickup({ ...pickup, notAuto: true });
+    expect(written).toEqual([`event: ops-pickup\nid: ${id}\ndata: ${JSON.stringify({ id, ...pickup, notAuto: true })}\n\n`]);
+  });
 });

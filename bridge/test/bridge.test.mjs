@@ -6,7 +6,7 @@ import path from "node:path";
 import { mock, test } from "node:test";
 import { createCommandFamily } from "../lib/actions/command.mjs";
 import { actionTable } from "../lib/actions/index.mjs";
-import { backoffDelay, createBridge, opsPickupDetail, runLoop, UNAUTHORIZED_MS } from "../lib/bridge.mjs";
+import { backoffDelay, createBridge, opsPickupDetail, opsPickupLine, runLoop, UNAUTHORIZED_MS } from "../lib/bridge.mjs";
 import { holdForCard, holdReopened, releaseForYes } from "../lib/card-holds.mjs";
 import { readHolds } from "../lib/holds-file.mjs";
 import { readMergeHolds } from "../lib/merge-holds.mjs";
@@ -796,7 +796,7 @@ test("connectOnce tells the server which events this bridge takes", async () => 
   let sent;
   const h = harness({ events: (init) => ((sent = init.headers), new Response("no", { status: 401 })) });
   await h.bridge.connectOnce();
-  assert.equal(sent["x-rivet-bridge-features"], "image,chat-window,long-chat,images,files,reply-images,card-merge,dismiss,choice-detail,ask-late,changes,reopen,ops-pickup,home-control,code-answer,ask-soon");
+  assert.equal(sent["x-rivet-bridge-features"], "image,chat-window,long-chat,images,files,reply-images,card-merge,dismiss,choice-detail,ask-late,changes,reopen,ops-pickup,ops-not-auto,home-control,code-answer,ask-soon");
 });
 test("a late ask's question is the bridge's own sentence, typed into the monitor chat once per id and acked", async () => {
   const event = (/** @type {Record<string, unknown>} */ data) => `event: late-ask\nid: ${data.id}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -1313,6 +1313,16 @@ test("a pick-up's reason passes a database's fault texts, each exactly as the se
   ];
   for (const reason of good) assert.equal(opsPickupDetail(reason), reason);
   for (const reason of ["2 of 3 machines running", "2 of 3 machines running for hunter2", "Not read from Fly for 16 minutes by hunter2", "Checks 6 of 9 passing for a while"]) assert.equal(opsPickupDetail(reason), "", reason);
+});
+
+test("a red PR the owner did not write is a notice with no command in it, and a garbled mark is never the fix ask", () => {
+  const repo = "example-org/example-repo";
+  const notice = opsPickupLine("pr", "987654", repo, undefined, true);
+  assert.equal(notice, `Rivet auto pick-up: pr 987654 in ${repo} is red with nobody on it, and the owner did not write it, so no fix chat opens: one would run another person's code. Do not start a fix chat for it by any route; rivet fix refuses it. Ask the owner on a card instead: only their Fix it in the app opens one.`);
+  assert.doesNotMatch(notice ?? "", /Run rivet fix/);
+  assert.match(opsPickupLine("pr", "987654", repo) ?? "", /Run rivet fix pr 987654 --by rivet/);
+  for (const mark of [false, "true", 1, null]) assert.equal(opsPickupLine("pr", "987654", repo, undefined, mark), null, String(mark));
+  assert.equal(opsPickupLine("ci", "ci.yml", repo, undefined, true), null);
 });
 /** A runner with its switch on, holding `chats`; records what it is told. */
 

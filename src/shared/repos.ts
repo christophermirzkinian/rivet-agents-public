@@ -36,6 +36,17 @@ export function setKnownRepos(repos: readonly string[]): void {
   KNOWN_REPOS = repos;
 }
 
+/** The owner's GitHub login: the owner of the repo a row naming none belongs to, or "" until setDefaultRepo names one. */
+export function ownerLogin(): string {
+  return NO_REPO.split("/")[0] ?? "";
+}
+
+/** Whether a PR's author is the owner, in any case. A login that is missing or not text is not, nor any while no owner is set. */
+export function isOwnerLogin(login: unknown): boolean {
+  const owner = ownerLogin();
+  return owner !== "" && typeof login === "string" && login.toLowerCase() === owner.toLowerCase();
+}
+
 /** The first repo of RIVET_REPOS, or null when none is set. */
 export function defaultRepo(env: NodeJS.ProcessEnv = process.env): string | null {
   return repoAllowlist(env)[0] ?? null;

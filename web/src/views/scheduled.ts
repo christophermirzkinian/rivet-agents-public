@@ -5,6 +5,7 @@ import { jobScheduleKey, type Job, type JobRun, type JobsResponse } from "../../
 import { RIVET_NAME } from "../../../src/shared/names.js";
 import { opsStatusKey } from "../../../src/shared/ops-status-key.js";
 import { when } from "../../../src/shared/when.js";
+import { needYou } from "../../../src/shared/words.js";
 import { NO_REPO } from "../../../src/shared/repos.js";
 import { ApiError, call } from "../api.js";
 import * as cmd from "../command-api.js";
@@ -24,11 +25,12 @@ import { openSheet } from "./sheet.js";
 export const jobsApi = {
   // An answer without its list (a proxy's page, a preview stub) is a failed load, as Schedules does.
   get: () => call<JobsResponse>("GET", "/api/jobs").then((answer) => (Array.isArray(answer?.jobs) ? answer : Promise.reject(new Error("Jobs answered without its list.")))),
-  change: (id: string, op: "pause" | "resume" | "run", clientId: string) => call<AuditEntry>("PATCH", `/api/jobs/${id}`, { clientId, op }),
-  remove: (id: string, clientId: string) => call<AuditEntry>("DELETE", `/api/jobs/${id}`, { clientId }),
+  change: (id: string, op: "pause" | "resume" | "run" | "approve", clientId: string) => call<AuditEntry>("PATCH", `/api/jobs/${id}`, { clientId, op }),
+  // A waiting job's Delete answers with no action to follow: the Mac never had it.
+  remove: (id: string, clientId: string) => call<AuditEntry | { ok: true }>("DELETE", `/api/jobs/${id}`, { clientId }),
 };
 
-type Op = "pause" | "resume" | "run" | "remove";
+type Op = "pause" | "resume" | "run" | "approve" | "remove";
 
 let jobs: JobsResponse | null = null;
 let loadError: string | null = null;
@@ -42,7 +44,7 @@ onSessionReset(() => {
 });
 
 /** In a window signed in with a code alone, which may pause, run or delete a job and no more: a job it pauses leaves this list, and the server refuses its resume. */
-export const JOBS_NEED_PASSKEY = "Resume or set a job from a phone or computer signed in with a passkey.";
+export const JOBS_NEED_PASSKEY = "Resume, set or turn on a job from a phone or computer signed in with a passkey.";
 
 export const RUN_WORDS: Record<JobRun["result"], string> = { running: "Running", green: "Passed", red: "Red", skipped: "Skipped", missed: "Missed" };
 const RUN_TONE: Record<JobRun["result"], "ok" | "bad" | "idle"> = { running: "idle", green: "ok", red: "bad", skipped: "idle", missed: "bad" };
@@ -54,6 +56,16 @@ export function jobsView(): JobsResponse | null {
 
 /** On and red last time: the status line counts these and the red jobs sheet lists them. */
 export const jobRed = (job: Job) => job.state === "active" && job.redStreak > 0;
+
+/** A task set for the owner that has not run and will not until he turns it on here, with a passkey: the sheet lists these too. */
+export const jobWaiting = (job: Job) => job.state === "awaiting";
+
+/** "1 job red", "2 jobs need you", "1 job red, 1 needs you": the way in to the sheet, or null with neither. */
+export function jobsLine(red: number, waiting: number): string | null {
+  const count = (n: number) => (n === 1 ? "1 job" : `${n} jobs`);
+  if (red && waiting) return `${count(red)} red, ${needYou(waiting)}`;
+  return red ? `${count(red)} red` : waiting ? `${count(waiting)} ${waiting === 1 ? "needs" : "need"} you` : null;
+}
 
 /**
  * A red job as an Ops item, under its schedule record's key (shared/jobs.ts jobScheduleKey), so being on it and Dismiss
@@ -92,7 +104,7 @@ export async function loadJobs(): Promise<void> {
   if (`${shown(jobs)}${loadError}` !== was) changed();
 }
 
-const VERB: Record<Op, string> = { pause: "Pausing", resume: "Resuming", run: "Starting", remove: "Deleting" };
+const VERB: Record<Op, string> = { pause: "Pausing", resume: "Resuming", run: "Starting", approve: "Turning on", remove: "Deleting" };
 
 function send(job: Job, op: Op): void {
   const clientId = `job-${op}-${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
@@ -107,6 +119,11 @@ function send(job: Job, op: Op): void {
   (op === "remove" ? jobsApi.remove(job.id, clientId) : jobsApi.change(job.id, op, clientId)).then(
     (entry) => {
       void loadJobs();
+      if (!("id" in entry)) {
+        pending.delete(job.id);
+        changed();
+        return;
+      }
       if (FINAL_STATUSES.has(entry.status)) return settle(entry);
       const stop = cmd.followAction(
         entry.id,
@@ -153,7 +170,7 @@ function ask(job: Job, op: "pause" | "remove"): void {
           h(
             "div",
             { class: "job-confirm" },
-            h("p", {}, op === "pause" ? "It does not run until you resume it. A run already going finishes." : `Its automation goes too. ${RIVET_NAME} can set it again from your words.`),
+            h("p", {}, op === "pause" ? "It does not run until you resume it. A run already going finishes." : jobWaiting(job) ? `It has not run. ${RIVET_NAME} can set it again from your words.` : `Its automation goes too. ${RIVET_NAME} can set it again from your words.`),
             go,
           ),
         );
@@ -171,7 +188,17 @@ function lastText(run: JobRun | null, now: number): string {
   return `${RUN_WORDS[run.result]}${run.manual ? " (run by hand)" : ""} ${when(run.finishedAt ?? run.at, now)}`;
 }
 
+/** A waiting job (a task, or a check whose red opens a chat): what it would do, and its OK. Nothing of it has run, so it has no last or next run to show. */
+function waitingEl(job: Job): HTMLElement {
+  const status = pending.get(job.id);
+  const busy = status?.tone === "wait";
+  const head = h("div", { class: "job-head" }, h("span", { class: "ops-dot t-warn", attrs: { "aria-hidden": "true" } }), h("span", { class: "job-name" }, job.name), h("span", { class: "job-paused" }, "Waiting for your OK"));
+  const actions = h("div", { class: "job-actions" }, button("Turn on", () => send(job, "approve"), "", busy, "scheduled.turn-on"), button("Delete", () => ask(job, "remove"), "ghost", busy, "scheduled.delete"));
+  return h("li", { class: "job", attrs: { "data-job": job.id } }, head, h("p", { class: "job-words" }, `“${job.words}”`), h("p", { class: "job-when" }, `${job.whenText} · ${job.kind === "task" ? "a chat" : "on the Mac, a chat on red"} · ${job.cards === "every" ? "card every run" : "card only if red"}`), h("p", { class: "job-next" }, "It does not run until you turn it on."), status ? h("p", { class: `job-status ${status.tone}`, attrs: { role: "status" } }, status.text) : null, actions);
+}
+
 function jobEl(job: Job, now: number): HTMLElement {
+  if (jobWaiting(job)) return waitingEl(job);
   const paused = job.state === "paused";
   const removing = job.state === "removing";
   const last = job.lastRun;
@@ -207,9 +234,10 @@ function jobEl(job: Job, now: number): HTMLElement {
   );
 }
 
-/** The red jobs, each with its buttons; empty once none is red. */
+/** The jobs waiting for an OK, then the red ones, each with its buttons; empty once there is neither. */
 export function redJobsEl(): HTMLElement {
-  const red = (jobs?.jobs ?? []).filter(jobRed).sort((a, b) => a.name.localeCompare(b.name));
+  const byName = (a: Job, b: Job) => a.name.localeCompare(b.name);
+  const red = [...(jobs?.jobs ?? []).filter(jobWaiting).sort(byName), ...(jobs?.jobs ?? []).filter(jobRed).sort(byName)];
   const now = Date.now();
   if (!jobs) return h("p", { class: "empty" }, loadError ? "Couldn't read the jobs." : "Loading…");
   return h(
@@ -221,11 +249,11 @@ export function redJobsEl(): HTMLElement {
   );
 }
 
-/** The status line's "N jobs red": those jobs in a sheet, redrawn as a run or a button changes them. */
+/** The status line's "N jobs red" or "N jobs need you": those jobs in a sheet, redrawn as a run or a button changes them. */
 export function openRedJobs(): void {
   let stop = () => {};
   openSheet(
-    "Red jobs",
+    jobs?.jobs.some(jobWaiting) ? "Jobs" : "Red jobs",
     {
       mount(el) {
         const paint = () => {

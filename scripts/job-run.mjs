@@ -356,7 +356,7 @@ export async function chat(d, id, run, spec) {
   let verdict = null;
   if (!fs.existsSync(path.join(repo, ".git"))) why = "the jobs clone ~/.rivet-agents/jobs/repo is missing, so the chat never started";
   else {
-    const paths = { rivet: self, logDir: path.join(d.home, ".rivet-agents", "jobs", "logs") };
+    const paths = { rivet: self, logDir: path.join(d.home, ".rivet-agents", "jobs", "logs"), repo };
     const plan = isPlan(spec.plan) && plansOn(d.env) ? spec.plan : firstPlan(d.env);
     // On a hosted agent a CLI not on PATH is a chat that cannot start and a status that cannot be checked, never a run
     // with no report; with no agent file claude throws as it always has.

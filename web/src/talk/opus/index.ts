@@ -233,10 +233,66 @@ const fitPane = (pane: HTMLElement): (() => void) => {
   };
 };
 
+/** How far above Chat's box the Talk pill sits. */
+const PILL_GAP_PX = 8;
+/**
+ * Keeps the Talk pill clear of Chat's box (a-16: at a fixed 84px up it covered the top of Send on a 412-wide phone):
+ * its bottom sits PILL_GAP_PX above the box's top at any width, keyboard up or down, as the box grows. The move is
+ * measured from where the pill really is, as fitPane's, so it holds inside Rivet's sheet too. While Chat's "Back to
+ * newest" button shows under it, the pill sits above that too. With no box laid out the pill keeps talk.css's place.
+ * Every part of Chat is watched, so a hint line that lifts the box moves the pill with it. Returns the refit (for when
+ * the pill shows again) and the undo.
+ */
+const keepPillClear = (pill: HTMLElement, chat: HTMLElement): { refit: () => void; undo: () => void } => {
+  let frame = 0;
+  const fit = () => {
+    frame = 0;
+    if (pill.hidden) return;
+    const box = chat.querySelector<HTMLElement>(".chat-compose-box")?.getBoundingClientRect();
+    if (!box || !box.height) {
+      pill.style.removeProperty("bottom");
+      return;
+    }
+    const at = pill.getBoundingClientRect();
+    const newest = chat.querySelector<HTMLElement>(".chat-newest")?.getBoundingClientRect();
+    const under = newest && newest.height && newest.left < at.right && at.left < newest.right && newest.top < box.top;
+    const low = at.bottom - ((under ? newest.top : box.top) - PILL_GAP_PX);
+    // Too little of the thread left above (a small phone, keyboard up): the pill would cover Chat's head, so it waits
+    // out of sight until there is room.
+    const thread = chat.querySelector<HTMLElement>(".chat-scroll")?.getBoundingClientRect();
+    pill.style.visibility = thread && at.top - low < thread.top + PILL_GAP_PX ? "hidden" : "";
+    if (Math.abs(low) < 0.5) return;
+    pill.style.bottom = `${(parseFloat(getComputedStyle(pill).bottom) || 0) + low}px`;
+  };
+  const refit = () => {
+    if (!frame) frame = requestAnimationFrame(fit);
+  };
+  const watch = new ResizeObserver(refit);
+  watch.observe(chat);
+  for (const part of chat.children) watch.observe(part);
+  const newest = chat.querySelector(".chat-newest");
+  if (newest) watch.observe(newest);
+  const viewport = window.visualViewport;
+  viewport?.addEventListener("resize", refit);
+  viewport?.addEventListener("scroll", refit);
+  window.addEventListener("resize", refit);
+  fit();
+  return {
+    refit,
+    undo: () => {
+      cancelAnimationFrame(frame);
+      watch.disconnect();
+      viewport?.removeEventListener("resize", refit);
+      viewport?.removeEventListener("scroll", refit);
+      window.removeEventListener("resize", refit);
+    },
+  };
+};
+
 /** iPhone and iPad, the iPad's desktop-mode Safari included (it says Macintosh, with a touch screen). */
 const onIOS = () => /iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 
-export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
+export function mount(host: HTMLElement, deps: TalkDeps): TalkUnmount {
   let talk: Talk | null = null;
   let starting: Promise<Talk> | null = null;
   let closeStream: (() => void) | null = null;
@@ -328,6 +384,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
 
   pane.append(head, voiceList, list, offlineSlot, cardSlot, callBar, actions, foot);
   host.append(open, pane);
+  const pill = keepPillClear(open, deps.chat);
 
   const showOffline = (words: string | null) => {
     offlineSlot.replaceChildren(...(words ? [el("p", "talk-offline", words, TALK_USE.offline)] : []));
@@ -714,7 +771,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
   const loadOpen = async () => {
     try {
       const state = await talkState();
-      const open = state.talks.find((one) => !one.endedAt && one.build === _deps.build);
+      const open = state.talks.find((one) => !one.endedAt && one.build === deps.build);
       unloaded = open && !talk ? open.id : null;
       if (!open || gone || talk) return;
       // The talk is the sheet's only once its lines are in: one whose page would not load is looked for again later,
@@ -1190,6 +1247,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     unfitPane();
     pane.hidden = true;
     open.hidden = false;
+    pill.refit();
   });
   voiceButton.addEventListener("click", () => {
     voiceList.hidden = !voiceList.hidden;
@@ -1242,6 +1300,7 @@ export function mount(host: HTMLElement, _deps: TalkDeps): TalkUnmount {
     stopCall();
     unfit?.();
     unfit = null;
+    pill.undo();
     clearTimeout(reopen);
     closeStream?.();
     if (typeof speechSynthesis !== "undefined") speechSynthesis.removeEventListener?.("voiceschanged", voicesChanged);

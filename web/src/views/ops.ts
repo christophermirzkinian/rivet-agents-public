@@ -35,7 +35,7 @@ import { calm, ciItem, currentAppItem, databaseItem, diskItem, dismissed, macIte
 import { nextBody, planBody } from "./ops-plan.js";
 import { countedSchedules, holdStatusLine, releaseStatusLine, schedulesOwned } from "./status-line.js";
 import { scheduleApi, scheduleLines, schedulesStale } from "./schedules.js";
-import { jobRed, jobsView, openRedJobs } from "./scheduled.js";
+import { jobRed, jobsLine, jobsView, jobWaiting, openRedJobs } from "./scheduled.js";
 import type { SchedulesResponse } from "../../../src/shared/schedules.js";
 import { closeInfoTip, infoTip } from "./info-tip.js";
 import * as settings from "./settings.js";
@@ -451,7 +451,7 @@ function lineEl(name: string, why: string, tone: Shade, attrs: Record<string, st
 function machineSchedules(alone = false): HTMLElement | null {
   if (!schedules && !schedulesError) void loadSchedules();
   // Under a Machines frame with no Ops reading, only with something in them: the frame already says the read failed.
-  if (alone && !schedules && !jobsView()?.jobs.some(jobRed)) return null;
+  if (alone && !schedules && !jobsView()?.jobs.some((job) => jobRed(job) || jobWaiting(job))) return null;
   return schedulesEl();
 }
 
@@ -461,8 +461,9 @@ function schedulesEl(): HTMLElement {
   const shell = (...body: Child[]) => h("section", { class: "ops-list", attrs: { "data-section": "schedules", "aria-labelledby": "ops-schedules-title" } }, ...body);
   // The Red jobs sheet's way in where the status line is hidden (a small phone, a computer). A dismissed red job counts
   // here too, as its Bring back, Pause and Delete are on that sheet.
-  const red = jobsView()?.jobs.filter(jobRed).length ?? 0;
-  const redRow = red ? button(`${red === 1 ? "1 job" : `${red} jobs`} red ›`, () => openRedJobs(), "ghost ops-red-jobs", false, "jobs.red.open") : null;
+  // A task waiting for the OK is on that sheet too, with its Turn on.
+  const jobsText = jobsLine(jobsView()?.jobs.filter(jobRed).length ?? 0, jobsView()?.jobs.filter(jobWaiting).length ?? 0);
+  const redRow = jobsText ? button(`${jobsText} ›`, () => openRedJobs(), "ghost ops-red-jobs", false, "jobs.red.open") : null;
   if (!schedules)
     return shell(
       head(null),

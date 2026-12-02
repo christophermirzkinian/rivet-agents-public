@@ -25,6 +25,8 @@ const reportedRunId = z
   .refine((id) => !id.startsWith(MISSED_RUN_PREFIX), "a missed run's id is the server's");
 
 export const MAX_ACTIVE_JOBS = 10;
+/** Jobs waiting for the owner's OK: their own limit, apart from the jobs that are on. */
+export const MAX_AWAITING_JOBS = 5;
 
 /** A link the browser opens as written: no `..`, user or port, and inside a repo of RIVET_REPOS once normalised. */
 export function reportUrlOk(value: string): boolean {
@@ -170,10 +172,18 @@ export const jobSpecSchema = z
   });
 export type JobSpec = z.infer<typeof jobSpecSchema>;
 
+/**
+ * A job whose run can open a chat on the Mac: every task, and a Mac check whose red run looks into the cause. One the
+ * board token sets waits for the owner's OK in the app, and the board token never resumes or runs one he did not turn on.
+ */
+export const opensChat = (spec: Pick<JobSpec, "kind" | "check">): boolean =>
+  spec.kind === "task" || (!!spec.check && !isUpCheck(spec.check) && spec.check.onRed === "look");
+
 const clientId = z.string().regex(CLIENT_ID_PATTERN);
 
 export const jobCreateSchema = z.object({ clientId, job: jobSpecSchema, dryRun: z.boolean().optional() }).strict();
-export const JOB_OPS = ["pause", "resume", "run"] as const;
+/** approve: the owner's OK, from the app with a passkey, for a task the board token set; it is what first sends the job to the Mac. */
+export const JOB_OPS = ["pause", "resume", "run", "approve"] as const;
 export type JobOp = (typeof JOB_OPS)[number];
 export const jobChangeSchema = z.object({ clientId, op: z.enum(JOB_OPS) }).strict();
 export const jobRemoveSchema = z.object({ clientId }).strict();
@@ -268,7 +278,15 @@ export interface JobRun {
 }
 
 /** "removing": Delete went to the Mac, and the job stays until the Mac says its LaunchAgent is gone. */
-export type JobState = "active" | "paused" | "removing";
+export type JobState = "active" | "paused" | "removing" | "awaiting";
+/**
+ * "awaiting": a job the board token set that opens a chat (opensChat: a task, or a check that looks into its red), which
+ * the Mac has not been sent and which never runs until the owner turns it on
+ * in the app with a passkey. This is what it answers any change but that OK or its Delete.
+ */
+export const AWAITING_NOTE = "it is waiting for the OK in the app";
+/** The board token's resume or Run now on a job that opens a chat and that the owner never turned on with a passkey. */
+export const NOT_APPROVED_NOTE = "it opens a chat and was never turned on in the app: turn it on in the app (Jobs: pause it, then Resume with a passkey)";
 
 export interface Job extends JobSpec {
   id: string;
@@ -370,7 +388,7 @@ export function lastRunTimes(when: JobWhen, at: Date, count: number): Date[] {
 }
 
 /** What the Mac does to a job's LaunchAgent (bridge/lib/jobs.mjs). */
-export type JobActionOp = "create" | JobOp | "remove";
+export type JobActionOp = "create" | Exclude<JobOp, "approve"> | "remove";
 export interface JobAction {
   op: JobActionOp;
   id: string;

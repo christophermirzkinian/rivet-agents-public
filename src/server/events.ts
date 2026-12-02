@@ -31,12 +31,14 @@ export const FEATURES_HEADER = "x-rivet-bridge-features";
  * `changes`: the bridge's chat line says a reply changes an earlier answer (Answer again); an older one drops that.
  * `reopen`: the bridge types a Reopen of an answered card into the monitor chat, for the card's chat; an older one would drop it.
  * `ops-pickup`: the bridge types the auto pick-up's rivet fix ask into the monitor chat; an older one would drop it.
+ * `ops-not-auto`: the bridge types a pick-up marked notAuto (a red PR the owner did not write) as a notice with no
+ * rivet fix in it; an older one would type the fix ask for it.
  * `home-control`: the bridge runs the Home page's buttons; an older one would drop them.
  * `ask-soon`: the bridge types the Promise keeper's warning before an ask's time; an older one would type it as late.
  * `talk-fable`, `talk-opus`: the bridge has that Talk build's runner (shared/talk.ts talkFeature); with one that does not, a line of that build is stored and said to be unsent.
  * `code-answer`: the bridge reads how an answer was made; an older one would act on a code-made one, or relay it as the owner's own.
  */
-const KNOWN_FEATURES = ["image", "chat-window", "long-chat", "images", "files", "reply-images", "card-merge", "dismiss", "choice-detail", "ask-late", "changes", "reopen", "ops-pickup", "home-control", "ask-soon", "code-answer", "talk-fable", "talk-opus"] as const;
+const KNOWN_FEATURES = ["image", "chat-window", "long-chat", "images", "files", "reply-images", "card-merge", "dismiss", "choice-detail", "ask-late", "changes", "reopen", "ops-pickup", "ops-not-auto", "home-control", "ask-soon", "code-answer", "talk-fable", "talk-opus"] as const;
 export type BridgeFeature = (typeof KNOWN_FEATURES)[number];
 
 /** A comma list of [a-z-]+ tokens; anything else is no features at all. Unknown tokens are dropped. */
@@ -220,8 +222,9 @@ export class BridgeChannel {
    * An unowned red item for the monitor to run rivet fix on: its kind, key, repo and reason only, which the bridge puts in
    * its own sentence after checking each. Returns the event id the bridge acks, or null with no capable bridge; the next tick tries again.
    */
-  sendOpsPickup(pickup: { kind: string; key: string; repo: string; detail?: string }): string | null {
+  sendOpsPickup(pickup: { kind: string; key: string; repo: string; detail?: string; notAuto?: true }): string | null {
     if (!this.current || this.features?.has("ops-pickup") !== true) return null;
+    if (pickup.notAuto && !this.features.has("ops-not-auto")) return null;
     const id = randomUUID();
     this.current.response.write(`event: ops-pickup\nid: ${id}\ndata: ${JSON.stringify({ id, ...pickup })}\n\n`);
     return id;

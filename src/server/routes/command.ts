@@ -5,7 +5,7 @@ import { z } from "zod";
 
 import { DECISION, OUTCOME_OPTIONS, QUESTION } from "../../shared/answers.js";
 import { MAX_ASKS } from "../../shared/asks.js";
-import { MAX_OPS_STATUSES } from "../../shared/ops-status.js";
+import { MAX_OPS_STATUSES, OPS_STATUS_KEY_PATTERN } from "../../shared/ops-status.js";
 import { comingChatRepo, NO_REPO, ID_PATTERN, MAX_CHAT_FILES, mediaShas, pdfFileName, type ComingItem, type Reply } from "../../shared/board.js";
 import {
   actionAckSchema,
@@ -16,7 +16,12 @@ import {
   chatWindowText,
   FIX_IT_BY,
   FIX_IT_NOTE,
+  FIX_PR_CHANGED,
+  FIX_PR_NO_HEAD,
+  FIX_KINDS,
   fixCreateSchema,
+  fixItCommand,
+  fixItCommandOf,
   fixText,
   imageFields,
   PICKUP_DUE_MINUTES,
@@ -42,7 +47,7 @@ import {
   type SavedLine,
 } from "../../shared/command.js";
 import { APP_NAME } from "../../shared/names.js";
-import { REPO_RE } from "../../shared/repos.js";
+import { KNOWN_REPOS, REPO_RE } from "../../shared/repos.js";
 import type { SearchItem } from "../../shared/search.js";
 import { idLike, namedPrs, textWords, THREAD_WINDOW_MS, type PrRef } from "../../shared/threads.js";
 import { CommandStore, type ActionRequest } from "../commandstore.js";
@@ -131,6 +136,9 @@ function snippet(text: string, query: string): string {
   const end = start + width;
   return `${start > 0 ? "…" : ""}${chars.slice(start, end).join("")}${end < chars.length ? "…" : ""}`;
 }
+
+/** How long the owner's Fix it tap lets rivet fix open a chat on a PR another person wrote or pushed to. */
+export const FIX_IT_MARK_MS = 6 * 3_600_000;
 
 /** A live log read's ETag: its whole answer, so any change to its lines or lease answers in full. */
 export const logsEtag = (body: unknown): string => `W/"${createHash("sha1").update(JSON.stringify(body)).digest("base64url")}"`;
@@ -282,7 +290,7 @@ export function register(router: Router): void {
   }
 
   function sameRequest(entry: AuditEntry, kind: ActionKind, request: ActionRequest): boolean {
-    const keys: Exclude<keyof ActionRequest, "fixIt" | "typed">[] =["repo", "chat", "pr", "headSha", "target", "schedule", "on", "text", "image", "images", "replyTo", "conversation", "job", "models", "base"];
+    const keys: Exclude<keyof ActionRequest, "fixIt" | "fixItHead" | "typed">[] =["repo", "chat", "pr", "headSha", "target", "schedule", "on", "text", "image", "images", "replyTo", "conversation", "job", "models", "base"];
     // Files by their bytes only: the server renames them when it stores the request, so a retry's names may differ.
     return entry.kind === kind && keys.every((key) => JSON.stringify(entry[key]) === JSON.stringify(request[key])) && sameFiles(entry.files, request.files);
   }
@@ -485,14 +493,26 @@ export function register(router: Router): void {
         if (!parsed.success) throw new HttpError(400, "invalid fix");
         fix = parsed.data;
         const stored = store.getOpsStatus(fix.kind, fix.key);
+        /** A PR's head this tap is for: the one the phone showed, while Ops still has it. */
+        let head: string | undefined;
         if (!commands.getActionByClientId(fix.clientId)) {
           // Someone on it already, or a record changed since the phone read it: nothing is sent.
           const onIt = stored?.state === "investigating" || stored?.state === "in-progress";
           if (onIt || (stored?.version ?? 0) !== fix.version) throw new HttpError(409, "its status changed: someone may already be on it");
           // A full store would take the message and not the record: refuse before either.
           if (!stored && store.countOpsStatuses() >= MAX_OPS_STATUSES) throw new HttpError(507, `${APP_NAME} holds at most ${MAX_OPS_STATUSES} statuses`);
+          // A PR's tap is for the head the phone showed it with, and only while that is the head Ops has now: a push
+          // between the owner's look and his tap is a change he has not seen. rivet fix opens on that head only. An app
+          // too old to send it reloads; a retry keeps the head its first try stored.
+          if (fix.kind === "pr") {
+            if (!fix.headSha) throw new HttpError(409, FIX_PR_NO_HEAD);
+            const number = Number(fix.key.split("/").pop());
+            const now = router.deps.ops.get("github")?.prs.find((pr) => pr.number === number && pr.repo.toLowerCase() === fix!.repo.toLowerCase())?.headSha;
+            if (now !== fix.headSha) throw new HttpError(409, FIX_PR_CHANGED);
+            head = fix.headSha;
+          }
         }
-        return { clientId: fix.clientId, request: { text: fixText(fix), conversation: null, fixIt: true } };
+        return { clientId: fix.clientId, request: { text: fixText(fix), conversation: null, fixIt: true, ...(head ? { fixItHead: head } : {}) } };
       },
       undefined,
       () => {
@@ -514,6 +534,23 @@ export function register(router: Router): void {
         }
       },
     );
+  });
+
+  // Whether the owner tapped Fix it on this item lately: rivet fix opens a chat on a PR another person wrote or pushed
+  // to only on that tap. The board token reads it and cannot write one: the tap is session-only above, and the item's
+  // own quoted words never count as its command (fixItCommandOf). A tap taken back does not count. A PR's latest tap
+  // names the head it was for (headSha), absent on a tap from before taps had one: rivet fix opens on that head only.
+  router.on("GET", "/api/ops/fix-it", ({ request, response, url }) => {
+    requireBearer(request, config.boardTokenDigest);
+    const kind = FIX_KINDS.find((one) => one === url.searchParams.get("kind"));
+    const key = url.searchParams.get("key") ?? "";
+    const asked = (url.searchParams.get("repo") ?? NO_REPO).toLowerCase();
+    const repo = KNOWN_REPOS.find((one) => one.toLowerCase() === asked);
+    if (!kind || !OPS_STATUS_KEY_PATTERN.test(key) || !repo) throw new HttpError(400, "invalid item");
+    const command = fixItCommand({ kind, key, repo });
+    const since = new Date(now().getTime() - FIX_IT_MARK_MS).toISOString();
+    const tap = commands.fixItTaps(since, 200).find((one) => fixItCommandOf(one.text) === command);
+    json(response, 200, { tapped: !!tap, ...(tap?.head ? { headSha: tap.head } : {}) });
   });
 
   router.on("GET", "/api/chat", ({ request, response, url }) => {

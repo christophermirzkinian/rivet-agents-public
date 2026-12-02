@@ -3,6 +3,7 @@ import type { IncomingMessage } from "node:http";
 
 import type { AuditEntry } from "../../shared/command.js";
 import {
+  AWAITING_NOTE,
   confirmLine,
   isUpCheck,
   jobChangeSchema,
@@ -11,8 +12,11 @@ import {
   JOB_ID_PATTERN,
   JOB_LOG_LINES,
   MAX_ACTIVE_JOBS,
+  MAX_AWAITING_JOBS,
+  NOT_APPROVED_NOTE,
   jobRemoveSchema,
   nextRunTime,
+  opensChat,
   overnightChangeSchema,
   runReportSchema,
   dayTimeWords,
@@ -148,14 +152,20 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
   });
 
   router.on("POST", "/api/jobs", async ({ request, response }) => {
-    if (requireWriter(request) === "session") router.deps.requirePasskeySession(request, "set a job");
+    const writer = requireWriter(request);
+    if (writer === "session") router.deps.requirePasskeySession(request, "set a job");
     const body = parse(jobCreateSchema, await readJson(request, JOB_BODY_MAX), "job");
     if (body.job.check && isUpCheck(body.job.check) && !upApps.has(body.job.check.app))
       throw new HttpError(400, `invalid job: ${body.job.check.app} is not a registered app with a public health check`);
     const at = now();
     const line = confirmLine(body.job);
+    // A job that opens a chat on the Mac (a task, or a check that looks into its red), and every agent session holds the
+    // board token: one it sets waits here, unsent, until the owner turns it on in the app with a passkey (approve below). A
+    // card's Yes is no such OK. A check that only cards opens no chat, and is set as before.
+    const awaiting = writer === "board" && opensChat(body.job);
     if (body.dryRun) {
-      if (jobs.activeCount() >= MAX_ACTIVE_JOBS) throw new HttpError(409, `${MAX_ACTIVE_JOBS} jobs are on already: pause or delete one first`);
+      if (awaiting && jobs.awaitingCount() >= MAX_AWAITING_JOBS) throw new HttpError(409, `${MAX_AWAITING_JOBS} jobs are waiting for the OK in the app already: turn one on or delete one first`);
+      if (!awaiting && jobs.activeCount() >= MAX_ACTIVE_JOBS) throw new HttpError(409, `${MAX_ACTIVE_JOBS} jobs are on already: pause or delete one first`);
       json(response, 200, { line, whenText: whenWords(body.job.when), nextRun: nextRunTime(body.job.when, at)?.toISOString() ?? null });
       return;
     }
@@ -167,8 +177,12 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
       return;
     }
     const id = newJobId();
-    const made = jobs.create(id, body.job, at);
+    const made = jobs.create(id, body.job, at, awaiting);
     if (!made.ok) throw new HttpError(409, made.reason);
+    if (awaiting) {
+      json(response, 202, { line, job: jobs.view(jobs.get(id)!, at) });
+      return;
+    }
     const sent = deps.dispatch("job", body.clientId, { job: { op: "create", id, spec } }, at.toISOString());
     if (sent.status !== 202) {
       jobs.remove(id);
@@ -186,7 +200,12 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
     // A pause only stops a job and a run is one run of a job that is on (a paused one is refused below), so a session a
     // device code alone made may still send either; a resume switches the schedule back on.
     if (writer === "session" && body.op === "resume") router.deps.requirePasskeySession(request, "resume a job");
-    const existing = replay(body.clientId, (job) => job?.id === id && (job.op === body.op || (body.op === "resume" && job.op === "create")));
+    // The OK on an awaiting task is the owner's alone, from the app: the board token, which set the task, never gives it.
+    if (body.op === "approve") {
+      if (writer !== "session") throw new HttpError(403, "only the app can turn a job on");
+      router.deps.requirePasskeySession(request, "turn on a job");
+    }
+    const existing = replay(body.clientId, (job) => job?.id === id && (job.op === body.op || ((body.op === "resume" || body.op === "approve") && job.op === "create")));
     if (existing) {
       json(response, 200, existing);
       return;
@@ -196,6 +215,21 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
     const remake = body.op === "resume" && job.state === "paused" && !!job.note?.startsWith(NOT_SET);
     const at = now();
     if (job.state === "removing") throw new HttpError(409, "it is being deleted");
+    if (body.op === "approve") {
+      const approved = jobs.approve(id, at);
+      if (!approved.ok) throw new HttpError(409, approved.reason);
+      // The job as it was set: a job has no edit, so the OK is for these words and no others.
+      const sent = deps.dispatch("job", body.clientId, { job: { op: "create", id, spec: actionSpec(job.spec) } }, at.toISOString());
+      if (sent.status === 202) jobs.sentAction(id, sent.entry.id);
+      else jobs.unapprove(id);
+      json(response, sent.status, deps.sentBody(sent));
+      return;
+    }
+    // Nothing but its OK or its Delete changes an awaiting task: no pause, resume or run moves it past the OK.
+    if (job.state === "awaiting") throw new HttpError(409, AWAITING_NOTE);
+    // A job that opens a chat and that the owner never turned on with a passkey (one from before approved_at was kept) is
+    // only his to resume or run: the board token's resume or Run now never sends it to the Mac. His session's still do.
+    if (writer === "board" && (body.op === "resume" || body.op === "run") && opensChat(job.spec) && job.approvedAt === null) throw new HttpError(409, NOT_APPROVED_NOTE);
     if (body.op === "run" && job.state === "paused") throw new HttpError(409, "it is paused: resume it first");
     if (body.op === "run" && jobs.isRunning(id)) throw new HttpError(409, "it is running now");
     const before = job.state;
@@ -209,6 +243,8 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
     // A run changes no state, so it never stands in for the newest change whose failure undoes it. Only the owner's own Run
     // now from the app passes the overnight switch; one sent with the board token is held like a scheduled run.
     if (sent.status === 202 && body.op !== "run") jobs.sentAction(id, sent.entry.id);
+    // His passkey resume (checked above) is his OK on a job that opens a chat and had none.
+    if (sent.status === 202 && body.op === "resume" && writer === "session" && opensChat(job.spec)) jobs.approvedNow(id, at);
     if (sent.status === 202 && body.op === "run" && writer === "session") jobs.ownRun(sent.entry.id, at);
     json(response, sent.status, deps.sentBody(sent));
   });
@@ -222,7 +258,13 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
       json(response, 200, existing);
       return;
     }
-    if (!jobs.get(id)) throw new HttpError(404, "no such job");
+    const job = jobs.get(id);
+    if (!job) throw new HttpError(404, "no such job");
+    // An awaiting task was never sent to the Mac: there is no automation to remove, so it goes here and now.
+    if (job.state === "awaiting") {
+      jobs.remove(id);
+      return json(response, 200, { ok: true });
+    }
     const sent = deps.dispatch("job", body.clientId, { job: { op: "remove", id } }, now().toISOString());
     // It goes when the Mac says its automation went too: an automation left behind would run on, out of sight.
     if (sent.status === 202) {

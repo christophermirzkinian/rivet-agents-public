@@ -518,6 +518,7 @@ const CONTROLS: UsageId[] = [
     // A paused job is not red, so Red jobs never shows its Resume.
     ["scheduled.resume", "Resume a schedule", { removed: "2026-11-03" }],
     ["scheduled.run-now", "Run a schedule now"],
+    ["scheduled.turn-on", "Turn on a job waiting for the OK", { added: "2026-12-02" }],
     ["scheduled.delete", "Delete a schedule"],
     ["scheduled.bring-back", "Bring a schedule back"],
     ["scheduled.dismiss", "Dismiss a schedule"],

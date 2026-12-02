@@ -11,7 +11,7 @@ import { focusSection, usageStale, weekTotal } from "./ops.js";
 import { showChats, showList } from "./feed.js";
 import { owned, parked, prItem, scheduleItem } from "./ops-status.js";
 import { scheduleApi, schedulesStale } from "./schedules.js";
-import { jobDismissed, jobLoose, jobRed, jobsView, loadJobs, openRedJobs } from "./scheduled.js";
+import { jobDismissed, jobLoose, jobRed, jobsLine, jobsView, jobWaiting, loadJobs, openRedJobs } from "./scheduled.js";
 import { onSessionReset } from "../session.js";
 
 // The "where are we" line at the top of the empty Feed: the numbers the Feed, Ops, the chats list and Schedules already
@@ -112,7 +112,10 @@ export function statusParts(): StatusPart[] {
   if (app.workers) parts.push({ key: "chats", text: `${plural(workingCount(), "chat")} working`, short: plural(workingCount(), "chat"), tone: "ok", open: () => showChats() });
   // Your own jobs: a red one already has its card, so this is only the way to the page.
   const redJobs = jobsView()?.jobs.filter((job) => jobRed(job) && !jobDismissed(job)) ?? [];
-  if (redJobs.length) parts.push({ key: "jobs", ...redPart(`${plural(redJobs.length, "job")} red`, redJobs.length, redJobs.filter((job) => !jobLoose(job)).length, "ok"), short: `${plural(redJobs.length, "job")} red`, open: openRedJobs });
+  // A task waiting for his OK has no card: this is its only word here, and the sheet holds its Turn on.
+  const waiting = jobsView()?.jobs.filter(jobWaiting).length ?? 0;
+  const jobsText = jobsLine(redJobs.length, waiting);
+  if (jobsText) parts.push({ key: "jobs", ...redPart(jobsText, redJobs.length, redJobs.filter((job) => !jobLoose(job)).length, waiting ? "warn" : "ok"), short: jobsText, open: openRedJobs });
   const usage = ops?.claude;
   const week = usage ? weekTotal(usage.limits) : null;
   if (usage && week) {

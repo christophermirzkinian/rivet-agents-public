@@ -221,6 +221,68 @@ describe("JobsStore", () => {
     expect(store.setState("j-00000000", "active", SAT_7AM).ok).toBe(false);
   });
 
+  it("keeps a task that waits for the OK off: it holds no place among the jobs on, never starts or is swept, and leaves that state only by the OK", () => {
+    const WAITING = "it is waiting for the OK in the app";
+    const made = new Date(SAT_7AM.getTime() - HOUR);
+    expect(store.create("j-wwwwwwww", task({ when: { every: "day", at: "07:00" } }), made, true).ok).toBe(true);
+    expect(store.get("j-wwwwwwww")).toMatchObject({ state: "awaiting", approvedAt: null });
+    // Waiting jobs are not on: the owner's own ten still fit beside them.
+    for (let n = 0; n < 10; n += 1) expect(store.create(`j-0000000${n}`, check({ name: `job ${n}` }), made).ok).toBe(true);
+    expect(store.create("j-000000aa", check({ name: "one more" }), made)).toEqual({ ok: false, reason: "10 jobs are on already: pause or delete one first" });
+    expect(store.activeCount()).toBe(10);
+    expect(store.awaitingCount()).toBe(1);
+
+    expect(start("j-wwwwwwww", SAT_7AM, { usage: 10 })).toEqual({ go: false, note: WAITING });
+    expect(start("j-wwwwwwww", SAT_7AM, { usage: 10, manual: true })).toEqual({ go: false, note: WAITING });
+    for (const state of ["active", "paused"] as const) expect(store.setState("j-wwwwwwww", state, SAT_7AM)).toEqual({ ok: false, reason: WAITING });
+    store.notSet("j-wwwwwwww", "Not set: the Mac could not make it");
+    expect(store.get("j-wwwwwwww")).toMatchObject({ state: "awaiting", note: null });
+    expect(store.sweep(new Date(SAT_7AM.getTime() + 72 * HOUR)).fresh.filter((card) => card.id.includes("j-wwwwwwww"))).toEqual([]);
+    expect(store.list(SAT_7AM).jobs.find((job) => job.id === "j-wwwwwwww")).toMatchObject({ state: "awaiting", nextRun: null, lastRun: null });
+
+    // The file holds it: a restart turns nothing on.
+    store.close();
+    store = new JobsStore(dir, (key) => owned.has(key));
+    expect(store.get("j-wwwwwwww")).toMatchObject({ state: "awaiting", approvedAt: null });
+
+    const ok = new Date(SAT_7AM.getTime() + 73 * HOUR);
+    // The OK turns it on, so the limit on jobs that are on holds for it too.
+    expect(store.approve("j-wwwwwwww", ok)).toEqual({ ok: false, reason: "10 jobs are on already: pause or delete one first" });
+    expect(store.get("j-wwwwwwww")).toMatchObject({ state: "awaiting", approvedAt: null });
+    expect(store.setState("j-00000009", "paused", ok).ok).toBe(true);
+    expect(store.approve("j-wwwwwwww", ok)).toEqual({ ok: true });
+    expect(store.approve("j-wwwwwwww", ok)).toEqual({ ok: false, reason: "it is not waiting for an OK" });
+    expect(store.get("j-wwwwwwww")).toMatchObject({ state: "active", approvedAt: ok.toISOString() });
+    // No run time from before the OK is a missed run.
+    expect(store.sweep(new Date(ok.getTime() + 60_000)).fresh.filter((card) => card.id.includes("j-wwwwwwww"))).toEqual([]);
+    store.unapprove("j-wwwwwwww");
+    expect(store.get("j-wwwwwwww")).toMatchObject({ state: "awaiting", approvedAt: null });
+    expect(store.approve("j-0000001", ok).ok).toBe(false);
+  });
+
+  it("holds 5 jobs waiting for the OK, apart from the jobs that are on", () => {
+    for (let n = 0; n < 5; n += 1) expect(store.create(`j-wwwwwww${n}`, task({ name: `wait ${n}` }), SAT_7AM, true).ok).toBe(true);
+    expect(store.create("j-wwwwwwwa", task({ name: "one more wait" }), SAT_7AM, true)).toEqual({ ok: false, reason: "5 jobs are waiting for the OK in the app already: turn one on or delete one first" });
+    expect(store.create("j-cccccccc", check(), SAT_7AM).ok).toBe(true);
+    store.remove("j-wwwwwww0");
+    expect(store.create("j-wwwwwwwa", task({ name: "one more wait" }), SAT_7AM, true).ok).toBe(true);
+  });
+
+  it("marks a job the app set that opens a chat as approved when made, and one that never opens a chat not at all", () => {
+    store.create("j-tttttttt", task(), SAT_7AM);
+    store.create("j-cccccccc", check(), SAT_7AM);
+    store.create("j-llllllll", check({ name: "looks", check: { script: "validate:docs", where: "mac", onRed: "look" } }), SAT_7AM);
+    expect(store.get("j-tttttttt")).toMatchObject({ state: "active", approvedAt: SAT_7AM.toISOString() });
+    expect(store.get("j-cccccccc")).toMatchObject({ state: "active", approvedAt: null });
+    expect(store.get("j-llllllll")).toMatchObject({ state: "active", approvedAt: SAT_7AM.toISOString() });
+    // A passkey resume keeps the first OK it finds and never moves one already there.
+    const later = new Date(SAT_7AM.getTime() + HOUR);
+    store.approvedNow("j-cccccccc", later);
+    store.approvedNow("j-llllllll", later);
+    expect(store.get("j-cccccccc")?.approvedAt).toBe(later.toISOString());
+    expect(store.get("j-llllllll")?.approvedAt).toBe(SAT_7AM.toISOString());
+  });
+
   it("cards the first red run once, then says back to green", () => {
     store.create("j-aaaaaaaa", check(), SAT_7AM);
     const first = ran("j-aaaaaaaa", "red", SAT_7AM, "2 of 9 sims out of range");

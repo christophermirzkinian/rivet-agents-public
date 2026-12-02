@@ -72,7 +72,7 @@ test("the Mac takes only a job action the server would have made", () => {
     assert.equal(validJobAction(bad), null, JSON.stringify(bad));
 });
 
-const PATHS = { rivet: path.join(BASE, "bin", "rivet"), logDir: path.join(BASE, "jobs", "logs") };
+const PATHS = { rivet: path.join(BASE, "bin", "rivet"), logDir: path.join(BASE, "jobs", "logs"), repo: path.join(BASE, "jobs", "repo") };
 const RUN = "r-run-0002";
 
 const plistJson = (text) => {
@@ -193,12 +193,13 @@ test("a job's chat: claude -p on Opus that can read and report, and never merge,
 
   const allowed = list("--allowedTools");
   assert.deepEqual(allowed, [
-    "Read",
-    "Grep",
-    "Glob",
+    `Read(/${PATHS.repo}/**)`,
+    `Read(/${PATHS.logDir}/**)`,
     `Bash(${PATHS.rivet} job read:*)`,
     `Bash(${PATHS.rivet} job report ${ID} --run ${RUN}:*)`,
   ]);
+  // A bare Read, Grep or Glob reads any file the user can: a job's words could name ~/.ssh and report a line of it.
+  for (const entry of args) assert.ok(!["Read", "Grep", "Glob"].includes(entry), `${entry} is the whole tool`);
   assert.deepEqual(allowed.filter((entry) => /^Bash\((gh|git)\b/.test(entry)), [], "no raw gh or git rule: a prefix cannot stop the flags after it");
   for (const entry of allowed) {
     assert.ok(!/^(Bash|Edit|Write|NotebookEdit|WebFetch|Agent|Task)$/.test(entry), `${entry} is a whole tool`);
@@ -208,9 +209,16 @@ test("a job's chat: claude -p on Opus that can read and report, and never merge,
   const denied = list("--disallowedTools");
   for (const entry of ["Edit", "Write", "NotebookEdit", "Bash(gh pr merge:*)", "Bash(pnpm deploy:*)", "Bash(git push:*)", "Bash(git commit:*)", "Bash(gh api:*)", "Bash(fly:*)", "Bash(flyctl:*)", "Bash(rm:*)"])
     assert.ok(denied.includes(entry), entry);
+  for (const entry of ["Read(~/.ssh/**)", "Read(~/.config/**)", "Read(~/.aws/**)", "Read(~/.netrc)", "Read(~/.git-credentials)", "Read(~/Library/Keychains/**)"]) assert.ok(denied.includes(entry), entry);
+  for (const entry of ["Read(~/.npmrc)", "Read(~/.gnupg/**)", "Read(~/.kube/**)", "Read(~/.claude/**)", "Read(~/.zsh_history)", "Read(~/.rivet-agents/*.json)", "Read(~/.rivet-agents/data/**)", "Read(~/.rivet-agents/app/**)", "Read(~/.rivet-agents/bridge/**)"])
+    assert.ok(denied.includes(entry), entry);
+  // A deny wins over an allow: one that held the jobs folder would leave the chat reading nothing.
+  for (const entry of denied.filter((one) => one.startsWith("Read("))) assert.ok(!"~/.rivet-agents/jobs/".startsWith(entry.slice(5, -1).replace(/\*\*$/, "")), `${entry} holds the jobs folder`);
   assert.deepEqual(allowed.filter((entry) => denied.includes(entry)), []);
   assert.throws(() => chatArgs(ID, "r 1", TASK.spec, PATHS));
   assert.throws(() => chatArgs(ID, RUN, TASK.spec, { ...PATHS, rivet: "/x/$(id)/rivet" }));
+  assert.throws(() => chatArgs(ID, RUN, TASK.spec, { ...PATHS, repo: "/x/**)/repo" }), "the checkout's path goes into a rule");
+  assert.throws(() => chatArgs(ID, RUN, TASK.spec, { rivet: PATHS.rivet, logDir: PATHS.logDir }), "no checkout, no fence");
 });
 
 test("job read runs only a listed gh or git read: gh on this repository on github.com, git with no external diff or pager", async () => {
@@ -1059,7 +1067,7 @@ test("job-run: a chat runs claude -p in the jobs clone for 30 minutes at most, a
   const stopped = await go({ result: { code: null, lines: [], timedOut: true } });
   assert.equal(stopped.code, 1);
   const claude = stopped.r.ran.find((call) => call.bin === "/opt/claude");
-  assert.deepEqual(claude.args, chatArgs(ID, RUN, spec, { rivet: JOB_RUN_FILE, logDir: path.join(stopped.r.home, ".rivet-agents", "jobs", "logs") }));
+  assert.deepEqual(claude.args, chatArgs(ID, RUN, spec, { rivet: JOB_RUN_FILE, logDir: path.join(stopped.r.home, ".rivet-agents", "jobs", "logs"), repo: path.join(stopped.r.home, ".rivet-agents", "jobs", "repo") }));
   assert.equal(claude.cwd, path.join(stopped.r.home, ".rivet-agents", "jobs", "repo"));
   assert.deepEqual(stopped.r.ran.filter((call) => call.bin === "/usr/bin/git").map((call) => call.args.slice(2, 4)), CLONE_SYNC.map((args) => args.slice(0, 2)), "a task's clone is brought up to date first");
   assert.equal(stopped.r.puts.at(-1).url, `http://localhost:5230/api/bridge/jobs/${ID}/report`);

@@ -8,14 +8,17 @@ import { RIVET_NAME } from "../shared/names.js";
 import { isMoneyText } from "../shared/ops-cards.js";
 import { zoneClock } from "../shared/ops.js";
 import {
+  AWAITING_NOTE,
   checkWords,
   isUpCheck,
   jobScheduleKey,
   lastRunTimes,
   MAX_ACTIVE_JOBS,
+  MAX_AWAITING_JOBS,
   MAX_TASK_RUNS_A_DAY,
   MISSED_RUN_PREFIX,
   nextRunTime,
+  opensChat,
   limitOther,
   otherPlan,
   OVERNIGHT_OFF_NOTE,
@@ -131,6 +134,7 @@ interface JobRow {
   before_remove: "active" | "paused" | null;
   note: string | null;
   last_action: string | null;
+  approved_at: string | null;
 }
 
 interface RunRow {
@@ -166,6 +170,8 @@ interface Stored {
   note: string | null;
   /** The newest action sent to the Mac for it: only that one's failure may undo a change. */
   lastAction: string | null;
+  /** When the owner's passkey session set or turned on this task; null on a check, an awaiting task and a job from before it was kept. */
+  approvedAt: string | null;
 }
 
 export class JobsStore {
@@ -209,6 +215,9 @@ export class JobsStore {
     }
     const cardColumns = new Set((this.db.prepare("PRAGMA table_info(job_cards)").all() as { name: string }[]).map((column) => column.name));
     if (!cardColumns.has("kind")) this.db.exec("ALTER TABLE job_cards ADD COLUMN kind TEXT");
+    // When the owner's passkey session set or turned on a task; null on a check, an awaiting task and a row from before the column.
+    const jobColumns = new Set((this.db.prepare("PRAGMA table_info(jobs)").all() as { name: string }[]).map((column) => column.name));
+    if (!jobColumns.has("approved_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN approved_at TEXT");
   }
 
   close(): void {
@@ -225,18 +234,46 @@ export class JobsStore {
   }
 
   activeCount(): number {
-    // A job being deleted holds its place: a Delete the Mac could not do puts it back.
+    // A job being deleted holds its place: a Delete the Mac could not do puts it back. An awaiting one is not on, and
+    // has its own limit (awaitingCount), so tasks the board token set never stop the owner turning his own jobs on.
     return (this.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE state = 'active' OR (state = 'removing' AND before_remove = 'active')").get() as { n: number }).n;
   }
 
-  /** Adds a job, or says why not: the active limit holds here, in one statement with the count. */
-  create(id: string, spec: JobSpec, at: Date): { ok: true } | { ok: false; reason: string } {
-    if (this.activeCount() >= MAX_ACTIVE_JOBS) return { ok: false, reason: `${MAX_ACTIVE_JOBS} jobs are on already: pause or delete one first` };
+  awaitingCount(): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE state = 'awaiting'").get() as { n: number }).n;
+  }
+
+  /**
+   * Adds a job, or says why not: the active and awaiting limits hold here, in one statement with the count. `awaiting`:
+   * a job the board token set that opens a chat, which waits for approve; any other one that opens a chat is one the owner's
+   * passkey session set, approved as made.
+   */
+  create(id: string, spec: JobSpec, at: Date, awaiting = false): { ok: true } | { ok: false; reason: string } {
+    if (awaiting && this.awaitingCount() >= MAX_AWAITING_JOBS) return { ok: false, reason: `${MAX_AWAITING_JOBS} jobs are waiting for the OK in the app already: turn one on or delete one first` };
+    if (!awaiting && this.activeCount() >= MAX_ACTIVE_JOBS) return { ok: false, reason: `${MAX_ACTIVE_JOBS} jobs are on already: pause or delete one first` };
     if (this.all().some((job) => job.spec.name.toLowerCase() === spec.name.toLowerCase())) return { ok: false, reason: "a job of that name is on the list already" };
     this.db
-      .prepare("INSERT INTO jobs (id, spec, state, created_at, active_since) VALUES (?, ?, 'active', ?, ?)")
-      .run(id, JSON.stringify(spec), at.toISOString(), at.toISOString());
+      .prepare("INSERT INTO jobs (id, spec, state, created_at, active_since, approved_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, JSON.stringify(spec), awaiting ? "awaiting" : "active", at.toISOString(), at.toISOString(), !awaiting && opensChat(spec) ? at.toISOString() : null);
     return { ok: true };
+  }
+
+  /** The owner's OK on an awaiting job: it is on from now, or says why not (the active limit holds here too). */
+  approve(id: string, at: Date): { ok: true } | { ok: false; reason: string } {
+    if (this.get(id)?.state !== "awaiting") return { ok: false, reason: "it is not waiting for an OK" };
+    if (this.activeCount() >= MAX_ACTIVE_JOBS) return { ok: false, reason: `${MAX_ACTIVE_JOBS} jobs are on already: pause or delete one first` };
+    this.db.prepare("UPDATE jobs SET state = 'active', approved_at = ?, active_since = ? WHERE id = ? AND state = 'awaiting'").run(at.toISOString(), at.toISOString(), id);
+    return { ok: true };
+  }
+
+  /** The owner's passkey session turned on a job that opens a chat (a resume): kept as his OK when it had none. */
+  approvedNow(id: string, at: Date): void {
+    this.db.prepare("UPDATE jobs SET approved_at = ? WHERE id = ? AND approved_at IS NULL").run(at.toISOString(), id);
+  }
+
+  /** The OK's make never left for the Mac: the task waits again, as if not turned on. */
+  unapprove(id: string): void {
+    this.db.prepare("UPDATE jobs SET state = 'awaiting', approved_at = NULL WHERE id = ? AND state = 'active'").run(id);
   }
 
   /** Pause or resume. A resumed job's run times count from now, so the paused ones are never missed runs. */
@@ -244,6 +281,7 @@ export class JobsStore {
     const job = this.get(id);
     if (!job) return { ok: false, reason: "no such job" };
     if (job.state === "removing") return { ok: false, reason: "it is being deleted" };
+    if (job.state === "awaiting") return { ok: false, reason: AWAITING_NOTE };
     if (job.state === state && note === null) return { ok: true };
     if (state === "active" && job.state !== "active" && this.activeCount() >= MAX_ACTIVE_JOBS) return { ok: false, reason: `${MAX_ACTIVE_JOBS} jobs are on already: pause or delete one first` };
     const since = state === "active" && job.state !== "active";
@@ -258,7 +296,7 @@ export class JobsStore {
    * saying why, as the Mac may hold the job all the same. Resume finds it, and Delete removes any there is.
    */
   notSet(id: string, note: string): void {
-    this.db.prepare("UPDATE jobs SET state = 'paused', note = ? WHERE id = ? AND state <> 'removing'").run(note, id);
+    this.db.prepare("UPDATE jobs SET state = 'paused', note = ? WHERE id = ? AND state NOT IN ('removing', 'awaiting')").run(note, id);
   }
 
   sentAction(id: string, actionId: string): void {
@@ -421,7 +459,7 @@ export class JobsStore {
   switchRefusal(jobId: string, plan: Plan, now: Date): string | null {
     const job = this.get(jobId);
     if (!job) return "it is no longer there";
-    if (job.state !== "active") return job.state === "paused" ? "it is paused" : "it is being deleted";
+    if (job.state !== "active") return job.state === "paused" ? "it is paused" : stateNote(job.state);
     if (this.isRunning(jobId)) return "it is running now";
     return this.chatHold(now, job.spec.kind === "task", plan);
   }
@@ -718,10 +756,10 @@ export class JobsStore {
 }
 
 function stored(row: JobRow): Stored {
-  return { id: row.id, spec: JSON.parse(row.spec) as JobSpec, state: row.state, createdAt: row.created_at, activeSince: row.active_since, note: row.note, lastAction: row.last_action };
+  return { id: row.id, spec: JSON.parse(row.spec) as JobSpec, state: row.state, createdAt: row.created_at, activeSince: row.active_since, note: row.note, lastAction: row.last_action, approvedAt: row.approved_at };
 }
 
-const stateNote = (state: JobState) => (state === "removing" ? "it is being deleted" : state);
+const stateNote = (state: JobState) => (state === "removing" ? "it is being deleted" : state === "awaiting" ? AWAITING_NOTE : state);
 
 function toRun(row: RunRow): JobRun {
   return {

@@ -57,6 +57,11 @@ export interface RedItem extends OwnedItem {
   cap?: number;
   /** A reader's own red (readers.ts): its detail goes with its pick-up and its card. */
   reader?: boolean;
+  /**
+   * A PR someone other than the owner wrote: its fix chat would run that author's code with nobody watching, so no
+   * pick-up starts on it and the monitor is told instead.
+   */
+  notAuto?: boolean;
 }
 
 export interface PickupState {
@@ -74,9 +79,11 @@ export interface PickupState {
   acked?: { item: string; at: string }[];
   /** The items with a keeps-breaking card posted. */
   cards: string[];
+  /** When the monitor was last told of each item no pick-up starts on, by `kind/key`, with its event id until the bridge acks it. */
+  told?: Record<string, { at: string; event?: string }>;
 }
 
-export const NO_PICKUPS: PickupState = { unowned: {}, absent: {}, starts: [], refused: [], sent: {}, cards: [] };
+export const NO_PICKUPS: PickupState = { unowned: {}, absent: {}, starts: [], refused: [], sent: {}, cards: [], told: {} };
 
 export const itemId = (item: { kind: string; key: string }) => `${item.kind}/${item.key}`;
 
@@ -92,6 +99,8 @@ export interface PickupPlan {
   queueFull: RedItem[];
   /** Items past their pick-up cap with no card yet, each with the first start of its run of pick-ups. */
   keepsBreaking: { item: RedItem; episode: string; tries: number }[];
+  /** Items no pick-up starts on (RedItem.notAuto) that the monitor has not been told of in PICKUP_KEY_WINDOW_MS. */
+  tell: RedItem[];
 }
 
 /**
@@ -117,6 +126,9 @@ export function planPickups(input: {
     refused: (input.state.refused ?? []).filter((one) => age(one.at) < 3600_000),
     sent: input.state.sent,
     cards: [],
+    // A notice the bridge never acked (its event id still kept) runs out like an unacked pick-up, after PICKUP_ACK_MS,
+    // so a lost one is told again; an acked one holds for PICKUP_KEY_WINDOW_MS.
+    told: Object.fromEntries(Object.entries(input.state.told ?? {}).filter(([, one]) => age(one.at) < (one.event === undefined ? PICKUP_KEY_WINDOW_MS : PICKUP_ACK_MS))),
   };
   const expired = Object.keys(state.sent).filter((id) => age(state.sent[id]!.at) >= PICKUP_ACK_MS);
   const orphans: OpsStatus[] = [];
@@ -152,6 +164,7 @@ export function planPickups(input: {
   const start: RedItem[] = [];
   const queueFull: RedItem[] = [];
   const keepsBreaking: PickupPlan["keepsBreaking"] = [];
+  const tell: RedItem[] = [];
   const seen = new Set<string>();
   for (const item of input.red) {
     const id = itemId(item);
@@ -168,6 +181,14 @@ export function planPickups(input: {
     const since = orphaned.has(id) ? new Date(at - PICKUP_AFTER_MS).toISOString() : (input.state.unowned[id] ?? iso);
     state.unowned[id] = since;
     if (age(since) < PICKUP_AFTER_MS) continue;
+    // Never started, whatever the caps say: the monitor is told once in PICKUP_KEY_WINDOW_MS, and it opens no chat.
+    if (item.notAuto) {
+      if (input.workers.length && !state.told![id]) {
+        tell.push(item);
+        delete state.unowned[id];
+      }
+      continue;
+    }
     const mine = state.starts.filter((one) => one.item === id);
     // An item with its own cap knob stays off once carded, even if the cap is raised after: the card said auto pick-up is off.
     if (mine.length >= (item.cap ?? PICKUP_KEY_CAP) || (item.cap !== undefined && mine.length > 0 && input.state.cards.includes(id))) {
@@ -185,7 +206,7 @@ export function planPickups(input: {
     working += 1;
   }
   state.cards = input.state.cards.filter((id) => state.starts.some((one) => one.item === id));
-  return { state, expired, orphans, start, queueFull, keepsBreaking };
+  return { state, expired, orphans, start, queueFull, keepsBreaking, tell };
 }
 
 /**

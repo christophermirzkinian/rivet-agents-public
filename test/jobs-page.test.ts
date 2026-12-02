@@ -274,10 +274,51 @@ describe("the red jobs sheet", () => {
     expect(root.textContent).toContain("No job is red now.");
     expect(statusParts().some((part) => part.key === "jobs")).toBe(false);
   });
+
+  it("lists a task waiting for his OK first, with Turn on and Delete alone, and Turn on sends its OK at once", () => {
+    const waiting = job({ id: "j-wwwwwwww", name: "Zed issues", kind: "task", check: undefined, words: "look over the open issues", whenText: "Mondays 9:00am", state: "awaiting", nextRun: null, lastRun: null });
+    resetScheduled(view([job({ redStreak: 1, lastRun: redRun }), waiting, job({ id: "j-cccccccc", name: "Typecheck" })]));
+    mountJobs();
+    expect(rows().map((row) => row.dataset.job)).toEqual(["j-wwwwwwww", "j-aaaaaaaa"]);
+    const row = rows()[0]!;
+    expect(row.querySelector(".job-paused")!.textContent).toBe("Waiting for your OK");
+    expect(row.textContent).toContain("“look over the open issues”");
+    expect(row.textContent).toContain("Mondays 9:00am · a chat · card only if red");
+    expect(row.textContent).toContain("It does not run until you turn it on.");
+    expect([...row.querySelectorAll("button")].map((b) => [b.textContent, b.dataset.use])).toEqual([["Turn on", "scheduled.turn-on"], ["Delete", "scheduled.delete"]]);
+    expect(statusParts().find((one) => one.key === "jobs")).toMatchObject({ text: "1 job red, 1 needs you", tone: "bad" });
+
+    buttonIn(row, "Turn on").click();
+    expect(calls.filter((call) => call.method !== "GET").map((call) => [call.method, call.url, (call.body as { op?: string }).op])).toEqual([["PATCH", "/api/jobs/j-wwwwwwww", "approve"]]);
+    expect(rows()[0]!.textContent).toContain("Turning on…");
+    expect(buttonIn(rows()[0]!, "Turn on").disabled).toBe(true);
+  });
+
+  it("opens the sheet for a waiting task alone, amber on the status line and from Machines, and deletes it with no action to follow", async () => {
+    const deleted = () => Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", vi.fn((url: string, init: RequestInit = {}) => (init.method === "DELETE" ? deleted() : new Promise(() => {}))));
+    resetScheduled(view([job(), job({ id: "j-wwwwwwww", name: "Zed issues", kind: "task", check: undefined, state: "awaiting", nextRun: null, lastRun: null })]));
+    const part = statusParts().find((one) => one.key === "jobs")!;
+    expect(part).toMatchObject({ text: "1 job needs you", tone: "warn" });
+    opsData.ops = { ...opsData.ops!, bridge: { connected: true } } as OpsResponse;
+    app.opsPage = "machines";
+    ops.mount(root);
+    const open = [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "1 job needs you ›")!;
+    expect(open.dataset.use).toBe("jobs.red.open");
+    open.click();
+    expect(document.querySelector(".sheet")?.getAttribute("aria-label")).toBe("Jobs");
+    ops.unmount();
+
+    const sheetRow = () => document.querySelector<HTMLElement>(".sheet [data-job]");
+    buttonIn(sheetRow()!, "Delete").click();
+    expect(document.body.textContent).toContain("It has not run.");
+    buttonIn(document.body, "Delete it").click();
+    await vi.waitFor(() => expect(sheetRow()!.querySelector(".job-status")).toBeNull());
+  });
 });
 
 describe("the red jobs sheet in a window signed in with a code alone (a-10)", () => {
-  const LINE = "Resume or set a job from a phone or computer signed in with a passkey.";
+  const LINE = "Resume, set or turn on a job from a phone or computer signed in with a passkey.";
   const labels = (row: Element) => [...row.querySelectorAll("button")].map((b) => b.textContent).filter((label) => label !== "Dismiss");
   afterEach(() => setSignedInByCode(false));
 

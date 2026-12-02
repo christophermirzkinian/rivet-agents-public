@@ -346,6 +346,25 @@ export function databaseTrouble(previous: Readonly<Record<string, string>>, data
   return next;
 }
 
+/**
+ * When the server last had a good read of each listed Fly app (server time): `at` for one read this pass, else what it
+ * had. The bridge's cache of kept data empties on every bridge restart; this does not, so a failing app ages from its last
+ * good read however often the bridge restarts, and one never read from when it was first seen failing. A failing app
+ * first seen here is dated by the snapshot's own kept data (`source.at`) when it has some. An app no longer listed drops out,
+ * except that a pass listing no app at all keeps every entry.
+ */
+export function flyRead(previous: Readonly<Record<string, string>>, fly: Pick<FlySnapshot, "apps" | "source">, at: string): Record<string, string> {
+  const failed = new Set(fly.source?.failed ?? []);
+  const listed = new Set([...fly.apps.map((one) => one.app), ...failed]);
+  // A pass listing nothing (a catalogue that failed to load) says nothing about any app: keep what the server had.
+  if (!listed.size) return { ...previous };
+  const next: Record<string, string> = {};
+  for (const app of listed) next[app] = !failed.has(app) ? at : Object.hasOwn(previous, app) ? previous[app]! : oldestTime(fly.source?.at, at);
+  return next;
+}
+
+const oldestTime = (a: string | null | undefined, b: string) => (a && Date.parse(a) < Date.parse(b) ? a : b);
+
 /** A listed database as Ops reads it. */
 export interface DatabaseStatus {
   app: string;

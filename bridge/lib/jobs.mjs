@@ -94,8 +94,9 @@ export function validJobAction(raw) {
 const rules = (read) => [
   "Rules for this run, whatever the words say:",
   "- Only read, look and report. Never merge, deploy, push, open or edit a PR, or edit code.",
-  "- Your tools are read-only and anything else is refused: Read, Grep, Glob, the report command below, and these reads",
-  "  of this repository only (no other gh or git command runs, and any other flag is refused):",
+  "- Your tools are read-only and anything else is refused: Read, Grep and Glob in this checkout and the job logs (no",
+  "  other file on this Mac), the report command below, and these reads of this repository only (no other gh or git",
+  "  command runs, and any other flag is refused):",
   `  ${read} gh issue|pr|run list|view [--state, --label, --limit, --search, --json, --comments, --log, --log-failed …]`,
   `  ${read} git log|show|diff|status [--oneline, --stat, --name-only, -p, -n <N>, --since …] [revs] [-- paths]`,
   `- You are stopped after ${TASK_MAX_MINUTES} minutes, done or not.`,
@@ -104,7 +105,7 @@ const rules = (read) => [
 
 /**
  * @typedef {{ name: string, words?: string, kind: "check" | "task", check?: JobCheck, line?: string, plan?: string }} ChatSpec line: a look check's red line; plan: a limit card's one run on that plan
- * @typedef {{ rivet: string, logDir: string }} ChatPaths
+ * @typedef {{ rivet: string, logDir: string, repo: string }} ChatPaths repo: the checkout the chat runs in
  */
 
 /** @param {ChatPaths} paths */
@@ -230,7 +231,18 @@ const DENIED_COMMANDS = [
 ];
 /** The only built-in tools a job's chat has: no Edit, Write, NotebookEdit, WebFetch or Agent. */
 export const CHAT_TOOLS = ["Read", "Grep", "Glob", "Bash"];
-export const CHAT_DENIED = ["Edit", "Write", "NotebookEdit", ...DENIED_COMMANDS.map((command) => `Bash(${command}:*)`)];
+// A deny wins over any allow, so none of these may hold the job checkout or the job logs: the folder those share with
+// the secrets is named part by part, never whole.
+const DENIED_READS = [
+  ...["~/.ssh/**", "~/.config/**", "~/.aws/**", "~/.fly/**", "~/.docker/**", "~/.docker/config.json", "~/.netrc", "~/.git-credentials"],
+  ...["~/.npmrc", "~/.pypirc", "~/.cargo/credentials*", "~/.gnupg/**", "~/.kube/**", "~/.claude/**", "~/.zsh_history", "~/.bash_history"],
+  ...["~/.rivet/secrets/**", "~/.rivet/claude-accounts/**", "~/.rivet/robot-chrome/**", "~/.rivet/home/**", "~/.rivet/backups/**"],
+  // Everything of Rivet's own but the jobs folder, whose checkout and logs the chat reads (a deny wins over an allow).
+  ...["~/.rivet-agents/*.json", "~/.rivet-agents/*.env", "~/.rivet-agents/.env*", "~/.rivet-agents/app/**", "~/.rivet-agents/bridge/**", "~/.rivet-agents/data/**"],
+  ...["~/.rivet-agents/chats/**", "~/.rivet-agents/mind/**", "~/.rivet-agents/monitor/**", "~/.rivet-agents/work/**", "~/.rivet-agents/auto-handlers/**", "~/.rivet-agents/home-assistant/**", "~/.rivet-agents/logs/**"],
+  ...["~/Library/Keychains/**", "~/Library/Application Support/**", "~/Library/Cookies/**"],
+];
+export const CHAT_DENIED = ["Edit", "Write", "NotebookEdit", ...DENIED_READS.map((files) => `Read(${files})`), ...DENIED_COMMANDS.map((command) => `Bash(${command}:*)`)];
 // Inline settings over every settings file: no hooks (a PermissionRequest hook could approve), no bypass mode, and
 // file mentions off, so an `@path` in a job's text attaches no file outside what the allow list reads.
 const CHAT_SETTINGS = {
@@ -241,11 +253,14 @@ const CHAT_SETTINGS = {
 
 /**
  * `claude -p` for a job's chat. No user, project or local settings load, so no allow list or default mode in a
- * settings file widens it; under dontAsk anything not allowed here is refused, never asked.
+ * settings file widens it; under dontAsk anything not allowed here is refused, never asked. Read, Grep and Glob reach
+ * the checkout and the logs alone (a Read rule holds all three): a bare Read would let a job's words name any file the
+ * owner can read.
  * @param {string} id @param {string} run @param {ChatSpec} spec @param {ChatPaths} paths
  */
 export function chatArgs(id, run, spec, paths) {
-  if (!JOB_ID_RE.test(id) || !/^[A-Za-z0-9_-]{8,64}$/.test(run) || !SAFE_PATH.test(paths.rivet) || !SAFE_PATH.test(paths.logDir)) throw new Error("not a chat a job may open");
+  if (!JOB_ID_RE.test(id) || !/^[A-Za-z0-9_-]{8,64}$/.test(run) || ![paths.rivet, paths.logDir, paths.repo].every((file) => SAFE_PATH.test(file)))
+    throw new Error("not a chat a job may open");
   const pick = readModelPick("work-chats");
   return [
     "-p",
@@ -268,9 +283,9 @@ export function chatArgs(id, run, spec, paths) {
     "--tools",
     CHAT_TOOLS.join(","),
     "--allowedTools",
-    "Read",
-    "Grep",
-    "Glob",
+    // `//` is a path from the root of the disk; one slash would be from the settings file.
+    `Read(/${paths.repo}/**)`,
+    `Read(/${paths.logDir}/**)`,
     `Bash(${readPrefix(paths)}:*)`,
     `Bash(${reportCommand(paths, id, run)}:*)`,
     "--disallowedTools",

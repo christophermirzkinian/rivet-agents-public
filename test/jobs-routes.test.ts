@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { BoardResponse, Reply } from "../src/shared/board.js";
 import type { AuditEntry } from "../src/shared/command.js";
-import { MAX_TASK_RUNS_A_DAY, type JobsResponse } from "../src/shared/jobs.js";
+import { MAX_TASK_RUNS_A_DAY, opensChat, type JobSpec, type JobsResponse } from "../src/shared/jobs.js";
 import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, fakeClock, putBoard, startServer, type TestServer } from "./helpers.js";
 
 // 7:00am Saturday 24 Oct 2026 local time.
@@ -78,10 +80,10 @@ async function connectBridge(): Promise<{ events(): { event: string; data: Recor
 const ack = (id: string, status: string, detail?: Record<string, unknown>) =>
   send("POST", "/api/bridge/action-ack", { id, status, ...(detail ? { detail } : {}) }, bearer(BRIDGE_TOKEN));
 
-/** A job made with the Mac connected and its make acknowledged. */
+/** A job made with the Mac connected and its make acknowledged: a task from the app, as the board token's only waits. */
 async function madeJob(spec: Record<string, unknown> = SPEC): Promise<string> {
   const mac = await connectBridge();
-  const made = await send("POST", "/api/jobs", { clientId: clientId(), job: spec });
+  const made = await send("POST", "/api/jobs", { clientId: clientId(), job: spec }, opensChat(spec as JobSpec) ? browser(cookie) : undefined);
   expect(made.status).toBe(202);
   const body = (await made.json()) as { entry: AuditEntry; job: { id: string } };
   await mac.waitFor(1);
@@ -528,6 +530,161 @@ describe("run reports", () => {
     expect(await cardOf(own)).toBeUndefined();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(jobRuns()).toHaveLength(1);
+    mac.abort();
+  });
+});
+
+describe("a task set with the board token", () => {
+  const TASK = { name: "Issues", words: "look over the open issues and say which went stale", kind: "task", when: { every: "week", day: "mon", at: "09:00" }, cards: "red" };
+  const WAITING = "it is waiting for the OK in the app";
+  const NOT_APPROVED = "it opens a chat and was never turned on in the app: turn it on in the app (Jobs: pause it, then Resume with a passkey)";
+  const audit = async () => ((await (await fetch(`${server.base}/api/audit`, { headers: { cookie } })).json()) as { entries: AuditEntry[] }).entries;
+  const change = (id: string, op: string, headers?: Record<string, string>, client = clientId()) => send("PATCH", `/api/jobs/${id}`, { clientId: client, op }, headers);
+  const refusal = async (response: Response) => [response.status, ((await response.json()) as { error: string }).error];
+  const jobsNow = async () => (await list()).jobs.map(({ id, state, nextRun }) => ({ id, state, nextRun }));
+  /** The task as the board token leaves it. */
+  const waiting = async (job: Record<string, unknown> = TASK) => {
+    const made = await create({ job });
+    expect(made.status).toBe(202);
+    const body = (await made.json()) as { entry?: AuditEntry; line: string; job: { id: string; state: string } };
+    expect(body.entry).toBeUndefined();
+    expect(body.job.state).toBe("awaiting");
+    return body.job.id;
+  };
+  const quiet = async (mac: Awaited<ReturnType<typeof connectBridge>>) => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return mac.events();
+  };
+
+  it("waits for the OK: nothing goes to the Mac, with it connected or not, and it has no next run", async () => {
+    const offline = await waiting();
+    const mac = await connectBridge();
+    expect(await refusal(await create({ job: TASK }))).toEqual([409, "a job of that name is on the list already"]);
+    const online = await waiting({ ...TASK, name: "PRs", words: "look over the open PRs" });
+    expect((await jobsNow()).sort((a, b) => a.id.localeCompare(b.id))).toEqual([offline, online].sort().map((id) => ({ id, state: "awaiting", nextRun: null })));
+    expect(await quiet(mac)).toEqual([]);
+    expect(await audit()).toEqual([]);
+    mac.abort();
+  });
+
+  it("is turned on only from the app with a passkey, and the Mac is sent its make once", async () => {
+    const value = "d".repeat(43);
+    server.app.store.addSession(createHash("sha256").update(value).digest("hex"), HOUR, "device-code");
+    const mac = await connectBridge();
+    const id = await waiting();
+    expect(await refusal(await change(id, "approve"))).toEqual([403, "only the app can turn a job on"]);
+    expect(await refusal(await change(id, "approve", browser(`__Host-rivet=${value}`)))).toEqual([403, "sign in with a passkey to turn on a job"]);
+    expect(await jobsNow()).toEqual([{ id, state: "awaiting", nextRun: null }]);
+    expect(await quiet(mac)).toEqual([]);
+    expect(await audit()).toEqual([]);
+
+    const client = clientId();
+    const on = await change(id, "approve", browser(cookie), client);
+    expect(on.status).toBe(202);
+    const entry = (await on.json()) as AuditEntry;
+    await mac.waitFor(1);
+    expect(mac.events()[0]!.data.job).toEqual({ op: "create", id, spec: { name: "Issues", words: TASK.words, kind: "task", cron: "0 9 * * 1" } });
+    expect((await list()).jobs).toMatchObject([{ id, state: "active" }]);
+    expect((await change(id, "approve", browser(cookie), client)).status).toBe(200);
+    expect(await refusal(await change(id, "approve", browser(cookie)))).toEqual([409, "it is not waiting for an OK"]);
+    expect((await ack(entry.id, "succeeded")).status).toBe(200);
+    expect(await quiet(mac)).toHaveLength(1);
+    expect(await audit()).toHaveLength(1);
+    mac.abort();
+  });
+
+  it("stays waiting when its OK comes with the Mac off line, so the OK can be given again", async () => {
+    const id = await waiting();
+    expect((await change(id, "approve", browser(cookie))).status).toBe(503);
+    expect(await jobsNow()).toEqual([{ id, state: "awaiting", nextRun: null }]);
+    const mac = await connectBridge();
+    expect((await change(id, "approve", browser(cookie))).status).toBe(202);
+    await mac.waitFor(1);
+    expect((await list()).jobs).toMatchObject([{ id, state: "active" }]);
+    mac.abort();
+  });
+
+  it("is not resumed, run, paused or started before the OK, by the board token or the app", async () => {
+    const mac = await connectBridge();
+    const id = await waiting();
+    for (const headers of [undefined, browser(cookie)]) for (const op of ["resume", "run", "pause"]) expect(await refusal(await change(id, op, headers))).toEqual([409, WAITING]);
+    expect(await (await report(id, { run: "run-00000001", state: "start" })).json()).toEqual({ go: false, note: WAITING });
+    clock.advance(3 * 24 * HOUR);
+    expect(await jobsNow()).toEqual([{ id, state: "awaiting", nextRun: null }]);
+    expect((await board()).needs.filter((need) => need.id.includes(id))).toEqual([]);
+    expect(await quiet(mac)).toEqual([]);
+    expect(await audit()).toEqual([]);
+    mac.abort();
+  });
+
+  it("is deleted with nothing sent to the Mac, which never had it", async () => {
+    const mac = await connectBridge();
+    const id = await waiting();
+    const gone = await send("DELETE", `/api/jobs/${id}`, { clientId: clientId() });
+    expect(gone.status).toBe(200);
+    expect(await gone.json()).toEqual({ ok: true });
+    expect((await list()).jobs).toEqual([]);
+    expect(await quiet(mac)).toEqual([]);
+    expect(await audit()).toEqual([]);
+    mac.abort();
+  });
+
+  it("waits for the OK when it is a check whose red opens a chat, and leaves a check that only cards going at once", async () => {
+    const mac = await connectBridge();
+    const LOOK = { ...SPEC, name: "Docs", words: "check the docs and look into a red", check: { script: "validate:docs", where: "mac", onRed: "look" } };
+    const id = await waiting(LOOK);
+    expect(await quiet(mac)).toEqual([]);
+    const card = await create({ job: { ...LOOK, name: "Docs card", check: { ...LOOK.check, onRed: "card" } } });
+    expect(card.status).toBe(202);
+    expect(((await card.json()) as { job: { state: string } }).job.state).toBe("active");
+    const on = await change(id, "approve", browser(cookie));
+    expect(on.status).toBe(202);
+    await mac.waitFor(2);
+    expect((await list()).jobs.find((job) => job.id === id)).toMatchObject({ state: "active" });
+    mac.abort();
+  });
+
+  it("holds 5 waiting, apart from the 10 that are on, and refuses a sixth with 409", async () => {
+    for (let n = 0; n < 5; n += 1) await waiting({ ...TASK, name: `Issues ${n}` });
+    expect(await refusal(await create({ job: { ...TASK, name: "Issues 5" } }))).toEqual([409, "5 jobs are waiting for the OK in the app already: turn one on or delete one first"]);
+    expect(await refusal(await create({ job: { ...TASK, name: "Issues 5" }, dryRun: true }))).toEqual([409, "5 jobs are waiting for the OK in the app already: turn one on or delete one first"]);
+    // Waiting ones hold no place among the jobs that are on.
+    const mac = await connectBridge();
+    expect((await create({}, browser(cookie))).status).toBe(202);
+    mac.abort();
+  });
+
+  it("is never resumed or run by the board token when it opens a chat and was never turned on; the app's passkey resume turns it on", async () => {
+    const id = await madeJob(TASK);
+    // A task from before the OK was kept: no approved_at.
+    const db = new DatabaseSync(join(server.dataDir, "rivet.sqlite"));
+    db.prepare("UPDATE jobs SET approved_at = NULL WHERE id = ?").run(id);
+    db.close();
+    const mac = await connectBridge();
+    expect(await refusal(await change(id, "run"))).toEqual([409, NOT_APPROVED]);
+    expect((await change(id, "pause")).status).toBe(202);
+    expect(await refusal(await change(id, "resume"))).toEqual([409, NOT_APPROVED]);
+    await mac.waitFor(1);
+    expect(mac.events().map((one) => one.data.job)).toEqual([{ op: "pause", id }]);
+    expect((await change(id, "resume", browser(cookie))).status).toBe(202);
+    await mac.waitFor(2);
+    // His passkey resume is his OK: the board token's Run now goes from here.
+    expect((await change(id, "run")).status).toBe(202);
+    await mac.waitFor(3);
+    expect(mac.events().map((one) => (one.data.job as { op: string }).op)).toEqual(["pause", "resume", "run"]);
+    mac.abort();
+  });
+
+  it("leaves a check the board token sets, and a task the app sets, going to the Mac at once", async () => {
+    const mac = await connectBridge();
+    const check = await create();
+    expect(check.status).toBe(202);
+    expect(((await check.json()) as { entry: AuditEntry; job: { state: string } })).toMatchObject({ entry: { kind: "job" }, job: { state: "active" } });
+    const task = await create({ job: TASK }, browser(cookie));
+    expect(task.status).toBe(202);
+    expect(((await task.json()) as { entry: AuditEntry; job: { state: string } })).toMatchObject({ entry: { kind: "job" }, job: { state: "active" } });
+    await mac.waitFor(2);
+    expect(mac.events().map((one) => (one.data.job as { op: string }).op)).toEqual(["create", "create"]);
     mac.abort();
   });
 });
