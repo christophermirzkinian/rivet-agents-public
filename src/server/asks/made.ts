@@ -1,5 +1,6 @@
 import { isFinished, MAX_ASKS, type Ask } from "../../shared/asks.js";
 import type { OpsStatus } from "../../shared/ops-status.js";
+import { fixedLines, plainName } from "../../shared/pickup-lines.js";
 import { newAsk, nextAskId, patched } from "../routes/asks.js";
 import type { Store } from "../store.js";
 import type { AskDone } from "./done-card.js";
@@ -30,7 +31,8 @@ export function pickupAsk(store: AskStore, item: { kind: string; key: string; re
     return store.replaceAsk(next, open.version) ? next : null;
   }
   if (store.countAsks() >= MAX_ASKS) return null;
-  const ask = newAsk({ id: nextAskId(store), words: `Fix ${item.kind} ${item.key}`, who: "rivet", source, stage: "building", prs: [], due, by: "rivet" }, now);
+  // Plain words on Your asks and its Done card, never the raw key ("Fix ci security-scan_1vqg1f0").
+  const ask = newAsk({ id: nextAskId(store), words: `Fix ${plainName(item.kind, item.key)}`, who: "rivet", source, stage: "building", prs: [], due, by: "rivet" }, now);
   return store.addAsk(ask) ? ask : null;
 }
 
@@ -62,6 +64,8 @@ export function settlePickupAsks(store: AskStore, statuses: readonly OpsStatus[]
     const ask = open.get(pickupSource(status));
     if (!ask) continue;
     const next = patched(ask, { stage: status.state === "fixed" ? "done" : "parked" }, now);
-    if (store.replaceAsk(next, ask.version)) done?.(ask, next);
+    // Its Done card says what the record says was done, as the Fixed card does; the words are as
+    // `rivet status set` checked them.
+    if (store.replaceAsk(next, ask.version)) done?.(ask, next, { done: fixedLines(status) });
   }
 }

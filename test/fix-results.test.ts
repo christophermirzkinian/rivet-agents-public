@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,8 +9,11 @@ import type { OpsStatus } from "../src/shared/ops-status.js";
 import type { Health, OpsResponse, PullRequest, WorkflowRun } from "../src/shared/ops.js";
 import { HANDLER_BY } from "../src/shared/ops-owned.js";
 import { setKnownRepos } from "../src/shared/repos.js";
-import { backlogGreen, fixCard, fixResults, itemGreen, FIX_RESULT_WINDOW_MS, postsFixCard } from "../src/server/ops/fixes.js";
+import { backlogGreen, fixCard, fixResults, itemGreen, keyName, FIX_RESULT_WINDOW_MS, postsFixCard } from "../src/server/ops/fixes.js";
+import { FIX_IT_NOTE, PICKUP_WHY } from "../src/shared/command.js";
+import { CHAT_CLOSED, FIX_OPENING_NOTE, PICKUP_NOTE, QUEUE_FULL } from "../src/shared/pickup-lines.js";
 import { createOps } from "../src/server/ops/service.js";
+import { cardPayload } from "../src/server/push.js";
 import { Store } from "../src/server/store.js";
 
 const NOW = new Date("2026-10-05T08:00:00.000Z");
@@ -198,15 +201,22 @@ describe("Fix result", () => {
     expect(itemGreen(sched, { view: view(), schedules: item({ at: null, result: "running" }, [{ id: "0", at: "2026-10-05T07:00:00.000Z", result: "ok" }]) })).toBeNull();
   });
 
-  it("titles the card from the item's name and the record's last note, in the fix chat's thread, one id per failure", () => {
+  it("titles the card from the item's name, and says in its body what broke, its cause, what was done and what stops it, in the fix chat's thread, one id per failure", () => {
     const up = view({ apps: [{ id: "tasks-app", name: "Tasks App", health: health("up"), fly: null }] as OpsResponse["apps"] });
     const card = fixCard(status({ note: "Machine restarted, health check OK\nmore detail", chat: "fix-app-tasks-app" }), { view: up, schedules: null });
-    expect(card).toEqual({ id: expect.stringMatching(/^fix-app-tasks-app-[0-9a-f]{12}$/), title: "Tasks App back up: Machine restarted, health check OK", tag: "Fixed", chat: "fix-app-tasks-app" });
-    expect(fixCard(status({ kind: "pr", key: "177" }), { view: up, schedules: null })).toMatchObject({ title: "#177 checks pass", pr: 177 });
-    // A database is named as one, never "machine orders-db fixed"; another machine keeps its words.
+    expect(card).toEqual({
+      id: expect.stringMatching(/^fix-app-tasks-app-[0-9a-f]{12}$/),
+      title: "Tasks App is back up",
+      tag: "Fixed",
+      // A note over several lines reads as one line on the card.
+      ask: "What broke: Tasks App was down.\nWhat was done: Machine restarted, health check OK more detail.\nCause: not recorded.",
+      chat: "fix-app-tasks-app",
+    });
+    expect(fixCard(status({ kind: "pr", key: "177" }), { view: up, schedules: null })).toMatchObject({ title: "PR #177's checks pass", pr: 177 });
+    // A database is named as one in plain words, never "machine orders-db fixed"; another machine by its name.
     const databases = [{ app: "orders-db", machines: { started: 3, total: 3 }, checks: { passing: 9, total: 9 }, troubleSince: null }];
-    expect(fixCard(status({ kind: "machine", key: "orders-db" }), { view: view({ databases }), schedules: null }).title).toBe("orders-db database fixed");
-    expect(fixCard(status({ kind: "machine", key: "mac" }), { view: view({ databases }), schedules: null }).title).toBe("machine mac fixed");
+    expect(fixCard(status({ kind: "machine", key: "orders-db" }), { view: view({ databases }), schedules: null }).title).toBe("The Orders database is fixed");
+    expect(fixCard(status({ kind: "machine", key: "mac" }), { view: view({ databases }), schedules: null }).title).toBe("Mac is fixed");
     // Two long keys sharing their first 40 characters, or one key failing twice, never share a card.
     const long = "a".repeat(50);
     const ids = [status({ key: `${long}x` }), status({ key: `${long}y` }), status({ since: NOW.toISOString() })].map((one) => fixCard(one, { view: up, schedules: null }).id);
@@ -218,6 +228,60 @@ describe("Fix result", () => {
     // Any other record carries its fix chat's repo, so the card opens that repo's conversation.
     expect(fixCard(status({ chat: "fix-app-tasks-app", repo: "example-org/other-repo" }), { view: up, schedules: null })).toMatchObject({ chat: "fix-app-tasks-app", repo: "example-org/other-repo" });
     expect(fixCard(status({ chat: "fix-app-tasks-app", repo: "example-org/example-repo" }), { view: up, schedules: null })).not.toHaveProperty("repo");
+  });
+
+  it("never shows a pick-up's line or a raw key, and says what was recorded in plain words", () => {
+    const none = { view: view(), schedules: null };
+    // A PR set fixed with its pick-up's line still on it, and a cause and prevent line.
+    const pr177 = fixCard(status({ kind: "pr", key: "177", state: "fixed", note: PICKUP_NOTE, cause: "the test role could not read the new table", prevent: "the migration grants the test role read access" }), none);
+    expect(pr177.title).toBe("PR #177's checks pass");
+    expect(pr177.ask).toBe(
+      "What broke: The checks on PR #177 were failing.\nWhat was done: not recorded.\nCause: The test role could not read the new table.\nSo it stops: The migration grants the test role read access.",
+    );
+    // With the PR in the readings, its long title stays out of the body, so the push still reaches what was done.
+    const withPr = view({ github: { runs: [], prs: [{ number: 177, repo: "example-org/example-repo", title: "The test role reads the new table, and the migration check runs as that role from now on", checks: { state: "pass" } }] } as never });
+    const prPush = cardPayload({ ...fixCard(status({ kind: "pr", key: "177", note: "let the test role read every row" }), { view: withPr, schedules: null }), kind: "update", thread: "Ops" } as never);
+    expect(prPush.body).toBe("Fixed · Ops. What broke: The checks on PR #177 were failing. What was done: Let the test role read every row. Cause: not recorded.");
+    // A workflow gone from the readings is named from its key, never "security-scan_1vqg1f0".
+    const scan = fixCard(status({ kind: "ci", key: "security-scan_1vqg1f0", note: PICKUP_NOTE, why: PICKUP_WHY }), none);
+    expect(scan.title).toBe("Security scan is green on main again");
+    expect(scan.ask).toBe("What broke: Security scan failed on main.\nFixed. No details were recorded.");
+    for (const card of [pr177, scan]) expect(`${card.title}\n${card.ask}`).not.toMatch(/opening a chat|looking into it|_1vqg1f0/);
+    // The push carries the same words after its tag; a tap opens the whole card.
+    const push = cardPayload({ ...scan, kind: "update", thread: "Ops" } as never);
+    expect([push.title, push.body]).toEqual(["Security scan is green on main again", "Fixed · Ops. What broke: Security scan failed on main. Fixed. No details were recorded."]);
+    // Every pick-up line is no account of what was done.
+    for (const note of [PICKUP_NOTE, QUEUE_FULL, CHAT_CLOSED, FIX_IT_NOTE, FIX_OPENING_NOTE]) {
+      expect(fixCard(status({ kind: "schedule", key: "nightly", note }), none).ask).toBe("What broke: Nightly kept failing.\nFixed. No details were recorded.");
+    }
+    // All three recorded.
+    expect(fixCard(status({ kind: "schedule", key: "nightly", note: "Re-ran the sweep with the new token", cause: "the token expired", prevent: "the token is renewed by Fly" }), none).ask).toBe(
+      "What broke: Nightly kept failing.\nWhat was done: Re-ran the sweep with the new token.\nCause: The token expired.\nSo it stops: The token is renewed by Fly.",
+    );
+    // A note but no cause: one line says the cause was not recorded.
+    expect(fixCard(status({ kind: "schedule", key: "nightly", note: "Re-ran it" }), none).ask).toBe("What broke: Nightly kept failing.\nWhat was done: Re-ran it.\nCause: not recorded.");
+    // Only what stops it: one line says the rest was not recorded, never two "not recorded" lines.
+    expect(fixCard(status({ kind: "schedule", key: "nightly", note: PICKUP_NOTE, prevent: "the token renews itself" }), none).ask).toBe(
+      "What broke: Nightly kept failing.\nFixed. What was done and why it broke were not recorded.\nSo it stops: The token renews itself.",
+    );
+    // Planned Coming work never broke: its card says it is done, by its PR, never a bare number, and asks no cause.
+    expect(fixCard(status({ kind: "coming", key: "other-repo/610", note: "Shipped the export packages" }), none)).toMatchObject({ title: "PR #610 is done", ask: "What was done: Shipped the export packages." });
+    expect(fixCard(status({ kind: "coming", key: "other-repo/610", note: PICKUP_NOTE }), none).ask).toBe("No details were recorded.");
+    // Planned work that ran late was set fixed with what held it up and what stops it: the card keeps both.
+    expect(fixCard(status({ kind: "coming", key: "other-repo/610", note: "Shipped the export packages", cause: "the asset build waited on a licence", prevent: "licences are bought before the build" }), none).ask).toBe(
+      "What was done: Shipped the export packages.\nCause: The asset build waited on a licence.\nSo it stops: Licences are bought before the build.",
+    );
+    // The push leads with what was done, so a phone's cut-off body still says it.
+    const told = cardPayload({ ...fixCard(status({ kind: "ci", key: "security-scan_1vqg1f0", note: "pinned the scanner's version", cause: "the scanner's new release broke its config" }), none), kind: "update", thread: "Ops" } as never);
+    expect(told.body).toMatch(/^Fixed · Ops\. What broke: Security scan failed on main\. What was done: Pinned the scanner's version\./);
+    // rivet.mjs writes FIX_OPENING_NOTE itself; the shared copy must be its words.
+    expect(readFileSync(new URL("../scripts/rivet.mjs", import.meta.url), "utf8")).toContain(`const FIX_OPENING_NOTE = ${JSON.stringify(FIX_OPENING_NOTE)};`);
+  });
+
+  it("reads a key as a name: no repo, no hash, words for dashes", () => {
+    expect(keyName("security-scan_1vqg1f0")).toBe("Security scan");
+    expect(keyName("other-repo/lint-api_0abc123")).toBe("Lint api");
+    expect(keyName("tasks-app")).toBe("Tasks app");
   });
 
   it("posts nothing for an automatic handler's record: its result is in the handlers' log", () => {
@@ -286,7 +350,15 @@ describe("Fix result", () => {
     full = false;
     ops.settleFixes();
     ops.settleFixes();
-    expect(cards).toEqual([{ id: expect.stringMatching(/^fix-app-tasks-app-[0-9a-f]{12}$/), title: "tasks-app back up: Machine restarted, health check OK", tag: "Fixed", chat: "fix-app-tasks-app" }]);
+    expect(cards).toEqual([
+      {
+        id: expect.stringMatching(/^fix-app-tasks-app-[0-9a-f]{12}$/),
+        title: "tasks-app is back up",
+        tag: "Fixed",
+        ask: "What broke: tasks-app was down.\nWhat was done: Machine restarted, health check OK.\nCause: not recorded.",
+        chat: "fix-app-tasks-app",
+      },
+    ]);
     expect(store.getOpsStatus("app", "tasks-app")).toMatchObject({ state: "fixed", by: "Rivet", since: SINCE });
     ops.close();
   });

@@ -29,6 +29,7 @@ import {
   type PullRequest,
   type TimelineResponse,
 } from "../../shared/ops.js";
+import { whatWasDone, withoutPickupNote } from "../../shared/pickup-lines.js";
 import { NO_REPO, isOwnerLogin } from "../../shared/repos.js";
 import { rankSearch, type SearchItem } from "../../shared/search.js";
 import type { Worker } from "../../shared/workers.js";
@@ -455,7 +456,7 @@ export function createOps(deps: OpsDeps) {
         posted.push(card.id);
         opsStore.put("fixResults", posted.slice(-MAX_FIX_RESULTS), at);
       }
-      if (green) deps.store.replaceOpsStatus({ ...status, state: "fixed", updatedAt: at.toISOString(), by: STORED_NAME, version: deps.store.nextOpsStatusVersion() }, status.version);
+      if (green) deps.store.replaceOpsStatus({ ...withoutPickupNote(status), state: "fixed", updatedAt: at.toISOString(), by: STORED_NAME, version: deps.store.nextOpsStatusVersion() }, status.version);
     }
     const after = [...seenRed];
     if (after.length !== before.length || after.some((failure, i) => failure !== before[i])) opsStore.put("fixSeenRed", after.slice(-MAX_FIX_RESULTS), at);
@@ -483,7 +484,7 @@ export function createOps(deps: OpsDeps) {
     const posted = opsStore.get("fixResults") ?? [];
     const seenRed = new Set(opsStore.get("fixSeenRed") ?? []);
     for (const { status, note } of stale) {
-      const cleared = { ...status, state: "fixed" as const, ...(note ? { note } : {}), updatedAt: at.toISOString(), by: STORED_NAME, version: deps.store.nextOpsStatusVersion() };
+      const cleared = { ...withoutPickupNote(status), state: "fixed" as const, ...(note ? { note } : {}), updatedAt: at.toISOString(), by: STORED_NAME, version: deps.store.nextOpsStatusVersion() };
       if (!deps.store.replaceOpsStatus(cleared, status.version)) continue;
       // A ci or schedule failure settleFixes saw red keeps its card: set fixed, settleFixes posts it (and retries one
       // the board refused) while the record is in its window and the item reads green.
@@ -816,8 +817,9 @@ export function createOps(deps: OpsDeps) {
     }
     for (const { item, episode, tries } of plan.keepsBreaking) {
       // The pick-up's own notes say nothing was tried.
-      const note = deps.store.getOpsStatus(item.kind, item.key)?.note;
-      const fix = note && ![PICKUP_NOTE, QUEUE_FULL, CHAT_CLOSED].includes(note) ? note : null;
+      const record = deps.store.getOpsStatus(item.kind, item.key);
+      // One line, as the Fixed card reads it.
+      const fix = record ? (whatWasDone(record)?.replace(/\s+/g, " ") ?? null) : null;
       const added = deps.addUpdate?.(keepsBreakingCard(item, episode, fix, tries));
       if (added?.status === 200 || added?.status === 409) state = { ...state, cards: [...state.cards, itemId(item)] };
       else if (added) logger.error(`[ops] keeps-breaking card for ${item.kind} ${item.key} refused: ${added.error ?? added.status}`);

@@ -319,10 +319,20 @@ export async function pass(d) {
 /**
  * The rivet CLI call that raises the reader's card: its title, ask and options go on stdin by `--args -`, never in the
  * command's arguments.
- * @param {{ id: string, title: string, ask: string, options: string[] }} card @param {string} [chat]
+ * @param {{ id: string, title: string, ask: string, options: string[], push?: string }} card @param {string} [chat]
  */
 export function cardAddCall(card, chat) {
-  const flags = ["--kind", "decision", "--title", card.title, "--ask", card.ask, ...card.options.flatMap((o) => ["--option", o]), ...(chat ? ["--chat", chat] : [])];
+  const flags = [
+    "--kind",
+    "decision",
+    "--title",
+    card.title,
+    "--ask",
+    card.ask,
+    ...card.options.flatMap((o) => ["--option", o]),
+    ...(card.push ? ["--push", card.push] : []),
+    ...(chat ? ["--chat", chat] : []),
+  ];
   return { args: ["card", "add", card.id, "--args", "-"], input: JSON.stringify(flags) };
 }
 

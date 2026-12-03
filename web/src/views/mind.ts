@@ -41,6 +41,7 @@ const WIDE = 760;
 const SEARCH_WAIT_MS = 250;
 const VIEW_KEY = "rivet.mind.view";
 const EMPTY_NOTE = "Nothing here yet. Set RIVET_MIND_MEMORY_DIR, RIVET_MIND_NOTES_DIR or RIVET_MIND_DECISIONS_DIR on your Mac, then run scripts/install-mind.sh.";
+const HOSTED_EMPTY_NOTE = "Nothing here yet. Your agent's notes and decisions show up here as it works.";
 
 function savedView(): View {
   try {
@@ -149,7 +150,7 @@ function paint(): void {
     }
     // A map not sent yet is no numbers read: a failed refresh says so plainly, never "the last numbers read".
     const empty = { ...reading, has: mindData.loaded && !mindData.error };
-    root.replaceChildren(h("div", { class: "mind mind-empty" }, readingFrame(empty, () => [h("p", { class: "mind-note" }, EMPTY_NOTE)])));
+    root.replaceChildren(h("div", { class: "mind mind-empty" }, readingFrame(empty, () => [h("p", { class: "mind-note" }, hostedPage() ? HOSTED_EMPTY_NOTE : EMPTY_NOTE)])));
     return;
   }
   if (page?.graph !== graph) {

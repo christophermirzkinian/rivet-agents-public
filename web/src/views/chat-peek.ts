@@ -10,6 +10,7 @@ import type { PullRequest } from "../../../src/shared/ops.js";
 import { askDoneLine, FROM_WORDS, heldCards, ticketCards, ticketFinished, ticketOutcome, ticketPlan, ticketProblem, ticketProgress, type PrTicket, type TicketRecord, type TicketSources } from "../../../src/shared/ticket.js";
 import { chatName } from "../../../src/shared/names.js";
 import type { OpsStatus } from "../../../src/shared/ops-status.js";
+import { isPickupLine, plainName, whatWasDone } from "../../../src/shared/pickup-lines.js";
 import type { ScreenItem } from "../../../src/shared/screen-view.js";
 import { when } from "../../../src/shared/when.js";
 import type { Worker } from "../../../src/shared/workers.js";
@@ -182,12 +183,13 @@ function askView(ask: Ask, facts: PeekFacts): HTMLElement {
 
 /** A fix chat's ops record in the Description: what holds it up, then what it is about, its state and when it is due. */
 function recordView(record: OpsStatus, repo: string | undefined): HTMLElement {
-  const writeup = record.cause ?? record.note ?? record.why;
+  // Never a pick-up's line ("… is opening a chat on it") or a raw key ("security-scan_1vqg1f0").
+  const writeup = record.cause ?? whatWasDone(record) ?? (isPickupLine(record.why) ? undefined : record.why);
   return h(
     "div",
     { class: "peek-ask" },
     writeup ? h("p", { class: "peek-writeup" }, writeup) : null,
-    h("p", { class: "peek-from" }, [`Red: ${record.kind}`, record.key, STATE_LABEL[record.state], record.eta ? `due ${record.eta}` : null].filter(Boolean).join(" · ")),
+    h("p", { class: "peek-from" }, [`Red: ${record.kind}`, plainName(record.kind, record.key), STATE_LABEL[record.state], record.eta ? `due ${record.eta}` : null].filter(Boolean).join(" · ")),
     h(
       "p",
       { class: "peek-sources" },

@@ -489,10 +489,11 @@ describe("asks", () => {
       server.app.store.addAsk({ ...base, id: "a-20", words: "Backlog fix", source: "backlog:example-org/example-repo#41", issue: 41, stage: "building", timeline: [{ at, stage: "building" }] });
       server.app.store.addAsk({ ...base, id: "a-21", words: "Fix ci ci_1", who: "rivet", source: "pickup:ci/ci_1", stage: "building", timeline: [{ at, stage: "building" }] });
       syncIssueCloses(server.app.store, [{ repo: "example-org/example-repo", closed: [{ number: 41, closedAt: at, reason: "completed" }] }], clock.now(), done);
-      settlePickupAsks(server.app.store, [{ kind: "ci", key: "ci_1", state: "fixed" } as OpsStatus], clock.now(), done);
+      settlePickupAsks(server.app.store, [{ kind: "ci", key: "ci_1", state: "fixed", note: "pinned the flaky test", cause: "a test raced the clock" } as OpsStatus], clock.now(), done);
+      // A fixed pick-up's card says what its record says was done and why, as its Fixed card does.
       expect(added.map((card) => [card.id, card.title, card.ask])).toEqual([
         ["ask-a-20-done", "Done: Backlog fix", "Asked: Backlog fix\nDone: Issue #41 closed"],
-        ["ask-a-21-done", "Done: Fix ci ci_1", "Asked: Fix ci ci_1"],
+        ["ask-a-21-done", "Done: Fix ci ci_1", "Asked: Fix ci ci_1\nDone:\n- What was done: Pinned the flaky test.\n- Cause: A test raced the clock."],
       ]);
     });
 

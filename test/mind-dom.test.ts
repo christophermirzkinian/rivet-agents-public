@@ -131,6 +131,19 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("the mind page on a hosted machine", () => {
+  afterEach(() => resetCloud());
+
+  it("tells an owner what fills it, never a Mac's setup", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => reply({ name: "Pip", setupDone: true, firstPlan: "claude" })));
+    await probeCloud();
+    answer(null);
+    await open();
+    expect(document.querySelector(".mind-note")?.textContent).toBe("Nothing here yet. Your agent's notes and decisions show up here as it works.");
+    expect(document.querySelector(".mind-stage")).toBeNull();
+  });
+});
+
 describe("the Rivet's mind page", () => {
   it("lists what is always loaded first, then the topics, opens a section to its memories and a row to its sheet", async () => {
     answer(GRAPH);

@@ -320,12 +320,13 @@ describe("Plan", () => {
     const at = "2026-10-20T02:00:00.000Z";
     const pr = (key: string, note: string) => ({ kind: "pr", key, state: "fixed", since: at, updatedAt: at, version: 1, note }) as OpsStatus;
     show(fixture(), [
-      pr(opsStatusKey("pr", "6777", REPO), "Rivet picked this up on its own and is opening a chat on it."),
+      pr(opsStatusKey("pr", "677", REPO), "Rivet picked this up on its own and is opening a chat on it."),
       pr(opsStatusKey("pr", "41", "example-org/other-repo"), "Rebased and merged"),
       { kind: "app", key: "paper-trail", state: "fixed", since: at, updatedAt: at, version: 1, note: "Paper Trail back up" } as OpsStatus,
     ]);
     expect(fixedToday().map((one) => one.text)).toEqual([
-      "#6777: Rivet picked this up on its own and is opening a chat on it",
+      // A pick-up's line is no account of what was done: the row says plainly that nothing was recorded.
+      "#677: A code change fixed, no details recorded",
       "#41: Rebased and merged",
       "Paper Trail back up",
     ]);

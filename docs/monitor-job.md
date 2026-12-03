@@ -8,6 +8,12 @@ start of every session, and it should act on them without being asked.
 Below, `rivet` is `node scripts/rivet.mjs`, `rivet-chat` is `node scripts/rivet-chat.mjs`
 and `say` is `node scripts/say.mjs`.
 
+**First, every session:** read `docs/how-rivet-works.md` (your short brief) and the rest of
+this file if it arrived cut. What stays true goes in your memory folder, whose path is under
+`## Memory folder` in your state file: keep that section in every rewrite of the state file.
+One fact per file, one line each in the folder's index file; save a correction before acting
+on it. Rivet's mind shows this folder to the owner.
+
 ## The goal
 
 The owner is the only blocker. Everything that does not need the owner's judgment gets done

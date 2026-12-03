@@ -259,7 +259,7 @@ describe("the mind setup on a hosted machine", () => {
   it("an older supervisor keeps today's words; one that can't be read can be asked again", async () => {
     mind = () => json({ error: "not-here" }, 404);
     await open();
-    expect(document.querySelector(".mind-note")!.textContent).toMatch(/^Pip hasn't sent its map yet/);
+    expect(document.querySelector(".mind-note")!.textContent).toBe("Nothing here yet. Your agent's notes and decisions show up here as it works.");
     unmount?.();
     endSession();
     mind = () => json({}, 500);
@@ -270,7 +270,7 @@ describe("the mind setup on a hosted machine", () => {
 
 it("the owner's own machine never asks for the questions", async () => {
   await open();
-  expect(document.querySelector(".mind-note")!.textContent).toMatch(/^Rivet hasn't sent its map yet/);
+  expect(document.querySelector(".mind-note")!.textContent).toBe("Nothing here yet. Set RIVET_MIND_MEMORY_DIR, RIVET_MIND_NOTES_DIR or RIVET_MIND_DECISIONS_DIR on your Mac, then run scripts/install-mind.sh.");
   expect(document.querySelector(".mind-setup")).toBeNull();
 });
 

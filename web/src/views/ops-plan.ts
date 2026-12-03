@@ -3,6 +3,7 @@ import type { PullRequest } from "../../../src/shared/ops.js";
 import type { OpsStatus } from "../../../src/shared/ops-status.js";
 import { recordOf, underWay } from "../../../src/shared/ops-owned.js";
 import { opsStatusKey, statusKeyRepo } from "../../../src/shared/ops-status-key.js";
+import { keyName, whatWasDone } from "../../../src/shared/pickup-lines.js";
 import { NO_REPO } from "../../../src/shared/repos.js";
 import { localDay, when } from "../../../src/shared/when.js";
 import { noTimeYet, slipped, slippedTwice } from "../../../src/shared/words.js";
@@ -110,6 +111,16 @@ function firstSentence(note: string | undefined): string | null {
   const line = note.split("\n")[0]!.trim();
   const end = line.search(/[.;](\s|$)/);
   return end > 0 ? line.slice(0, end) : line;
+}
+
+/** A fixed record's Done today words: what was done, else its cause, else that nothing was recorded. Never a pick-up's line. */
+function doneText(status: OpsStatus): string {
+  const done = firstSentence(whatWasDone(status) ?? undefined);
+  if (done) return done;
+  const cause = firstSentence(status.cause?.trim() || undefined);
+  // A red main by its workflow's name ("Security scan"), not every one as "Build checks".
+  const what = status.kind === "ci" ? keyName(status.key) : recordTitle(status);
+  return cause ? `${what} fixed; cause: ${cause}` : `${what} fixed, no details recorded`;
 }
 
 /**
@@ -249,7 +260,8 @@ export function planState(schedules: SchedulesResponse | null = null, now = Date
   const done = statuses
     .filter((status) => status.state === "fixed" && localDay(status.updatedAt) === today)
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-    .map((status) => ({ id: `${status.kind}/${status.key}`, at: status.updatedAt, text: prRef(status, plain(firstSentence(status.note) ?? recordTitle(status))) }));
+    // What was done, else the cause the chat gave, else the item saying plainly that nothing was recorded.
+    .map((status) => ({ id: `${status.kind}/${status.key}`, at: status.updatedAt, text: prRef(status, plain(doneText(status))) }));
   // Ops' own Next rows when the reading carries them, else the schedules' next runs.
   const served = (opsData.ops as { next?: unknown } | null)?.next;
   const upcoming = Array.isArray(served)

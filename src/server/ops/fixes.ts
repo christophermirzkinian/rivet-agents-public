@@ -15,6 +15,7 @@ import {
   type OpsResponse,
   type WorkflowRun,
 } from "../../shared/ops.js";
+import { fixedLines, keyName, plainName, plannedLines } from "../../shared/pickup-lines.js";
 import { isReaderRecord } from "../../shared/readers.js";
 import { newestFinished, type Schedule } from "../../shared/schedules.js";
 import { itemId, machineReds } from "./pickup.js";
@@ -162,29 +163,54 @@ export function backlogGreen(status: OpsStatus, readings: FixReadings): boolean 
   return status.kind === "pr" && !!view.github && after(view.github.at, status.since);
 }
 
-/** The card: "Billing back up: <the record's note>", in the fix chat's thread (or its PR's). */
-export function fixCard(status: OpsStatus, readings: FixReadings): { id: string; title: string; tag: string; chat?: string; pr?: number; repo?: string } {
+export { keyName };
+
+const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+/** What the fixing chat wrote, cut so the card's body stays well inside a board card's text. */
+const DONE_MAX = 1500;
+
+/**
+ * The card, in plain words for a phone: a title saying the item is back ("Nightly is back up"), and a body saying what
+ * broke, its cause, what was done and what stops it again, as the record has them. Never a pick-up's line ("… is
+ * opening a chat on it"), and never a raw key. In the fix chat's thread (or its PR's).
+ */
+export function fixCard(status: OpsStatus, readings: FixReadings): { id: string; title: string; tag: string; ask: string; chat?: string; pr?: number; repo?: string } {
   const foundPr = pr(status, readings);
-  const head =
-    status.kind === "app"
-      ? `${app(status, readings)?.name ?? status.key} back up`
-      : status.kind === "ci"
-        ? `${run(status, readings)?.workflow ?? status.key} green on main`
-        : status.kind === "pr"
-          ? `#${foundPr?.number ?? status.key} checks pass`
-          : status.kind === "schedule"
-            ? `${schedule(status, readings)?.name ?? status.key} passing again`
-            : status.kind === "machine" && readings.view.databases?.some((one) => opsStatusKey("machine", one.app) === status.key)
-              ? `${status.key} database fixed`
-              : `${status.kind} ${status.key} fixed`;
-  const note = status.note?.split("\n")[0]?.trim();
-  const full = note ? `${head}: ${note}` : head;
-  const title = full.length > MAX_TITLE ? `${full.slice(0, MAX_TITLE - 1)}…` : full;
   // A PR, red main or Coming item in another repo has that repo's short name before a "/" in its key (opsStatusKey), read here when
   // the item is no longer in the readings.
   const keyed = status.kind === "pr" || status.kind === "ci" || status.kind === "coming" ? statusKeyRepo(status.kind, status.key) : undefined;
   const bare = status.kind === "pr" ? status.key.slice(status.key.lastIndexOf("/") + 1) : "";
   const number = foundPr?.number ?? (/^\d+$/.test(bare) ? Number(bare) : status.pr);
+  const database = status.kind === "machine" && readings.view.databases?.some((one) => opsStatusKey("machine", one.app) === status.key);
+  let head: string;
+  // Null for planned Coming work, which never broke.
+  let broke: string | null;
+  if (status.kind === "app") {
+    const name = app(status, readings)?.name ?? keyName(status.key);
+    [head, broke] = [`${name} is back up`, `${name} was down.`];
+  } else if (status.kind === "ci") {
+    const name = run(status, readings)?.workflow ?? keyName(status.key);
+    [head, broke] = [`${name} is green on main again`, `${name} failed on main.`];
+  } else if (status.kind === "pr" && number !== undefined) {
+    // No PR title here: it would push what was done past the 140 characters a phone's push shows.
+    [head, broke] = [`PR #${number}'s checks pass`, `The checks on PR #${number} were failing.`];
+  } else if (status.kind === "schedule") {
+    const name = schedule(status, readings)?.name ?? keyName(status.key);
+    [head, broke] = [`${name} is passing again`, `${name} kept failing.`];
+  } else if (database) {
+    const name = keyName(status.key).replace(/\s+db$/i, "");
+    [head, broke] = [`The ${name} database is fixed`, `The ${name} database was in trouble.`];
+  } else if (status.kind === "coming") {
+    [head, broke] = [`${plainName("coming", status.key)} is done`, null];
+  } else {
+    const name = keyName(status.key);
+    [head, broke] = [`${name} is fixed`, `${name} was red.`];
+  }
+  const title = clip(head, MAX_TITLE);
+  // The words are as `rivet status set` checked them (note, cause and prevent). Planned work that ran late has a cause.
+  const planned = broke === null && !status.cause?.trim() && !status.prevent?.trim();
+  const lines = (planned ? plannedLines(status) : fixedLines(status)).map((line) => (line.startsWith("What was done: ") ? clip(line, DONE_MAX) : line));
+  const ask = [...(broke ? [`What broke: ${broke}`] : []), ...lines].join("\n");
   // Else the repo of the record's fix chat, so its card opens that repo's conversation.
   const repo = foundPr?.repo ?? run(status, readings)?.repo ?? (keyed === NO_REPO ? undefined : keyed) ?? status.repo;
   // Readable, with a hash of the whole key and failure so two long keys sharing a start never share a card.
@@ -194,6 +220,7 @@ export function fixCard(status: OpsStatus, readings: FixReadings): { id: string;
     id,
     title,
     tag: "Fixed",
+    ask,
     ...(status.chat ? { chat: status.chat } : {}),
     ...(number !== undefined ? { pr: number } : {}),
     ...(repo && repo !== NO_REPO ? { repo } : {}),

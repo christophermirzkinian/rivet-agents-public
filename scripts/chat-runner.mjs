@@ -27,8 +27,12 @@ const SOCKET_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // The tmux server keeps the environment it was started with, so it gets only these, never a secret.
 const TMUX_ENV = new Set(["PATH", "HOME", "TERM", "LANG", "TMPDIR", "TMUX_TMPDIR", "USER", "LOGNAME", "SHELL"]);
-// All a pane is given of the caller's environment.
-const PANE_ENV = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+// All a pane is given of the caller's environment. The hooks' hard-line mode and default branch go to every chat, so a
+// deny set in .env holds in each one.
+const PANE_ENV = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RIVET_HARD_LINES", "RIVET_DEFAULT_BRANCH"];
+// What only the main agent's own chat is given on top: its name, job and state file, so the session-start hook hands it
+// its job, and the server and repos its pass timer reads. No other chat gets these, so none is told it is the main agent.
+const MAIN_ENV = ["RIVET_MONITOR_CHAT", "RIVET_MONITOR_JOB", "RIVET_MONITOR_STATE", "RIVET_URL", "RIVET_REPOS", "RIVET_TIME_ZONE"];
 const LOCK_STALE_MS = 30_000;
 const SPEC_MAX_AGE_MS = 10 * 60_000;
 const CLOSE_WAIT_MS = 3_000;
@@ -325,6 +329,7 @@ function sweepSpecs(ctx) {
 function startPane(ctx, entry, launch) {
   const env = { LANG: "en_US.UTF-8" };
   for (const name of PANE_ENV) if (ctx.env[name] !== undefined) env[name] = ctx.env[name];
+  if (entry.name === monitorOf(ctx.env)) for (const name of MAIN_ENV) if (ctx.env[name] !== undefined) env[name] = ctx.env[name];
   // The chat's own name, which `rivet card add` takes for --chat when none is given, so an answer comes back to this
   // chat. The pane has no TMUX, so tmux cannot tell its agent the name.
   env.RIVET_CHAT_NAME = entry.name;

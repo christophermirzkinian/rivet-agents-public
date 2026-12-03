@@ -17,9 +17,10 @@ import * as shortTitles from "./short-titles.js";
 import * as summary from "./summary.js";
 import * as updates from "./updates.js";
 import * as usage from "./usage.js";
+import * as tickets from "./tickets.js";
 
 /** One module per area; each adds its routes in register(router). */
-const AREAS: { register(router: Router): void }[] = [ops, opsStatus, ownerHolds, command, asks, schedules, claims, morning, updates, home, mind, summary, answered, usage, shortTitles, settings, models, behaviours];
+const AREAS: { register(router: Router): void }[] = [ops, opsStatus, ownerHolds, command, asks, schedules, claims, morning, updates, home, mind, summary, answered, usage, shortTitles, settings, models, behaviours, tickets];
 
 export function registerRoutes(router: Router): void {
   for (const area of AREAS) area.register(router);

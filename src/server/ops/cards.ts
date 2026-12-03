@@ -6,6 +6,7 @@ import { cardBreaksQuiet, cardDownKey, cardId, cardKey, cardReason, CARD_REASON_
 import { opsStatusKey, statusKeyRepo } from "../../shared/ops-status-key.js";
 import type { OpsStatus } from "../../shared/ops-status.js";
 import type { OpsResponse } from "../../shared/ops.js";
+import { plainName, whatWasDone } from "../../shared/pickup-lines.js";
 import { holdsPr, type OwnerHold } from "../../shared/owner-holds.js";
 import { isReaderRecord } from "../../shared/readers.js";
 import { NO_REPO } from "../../shared/repos.js";
@@ -82,7 +83,8 @@ export function opsCardItems(
     const item: CardItem = {
       kind: status.kind,
       key: status.key,
-      title: app?.name ?? first(status.note) ?? `${status.kind} ${status.key}`,
+      // Never a pick-up's line or a raw key ("ci security-scan_1vqg1f0"): the chat's own note, else the item's plain name.
+      title: app?.name ?? first(whatWasDone(status) ?? undefined) ?? plainName(status.kind, status.key),
       text: status.note,
       startedAt: status.since,
       incident: status.since,

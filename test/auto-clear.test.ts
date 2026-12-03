@@ -180,7 +180,7 @@ describe("Stale Ops records clear themselves", () => {
   it("on the server: a job's record is set fixed by its first green run, with its Fix result card", () => {
     const dir = mkdtempSync(join(tmpdir(), "rivet-clear-"));
     const store = new Store(dir);
-    const cards: { id: string; title: string }[] = [];
+    const cards: { id: string; title: string; ask?: string }[] = [];
     let at = new Date("2026-10-24T06:00:00.000Z");
     const ops = createOps({
       dataDir: dir,
@@ -192,7 +192,7 @@ describe("Stale Ops records clear themselves", () => {
       now: () => at,
       logger: { error: () => {} },
       addUpdate: (card) => {
-        cards.push(card as { id: string; title: string });
+        cards.push(card as { id: string; title: string; ask?: string });
         return { status: 200 };
       },
     });
@@ -213,7 +213,7 @@ describe("Stale Ops records clear themselves", () => {
     ops.settleFixes();
     ops.clearStale();
     expect(store.getOpsStatus("schedule", key)).toMatchObject({ state: "fixed", note: "Fly machine restarted" });
-    expect(cards.map((card) => card.title)).toEqual(["Notes App up passing again: Fly machine restarted"]);
+    expect(cards.map((card) => [card.title, card.ask])).toEqual([["Notes App up is passing again", "What broke: Notes App up kept failing.\nWhat was done: Fly machine restarted.\nCause: not recorded."]]);
     jobs.close();
     ops.close();
   });
@@ -221,7 +221,7 @@ describe("Stale Ops records clear themselves", () => {
   it("on the server: a ci record the fix-result pass saw red is set fixed and still gets its card, retried when refused", () => {
     const dir = mkdtempSync(join(tmpdir(), "rivet-clear-"));
     const store = new Store(dir);
-    const cards: { id: string; title: string }[] = [];
+    const cards: { id: string; title: string; ask?: string }[] = [];
     let full = true;
     const ops = createOps({
       dataDir: dir,
@@ -234,7 +234,7 @@ describe("Stale Ops records clear themselves", () => {
       logger: { error: () => {} },
       addUpdate: (card) => {
         if (full) return { status: 507, error: "the board is full" };
-        cards.push(card as { id: string; title: string });
+        cards.push(card as { id: string; title: string; ask?: string });
         return { status: 200 };
       },
     });
@@ -253,7 +253,7 @@ describe("Stale Ops records clear themselves", () => {
     full = false;
     ops.settleFixes();
     ops.settleFixes();
-    expect(cards.map((card) => card.title)).toEqual(["CI green on main: flaky test pinned"]);
+    expect(cards.map((card) => [card.title, card.ask])).toEqual([["CI is green on main again", "What broke: CI failed on main.\nWhat was done: Flaky test pinned.\nCause: not recorded."]]);
     ops.close();
   });
 });

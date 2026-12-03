@@ -244,6 +244,10 @@ export async function wait(t) {
 }
 
 if (isMain(import.meta.url)) {
+  // The checkout's .env, as `rivet` loads it, so the timer watches the same tmux socket, server and repos. What is
+  // already set wins.
+  const envFile = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", ".env");
+  if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
   try {
     const t = timerContext();
     console.log(process.argv[2] === "--saved" ? save(t) : await wait(t));

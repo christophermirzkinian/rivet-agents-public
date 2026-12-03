@@ -87,6 +87,16 @@ test("a pane is given none of Copilot's own environment variables, and the runne
   assert.ok(list, "PANE_ENV is one list of names");
   const names = JSON.parse(list[1]);
   assert.ok(names.includes("PATH") && names.includes("HOME"));
+  assert.ok(names.includes("RIVET_HARD_LINES"), "a deny mode set for the hooks holds in every chat");
+  // Only the main agent's own chat gets its name: without it the session-start hook never hands it its job, and with it
+  // any other chat would be told it is the main agent.
+  const main = /^const MAIN_ENV = (\[[^\]]*\]);$/m.exec(text);
+  assert.ok(main, "MAIN_ENV is one list of names");
+  const mainNames = JSON.parse(main[1]);
+  for (const name of ["RIVET_MONITOR_CHAT", "RIVET_MONITOR_JOB", "RIVET_MONITOR_STATE", "RIVET_URL", "RIVET_REPOS"]) assert.ok(mainNames.includes(name), name);
+  assert.ok(!names.includes("RIVET_MONITOR_CHAT"), "a worker chat is never told the main agent's name");
+  assert.match(text, /if \(entry\.name === monitorOf\(ctx\.env\)\) for \(const name of MAIN_ENV\)/);
+  assert.deepEqual([...names, ...mainNames].filter((name) => /TOKEN|SECRET|KEY|PASS/.test(name)), [], "no credential reaches a pane");
   assert.deepEqual(names.filter((name) => /^COPILOT_|^GH_|^GITHUB_/.test(name)), []);
   for (const name of ["COPILOT_API_URL", "COPILOT_GITHUB_TOKEN", "COPILOT_DEBUG_GITHUB_API_URL", "COPILOT_AUTO_UPDATE"]) assert.ok(!text.includes(name), name);
   assert.deepEqual([...new Set(text.match(/[A-Z0-9_]*COPILOT_[A-Za-z0-9_]*/g) ?? [])], ["RIVET_COPILOT_ARGS"], "the one name with COPILOT_ in it is Rivet's own");

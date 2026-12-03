@@ -15,6 +15,7 @@ import { MAX_OPS_DISMISSALS, OPS_DISMISS_DAYS, opsDismissPutSchema, type OpsDism
 import { hasBearer, HttpError, json, readJson, requireBearer, requireSameOrigin } from "../httputil.js";
 import { parseRedacted, redactId } from "../redact.js";
 import type { Router } from "./router.js";
+import { isOpeningNote, isPickupLine } from "../../shared/pickup-lines.js";
 import { APP_NAME } from "../../shared/names.js";
 import { parkPickupAsk, reopenPickupAsk } from "../asks/made.js";
 
@@ -181,6 +182,10 @@ export function applied(status: OpsStatus, change: OpsStatusPut, at: string, ver
     if (change[field] === null) delete next[field];
     else if (change[field] !== undefined) next[field] = change[field];
   }
+  // A pick-up's note says a chat is opening, or the item is waited on: a write that gives no note of its own drops it once
+  // the record is fixed, and drops "opening a chat" once the chat has opened or closed, so it never reads as what was done.
+  const oldNote = next.note as string | undefined;
+  if (change.note === undefined && (change.state === "fixed" ? isPickupLine(oldNote) : change.state !== "investigating" && isOpeningNote(oldNote))) delete next.note;
   // A done-by over 10 minutes later than the one promised is a move, kept as an ask keeps its own. A restore (rivet fix
   // putting a record back) takes back the move the write it undoes made, and gives back the moves of a fixed record that
   // write cleared; it never takes away moves the record still holds. A restored done-by is the old promise, not a move.

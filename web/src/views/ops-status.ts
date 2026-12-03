@@ -20,6 +20,7 @@ import { prHref } from "./queue-cards.js";
 import { etaWords } from "./plan-time.js";
 import { maybeWhen, when } from "../../../src/shared/when.js";
 import { IN_HAND, noTimeYet, stageWord } from "../../../src/shared/words.js";
+import { fixedLines } from "../../../src/shared/pickup-lines.js";
 import { closeSheet, openSheet } from "./sheet.js";
 import { clearUndo, flash, showUndo } from "./toast.js";
 import { openChatSheet } from "./worker-sheet.js";
@@ -494,11 +495,16 @@ function statusDetail(item: FailedItem, status: OpsStatus | null, sheet: { retur
           "div",
           { class: `ops-status-note box t-${STATE_TONE[state]}` },
           h("h3", { class: "ops-status-label" }, "Latest"),
-          h(
-            "p",
-            { class: "ops-status-text" },
-            held ? `${held} has this PR's branch checked out.` : (status?.why ?? status?.note ?? (status ? "No note yet." : `No update yet: ${agentName()} is picking this up.`)),
-          ),
+          // A fixed record says what was done, never the pick-up's "looking into it" its why still holds.
+          ...(!held && status?.state === "fixed"
+            ? fixedLines(status).map((line) => h("p", { class: "ops-status-text" }, line))
+            : [
+                h(
+                  "p",
+                  { class: "ops-status-text" },
+                  held ? `${held} has this PR's branch checked out.` : (status?.why ?? status?.note ?? (status ? "No note yet." : `No update yet: ${agentName()} is picking this up.`)),
+                ),
+              ]),
         ),
     ...field("Failing since", started ? when(started) : "Not known"),
     ...(nobody

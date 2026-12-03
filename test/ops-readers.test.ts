@@ -403,7 +403,7 @@ describe("a reader that keeps going wrong", () => {
     const fixed = (ms: number) => {
       const record = store.getOpsStatus("schedule", KEY)!;
       expect(record.note).toBe(PICKUP_NOTE);
-      expect(writeOpsStatus(store, "schedule", KEY, { state: "backlog", note: FIX, by: "monitor" }, record.version, iso(ms)).code).toBe(200);
+      expect(writeOpsStatus(store, "schedule", KEY, { state: "backlog", note: FIX.replace(" GitHub", "\nGitHub"), by: "monitor" }, record.version, iso(ms)).code).toBe(200);
     };
     const mine = () => sends.filter((sent) => sent.key === KEY);
     return { ops, sends, cards, tick, fixed, mine, dataDir, store };
@@ -426,7 +426,7 @@ describe("a reader that keeps going wrong", () => {
     expect(cards).toHaveLength(1);
     expect(cards[0]).toMatchObject({ title: "GitHub reading is still red" });
     expect(cards[0]!.ask).toBe(
-      `Rivet has tried to start on this 3 times in 24 hours and it is still red. Auto pick-up is off for it. Now: reader empty: no runs and no PRs. Last fix tried: ${FIX}`,
+      `Rivet has tried to start on this 3 times in 24 hours and it is still red. Auto pick-up is off for it. Now: reader empty: no runs and no PRs. Last fix tried: ${FIX}`, // a note over two lines reads as one
     );
     ops.close();
   });

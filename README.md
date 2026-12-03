@@ -3,6 +3,11 @@
 Run your own Claude Code and Codex chats from your phone. Your agents raise cards; you tap an answer on the
 phone and it lands in the right chat on your Mac within seconds.
 
+> **Already installed? Pull, then paste [`SETUP-PROMPT.md`](SETUP-PROMPT.md)** into `claude` in this folder. It
+> switches on the main agent (one chat that coordinates all the others), wires up memory and Rivet's mind, and checks
+> the whole engine. [`docs/how-rivet-works.md`](docs/how-rivet-works.md) is the main agent's brief, and
+> [`docs/setup-checklist.md`](docs/setup-checklist.md) is a 5-minute check. New install: do the steps below first.
+
 - **Chat:** talk to any of your chats from the phone. A message with no Reply starts a new chat; a Reply
   continues the one it answers. Attach photos, or dictate with the phone's own mic.
 - **Cards:** your agents post cards (a question, options, a picture, a video or a document). You answer on the
@@ -137,8 +142,11 @@ another target. The bridge calls only the services you list. See `home-automatio
 **Rivet's mind.** Set any of `RIVET_MIND_MEMORY_DIR`, `RIVET_MIND_NOTES_DIR` and `RIVET_MIND_DECISIONS_DIR`, then run
 `scripts/install-mind.sh`. With none set, the map is empty and shows a setup note.
 
-**Monitor.** Set `RIVET_MONITOR_CHAT` to the folder name of the chat that should run it. The session-start hook hands
-it `docs/monitor-job.md` and its state file. Point `RIVET_MONITOR_JOB` at your own copy to change the job.
+**Monitor.** Set `RIVET_MONITOR_CHAT` to the folder name of the chat that should run it: your Rivet clone's folder
+name, with the chat run in that folder. Start it with `.env` loaded, so it learns its name:
+`node --env-file=.env scripts/rivet-chat.mjs new <name> --cwd "$PWD"`. The session-start hook hands it
+`docs/monitor-job.md` and its state file. Point `RIVET_MONITOR_JOB` at your own copy to change the job.
+[`SETUP-PROMPT.md`](SETUP-PROMPT.md) does all of this for you.
 
 **Report-back.** With `RIVET_MONITOR_CHAT` set, the main agent keeps `node scripts/pass-timer.mjs` running in the
 background. It exits when a pass is worth doing (a chat reported, went idle or shows a prompt, the board or a PR in

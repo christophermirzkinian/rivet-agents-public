@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
 
-import type { LogsResponse } from "../src/shared/command.js";
+import { PICKUP_WHY, type LogsResponse } from "../src/shared/command.js";
+import { PICKUP_NOTE } from "../src/shared/pickup-lines.js";
 import { logFeed } from "../src/shared/log-feed.js";
 import { screenView } from "../src/shared/screen-view.js";
 import type { Worker } from "../src/shared/workers.js";
@@ -599,8 +600,23 @@ describe("the ticket's Description: every ask, record or PR the row is about", (
     await settle();
     await settle();
     expect(description().querySelector(".peek-writeup")!.textContent).toBe("the volume filled");
-    expect(description().querySelector(".peek-from")!.textContent).toBe("Red: disk · data · In hand · due by 3:30pm");
+    expect(description().querySelector(".peek-from")!.textContent).toBe("Red: disk · Data · In hand · due by 3:30pm");
     expect(ticket().textContent).not.toContain("No ask is linked");
+    // A picked-up record with nothing written yet: no pick-up line ("… is opening a chat on it"), no raw key.
+    closeSheet();
+    statuses.mockResolvedValue({ statuses: [{ ...record, kind: "ci", key: "security-scan_1vqg1f0", cause: undefined, note: PICKUP_NOTE, why: PICKUP_WHY, eta: undefined }] } as never);
+    reads = [logs([])];
+    openChatPeek(fix, () => facts({ worker: fix, prs: [] }));
+    await settle();
+    await settle();
+    expect(description().querySelector(".peek-writeup")).toBeNull();
+    expect(description().querySelector(".peek-from")!.textContent).toBe("Red: ci · Security scan on main · In hand");
+    closeSheet();
+    statuses.mockResolvedValue({ statuses: [record] } as never);
+    reads = [logs([])];
+    openChatPeek(fix, () => facts({ worker: fix, prs: [] }));
+    await settle();
+    await settle();
     const open = description().querySelector<HTMLButtonElement>('button[data-use="desks.chat.open-ops"]')!;
     expect(open.textContent).toBe("Open in Ops ›");
     open.click();

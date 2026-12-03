@@ -126,6 +126,10 @@ export async function main(argv = process.argv.slice(2), { ctx = runner.context(
 }
 
 if (isMain(import.meta.url)) {
+  // The checkout's .env, as `rivet` loads it, so a chat opened here (by you or by the main agent) gets the same tmux
+  // socket, agent args and plans as one the bridge starts. What is already set wins.
+  const envFile = new URL("../.env", import.meta.url);
+  if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
   try {
     process.exitCode = await main();
   } catch (error) {
