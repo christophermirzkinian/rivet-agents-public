@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { bodyBudgetRefusal, takeBody, type BodyBudgetBound } from "./bodyBudget.js";
 import { sha256 } from "./config.js";
+import { flyClientIp } from "./flyClientIp.js";
 
 export class HttpError extends Error {
   constructor(
@@ -104,14 +105,59 @@ export function requireBearer(request: IncomingMessage, digest: Buffer | null): 
   const header = request.headers.authorization ?? "";
   const [scheme, value] = header.split(" ");
   if (scheme !== "Bearer" || !value || !timingSafeEqual(sha256(value), digest)) {
+    if (bearerFailureOverLimit(clientIp(request))) throw new HttpError(429, "too many failed attempts");
     throw new HttpError(401, "unauthorized");
   }
 }
 
+/**
+ * Refused bearer checks one address may make in a window. Past it the rest are
+ * answered 429 and one line is logged; a request with the right token is never
+ * counted or refused, so the Mac's bridge keeps working beside a script with a
+ * stale token. Set far above anything a configured caller produces: it never fails.
+ */
+export const BEARER_FAILS_PER_IP = 30;
+export const BEARER_FAIL_WINDOW_MS = 15 * 60_000;
+const BEARER_FAIL_ADDRESSES = 10_000;
+const bearerFails = new Map<string, { start: number; count: number }>();
+
+function bearerFailureOverLimit(ip: string): boolean {
+  const now = Date.now();
+  let window = bearerFails.get(ip);
+  if (!window || now - window.start >= BEARER_FAIL_WINDOW_MS) {
+    for (const [address, seen] of bearerFails) {
+      if (now - seen.start >= BEARER_FAIL_WINDOW_MS) bearerFails.delete(address);
+    }
+    // Insertion order is oldest window first, so a full map drops the address nearest its reset.
+    while (bearerFails.size >= BEARER_FAIL_ADDRESSES) bearerFails.delete(bearerFails.keys().next().value as string);
+    window = { start: now, count: 0 };
+    bearerFails.set(ip, window);
+  }
+  window.count += 1;
+  if (window.count === BEARER_FAILS_PER_IP + 1) {
+    console.warn(JSON.stringify({ event: "bearer_auth_fail_limit", ip, failures: BEARER_FAILS_PER_IP, windowMs: BEARER_FAIL_WINDOW_MS }));
+  }
+  return window.count > BEARER_FAILS_PER_IP;
+}
+
+/** Test-only: forgets every counted failure. */
+export function __resetBearerFailsForTest(): void {
+  bearerFails.clear();
+}
+
+/**
+ * Whether the request carries the right bearer token. A route that takes the
+ * token or a session asks this first, so an offered token that is wrong is a
+ * failed check like requireBearer's, counted the same way (429 past the limit);
+ * a request offering no bearer token at all is the session path and counts nothing.
+ */
 export function hasBearer(request: IncomingMessage, digest: Buffer | null): boolean {
   if (!digest) return false;
   const [scheme, value] = (request.headers.authorization ?? "").split(" ");
-  return scheme === "Bearer" && !!value && timingSafeEqual(sha256(value), digest);
+  if (scheme !== "Bearer" || !value) return false;
+  if (timingSafeEqual(sha256(value), digest)) return true;
+  if (bearerFailureOverLimit(clientIp(request))) throw new HttpError(429, "too many failed attempts");
+  return false;
 }
 
 export function requireSameOrigin(request: IncomingMessage, origin: string): void {
@@ -134,7 +180,5 @@ export function readCookie(request: IncomingMessage, name: string): string | nul
 }
 
 export function clientIp(request: IncomingMessage): string {
-  const fly = request.headers["fly-client-ip"];
-  if (typeof fly === "string" && fly) return fly;
-  return request.socket.remoteAddress ?? "unknown";
+  return flyClientIp(request) || "unknown";
 }

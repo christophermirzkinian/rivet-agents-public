@@ -1,0 +1,23 @@
+[
+  { "name": "edge proxy peer: the header is believed", "peer": "172.16.0.0", "header": "203.0.113.7", "expect": "203.0.113.7" },
+  { "name": "edge proxy peer, IPv6 header", "peer": "172.16.0.0", "header": "2001:db8::7", "expect": "2001:db8::7" },
+  { "name": "edge proxy peer, header padded", "peer": "172.16.0.0", "header": " 203.0.113.8 ", "expect": "203.0.113.8" },
+  { "name": "edge proxy peer, repeated header: the first value", "peer": "172.16.0.0", "header": ["203.0.113.9", "198.51.100.1"], "expect": "203.0.113.9" },
+  { "name": "edge proxy peer, header is not an address", "peer": "172.16.0.0", "header": "not-an-ip", "expect": "172.16.0.0" },
+  { "name": "edge proxy peer, header is a list", "peer": "172.16.0.0", "header": "203.0.113.7, 198.51.100.1", "expect": "172.16.0.0" },
+  { "name": "edge proxy peer, no header", "peer": "172.16.0.0", "expect": "172.16.0.0" },
+  { "name": "loopback IPv4: the header is believed", "peer": "127.0.0.1", "header": "203.0.113.10", "expect": "203.0.113.10" },
+  { "name": "loopback IPv6: the header is believed", "peer": "::1", "header": "203.0.113.11", "expect": "203.0.113.11" },
+  { "name": "loopback, no header", "peer": "127.0.0.1", "expect": "127.0.0.1" },
+  { "name": "IPv4-mapped loopback is read as IPv4", "peer": "::ffff:127.0.0.1", "header": "203.0.113.12", "expect": "203.0.113.12" },
+  { "name": "IPv4-mapped edge proxy peer is read as IPv4", "peer": "::FFFF:172.16.0.0", "header": "203.0.113.13", "expect": "203.0.113.13" },
+  { "name": "IPv4-mapped public peer: the header is a claim", "peer": "::ffff:198.51.100.20", "header": "203.0.113.14", "expect": "198.51.100.20" },
+  { "name": "6PN caller: keyed on its Machine, header ignored", "peer": "fdaa:0:0:0:0:abcd:1234:2", "header": "203.0.113.15", "expect": "fdaa:0:0:0:0:abcd:1234:0" },
+  { "name": "6PN caller, rotated source and rotated header: the same Machine", "peer": "fdaa:0:0:0:0:abcd:1234:ffff", "header": "203.0.113.99", "expect": "fdaa:0:0:0:0:abcd:1234:0" },
+  { "name": "6PN caller, compressed form", "peer": "fdaa::1234:2", "header": "203.0.113.16", "expect": "fdaa:0:0:0:0:0:1234:0" },
+  { "name": "public peer: a spoofed header is ignored", "peer": "198.51.100.20", "header": "203.0.113.17", "expect": "198.51.100.20" },
+  { "name": "public IPv6 peer: a spoofed header is ignored", "peer": "2001:db8::20", "header": "203.0.113.18", "expect": "2001:db8::20" },
+  { "name": "link-local peer outside 172.16.0.0/12", "peer": "169.254.169.254", "header": "203.0.113.19", "expect": "169.254.169.254" },
+  { "name": "IPv4-mapped link-local peer outside 172.16.0.0/12", "peer": "::ffff:169.254.169.254", "header": "203.0.113.20", "expect": "169.254.169.254" },
+  { "name": "no peer address", "header": "203.0.113.21", "expect": "" }
+]

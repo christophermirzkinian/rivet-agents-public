@@ -365,6 +365,39 @@ export function flyRead(previous: Readonly<Record<string, string>>, fly: Pick<Fl
 
 const oldestTime = (a: string | null | undefined, b: string) => (a && Date.parse(a) < Date.parse(b) ? a : b);
 
+/** When the server last had a good read of each entry (a repo) a source's pass failed for, and the pass's own server time. */
+export interface FailedReads {
+  at: string;
+  failed: Record<string, string>;
+}
+
+/**
+ * The server's last good read of each repo failing at a GitHub source, server time, as flyRead is for Fly. The bridge names
+ * only its failed entries, so one first seen failing is dated by the snapshot's kept data (`source.at`): the bridge
+ * skips some sources on most passes, so the server's previous pass need not have read it, and a server outage leaves that
+ * pass long behind the bridge's good reads. With nothing kept (`source.at` null after a bridge restart) or a kept time
+ * ahead of now, it read good at the server's previous pass (`previous.at`), else now. One still failing keeps its stored
+ * time, never moved by later kept data (in the Mac's clock, which may run ahead), and one read good again drops out. The
+ * bridge's cache of kept data empties on every bridge restart; this does not, so one failed fetch after a restart never
+ * reads as never ran, and an entry that keeps failing still ages from its last good read.
+ */
+export function failedReads(previous: FailedReads | null | undefined, source: SourceState | null | undefined, at: string): FailedReads {
+  const kept = source?.at && Date.parse(source.at) <= Date.parse(at) ? source.at : null;
+  const firstSeen = kept ?? previous?.at ?? at;
+  // Built as entries, so an entry named like an Object member (`__proto__`) is kept as its own key.
+  const failed = Object.fromEntries((source?.failed ?? []).map((entry) => [entry, previous && Object.hasOwn(previous.failed, entry) ? previous.failed[entry]! : firstSeen]));
+  return { at, failed };
+}
+
+/**
+ * A pass's times for its reader: its own, and each failed entry's last good read on the server (`read`, failedReads). An
+ * entry the server has none for (a snapshot stored before it kept them) falls back to the snapshot's kept data, then the pass.
+ */
+export function failedPassTimes(at: string, source: SourceState | null | undefined, read: FailedReads | null | undefined): string[] {
+  if (!source?.failed.length) return [at];
+  return [at, ...source.failed.map((entry) => (read && Object.hasOwn(read.failed, entry) ? read.failed[entry]! : (source.at ?? at)))];
+}
+
 /** A listed database as Ops reads it. */
 export interface DatabaseStatus {
   app: string;

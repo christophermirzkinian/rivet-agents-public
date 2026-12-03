@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { StoredBacklog } from "../../shared/backlog.js";
 import type { Behaviour, BehaviourValue } from "../../shared/behaviours.js";
 import { scheduleOwnedItem } from "../../shared/ops-owned.js";
-import { limitUnread, MAC_STALE_MS, sourceAt, type ClaudeUsageSnapshot, type FlySnapshot, type GithubSnapshot, type OpsResponse } from "../../shared/ops.js";
+import { failedPassTimes, limitUnread, MAC_STALE_MS, type ClaudeUsageSnapshot, type FailedReads, type FlySnapshot, type GithubSnapshot, type GithubSource, type OpsResponse } from "../../shared/ops.js";
 import { AHEAD_MS, DEFAULT_READER_FIX_CAP, minutesWords, readerBehaviourId, readerKey, READERS, READERS_FIX_ID, type ReaderSpec } from "../../shared/readers.js";
 import type { Schedule, SchedulesResponse } from "../../shared/schedules.js";
 import { ALL_BEHAVIOURS, BehavioursStore, OWNER } from "../behaviours.js";
@@ -76,11 +76,16 @@ export function haikuReading(schedule: Schedule | undefined, failing: boolean, f
 /** Every GitHub part the reader covers, the runners and queue included. */
 const GITHUB_SOURCES = ["prs", "runs", "merged", "runners", "queue"] as const;
 
-export function githubReading(github: GithubSnapshot | null | undefined, now: Date): ReaderReading | null {
+/**
+ * A source with failed repos is as old as the oldest of the pass's own time and their last good reads on the server
+ * (`read`, githubRead), as the Fly reader is: one repo's failed first fetch after a bridge restart, with nothing kept for it,
+ * so never reads the whole reader as never ran, and a repo that keeps failing still goes stale.
+ */
+export function githubReading(github: GithubSnapshot | null | undefined, now: Date, read: Partial<Record<GithubSource, FailedReads>> = {}): ReaderReading | null {
   if (!github) return null;
-  const times = GITHUB_SOURCES.map((source) => sourceAt(github, source));
-  const at = oldest(times);
+  const times = GITHUB_SOURCES.flatMap((source) => failedPassTimes(github.at, github.sources?.[source], read[source]));
   if (times.some((time) => ahead(time, now.getTime()))) return { at: null, wrong: AHEAD };
+  const at = oldest(times);
   const queue = github.queue;
   if (queue && [queue.queuedRuns, queue.runningRuns, queue.queuedJobs].some((count) => count < 0)) return { at, wrong: "a negative count" };
   return { at, ...(!github.runs.length && !github.prs.length ? { empty: "no runs and no PRs" } : {}) };
@@ -247,7 +252,7 @@ export function createReaders(deps: { dataDir: string; opsStore: OpsStore; sched
     const reading = (spec: ReaderSpec): ReaderReading | null => {
       switch (spec.id) {
         case "github":
-          return githubReading(deps.opsStore.get("github"), now);
+          return githubReading(deps.opsStore.get("github"), now, deps.opsStore.get("githubRead") ?? {});
         case "fly":
           return flyReading(deps.opsStore.get("fly"), now, deps.opsStore.get("flyRead") ?? {});
         case "backlog":

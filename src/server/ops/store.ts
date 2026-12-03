@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 
 import type { StoredBacklog } from "../../shared/backlog.js";
-import type { Briefing, ClaudeUsageSnapshot, ClosedPr, FlySnapshot, GithubSnapshot, Health, MacSnapshot, MergedPr } from "../../shared/ops.js";
+import type { Briefing, ClaudeUsageSnapshot, ClosedPr, FailedReads, FlySnapshot, GithubSnapshot, GithubSource, Health, MacSnapshot, MergedPr } from "../../shared/ops.js";
 import type { CardBook } from "../../shared/ops-cards.js";
 import type { HomeSnapshot } from "../../shared/home.js";
 import type { OwnedItem } from "../../shared/ops-owned.js";
@@ -119,6 +119,8 @@ interface Snapshots {
   databaseTrouble: Record<string, string>;
   /** When the server last had a good read of each listed Fly app (flyRead, server time): the Fly reader ages from it. */
   flyRead: Record<string, string>;
+  /** The server's last good read of each repo failing at each GitHub source (failedReads): the GitHub reader ages from it. */
+  githubRead: Partial<Record<GithubSource, FailedReads>>;
   /** The bridge's last reading of each repo's open issues, for a project's backlog sheet. */
   backlog: StoredBacklog;
   /** The bridge's own time on the newest backlog reading that finished asks: only a later one finishes more. */

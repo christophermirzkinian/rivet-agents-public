@@ -24,7 +24,7 @@ import { writeOpsStatus } from "../src/server/routes/ops-status.js";
 import { SchedulesStore } from "../src/server/schedules.js";
 import { Store } from "../src/server/store.js";
 import type { StoredBacklog } from "../src/shared/backlog.js";
-import { flyRead, type ClaudeLimit, type ClaudeUsageSnapshot, type FlySnapshot, type GithubSnapshot, type MacSnapshot, type OpsResponse } from "../src/shared/ops.js";
+import { failedReads, flyRead, type ClaudeLimit, type ClaudeUsageSnapshot, type FailedReads, type FlySnapshot, type GithubSnapshot, type GithubSource, type MacSnapshot, type OpsResponse } from "../src/shared/ops.js";
 import { readerBehaviourId, READERS, READERS_FIX_ID, type ReaderSpec } from "../src/shared/readers.js";
 import { NO_REPO } from "../src/shared/repos.js";
 import type { BridgeSchedule, Schedule } from "../src/shared/schedules.js";
@@ -124,10 +124,56 @@ describe("a bridge reader", () => {
   it("GitHub: a pass whose fetches failed is as old as the data it kept, not the pass, for every part it covers", () => {
     expect(redOf("github", githubReading(github(-MIN, { sources: sources({}) }), NOW))).toBeNull();
     expect(redOf("github", githubReading(github(-MIN, { sources: sources({ runs: source(["example-repo"], -2 * HOUR) }) }), NOW))).toBe("reader stale: no good reading for 2 h (wanted within 15 min)");
-    expect(redOf("github", githubReading(github(-MIN, { sources: sources({ runs: source(["example-repo"], null) }) }), NOW))).toBe("reader stale: never ran");
+    // A snapshot stored before githubRead, nothing kept for the failed repo: the pass's own time, as for Fly.
+    expect(redOf("github", githubReading(github(-MIN, { sources: sources({ runs: source(["example-repo"], null) }) }), NOW))).toBeNull();
     // The runners and queue fetches failing while PRs and runs still come in.
     expect(redOf("github", githubReading(github(-MIN, { sources: sources({ runners: source(["example-repo"], -2 * HOUR) }) }), NOW))).toBe("reader stale: no good reading for 2 h (wanted within 15 min)");
     expect(redOf("github", githubReading(github(-MIN, { sources: sources({ queue: source(["example-repo"], -HOUR) }) }), NOW))).toBe("reader stale: no good reading for 1 h (wanted within 15 min)");
+  });
+
+  it("GitHub: a failed repo ages from its last good read on the server, which a bridge restart does not reset", () => {
+    const STALE = "reader stale: no good reading for 2 h (wanted within 15 min)";
+    type Read = Partial<Record<GithubSource, FailedReads>>;
+    // Passes as the server stores them (putGithub): each source folds into githubRead at the server's time.
+    const pass = (read: Read, ms: number, parts: Parameters<typeof sources>[0]) => {
+      const snapshot = github(ms, { sources: sources(parts) });
+      const next = Object.fromEntries(Object.entries(snapshot.sources!).map(([name, state]) => [name, failedReads(read[name as GithubSource], state, iso(ms))])) as Read;
+      return { snapshot, read: next };
+    };
+    // Every repo read, then the bridge restarted and its first pass failed one repo's runs with nothing kept (the bridge's
+    // own `at` is null): minutes old, never "never ran".
+    const before = pass({}, -10 * MIN, {});
+    const restarted = pass(before.read, -MIN, { runs: source(["example-repo"], null) });
+    expect(restarted.read.runs).toEqual({ at: iso(-MIN), failed: { "example-repo": iso(-10 * MIN) } });
+    expect(redOf("github", githubReading(restarted.snapshot, NOW, restarted.read))).toBeNull();
+    // A repo that keeps failing keeps its last good read, across a restart that empties the bridge's kept data.
+    const good = pass({}, -2 * HOUR, {});
+    const failing = pass(good.read, -HOUR, { prs: source(["example-repo"], -2 * HOUR) });
+    const wiped = pass(failing.read, -MIN, { prs: source(["example-repo"], null) });
+    expect(redOf("github", githubReading(wiped.snapshot, NOW, wiped.read))).toBe(STALE);
+    // First seen failing with no pass before: the kept data, else now; one read good again drops out.
+    expect(failedReads(null, source(["example-repo"], -2 * HOUR), iso(-MIN))).toEqual({ at: iso(-MIN), failed: { "example-repo": iso(-2 * HOUR) } });
+    expect(failedReads(null, source(["example-repo"], null), iso(-MIN))).toEqual({ at: iso(-MIN), failed: { "example-repo": iso(-MIN) } });
+    expect(failedReads(wiped.read.prs, source([], -MIN), iso(-MIN))).toEqual({ at: iso(-MIN), failed: {} });
+    // A slow source the bridge skips on most passes (merged, every 10th): first seen failing, it is dated by the bridge's
+    // kept data, not the server's previous pass, which never read it.
+    const skipped = pass(pass({}, -2 * HOUR, {}).read, -2 * MIN, {});
+    expect(pass(skipped.read, -MIN, { merged: source(["example-repo"], -2 * HOUR) }).read.merged!.failed).toEqual({ "example-repo": iso(-2 * HOUR) });
+    // A server outage: the bridge read the repo a minute ago, so the server's pass from 2 h back does not date it.
+    const outage = pass(pass({}, -2 * HOUR, {}).read, -MIN, { prs: source(["example-repo"], -MIN) });
+    expect(redOf("github", githubReading(outage.snapshot, NOW, outage.read))).toBeNull();
+    // Already failing at -2 h: newer kept data never moves the stored time, since it is in the Mac's clock, which may run
+    // ahead (a false fresh); a server outage at worst reads stale.
+    expect(failedReads(wiped.read.prs, source(["example-repo"], -5 * MIN), iso(-MIN)).failed).toEqual({ "example-repo": iso(-2 * HOUR) });
+    // A kept time ahead of now (a Mac clock ahead) is not stored: the server's previous pass dates it.
+    expect(failedReads({ at: iso(-2 * MIN), failed: {} }, source(["example-repo"], HOUR), iso(-MIN)).failed).toEqual({ "example-repo": iso(-2 * MIN) });
+    // A repo named like an Object member is only its own entry, and is kept.
+    expect(failedReads({ at: iso(-2 * HOUR), failed: {} }, source(["constructor"], null), iso(-MIN)).failed).toEqual({ constructor: iso(-2 * HOUR) });
+    const proto = failedReads({ at: iso(-2 * HOUR), failed: {} }, source(["__proto__"], null), iso(-MIN));
+    expect(Object.hasOwn(proto.failed, "__proto__")).toBe(true);
+    expect(failedReads(JSON.parse(JSON.stringify(proto)) as FailedReads, source(["__proto__"], null), iso(0)).failed["__proto__"]).toBe(iso(-2 * HOUR));
+    // The pass's own time counts: a Mac clock 2 h behind reads 2 h old with a failed repo as without one.
+    expect(redOf("github", githubReading(github(-2 * HOUR, { sources: sources({ merged: source(["example-repo"], null) }) }), NOW, { merged: { at: iso(-2 * HOUR), failed: { "example-repo": iso(-MIN) } } }))).toBe(STALE);
   });
 
   it("GitHub, Fly and Backlog: a kept part's time ahead of now is a wrong clock, never fresh", () => {
@@ -182,6 +228,9 @@ describe("a bridge reader", () => {
     expect(flyRead({ gone: iso(-HOUR) }, { ...fly(-MIN, ["rivet"]), source: { failed: [], at: null } }, iso(-MIN))).toEqual({ rivet: iso(-MIN) });
     // A pass listing nothing (the checks failed to load) keeps every last good read.
     expect(flyRead(later.read, { ...fly(-MIN, []), source: { failed: [], at: null } }, iso(-MIN))).toEqual(later.read);
+    // A stored failing time is never moved by the bridge's kept data, which is in the Mac's clock (it may run ahead).
+    expect(pass(later.read, -MIN, ["rivet"], [SANDBOX], iso(-5 * MIN)).read[SANDBOX]).toBe(iso(-3 * HOUR));
+    expect(pass(later.read, -MIN, ["rivet"], [SANDBOX], iso(HOUR)).read[SANDBOX]).toBe(iso(-3 * HOUR));
     // An app named like an Object member is still only its own entry.
     const proto = pass({}, -3 * HOUR, ["rivet"], ["constructor"], null);
     expect(proto.read).toEqual({ rivet: iso(-3 * HOUR), constructor: iso(-3 * HOUR) });

@@ -340,6 +340,9 @@ function changesSentence(reply) {
   return ` This CHANGES the owner's earlier answer to this card (${was}, reply ${earlier.replyId}${earlier.via ? `, ${CODE_ANSWER}` : ""}): act on this one instead of that one.`;
 }
 
+/** A card's title as the chat is given it. @param {string} _itemId @param {string} title */
+export const chatTitle = (_itemId, title) => title;
+
 /** The selected option's scope, before notes that may need truncation. @param {Reply} reply */
 function choiceDetailSentence(reply) {
   return reply.item.choiceDetail === undefined ? "" : ` Chosen option detail when answered (board data): "${field(reply.item.choiceDetail, 2000)}".`;

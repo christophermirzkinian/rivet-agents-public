@@ -13,6 +13,7 @@ import type { OpsStatus, OpsStatusKind, OpsStatusPut } from "../../shared/ops-st
 import {
   brokenOnMain,
   databaseTrouble,
+  failedReads,
   flyRead,
   GITHUB_STALE_MS,
   gradeAccounts,
@@ -24,6 +25,7 @@ import {
   type ClaudeUsageSnapshot,
   type FlySnapshot,
   type GithubSnapshot,
+  type GithubSource,
   type MacSnapshot,
   type OpsResponse,
   type PullRequest,
@@ -293,6 +295,9 @@ export function createOps(deps: OpsDeps) {
       if (settled) deps.store.putBoard(settled.board, stored.version);
     }
     opsStore.put("github", { ...snapshot, merged: null, closed: null }, at);
+    // Server time, as flyRead is: a bridge restart, which empties its kept data, neither re-dates a failing repo nor reads as never ran.
+    const read = opsStore.get("githubRead") ?? {};
+    opsStore.put("githubRead", Object.fromEntries(Object.entries(snapshot.sources ?? {}).map(([source, state]) => [source, failedReads(read[source as GithubSource], state, at.toISOString())])), at);
     syncAskStages(deps.store, deps.workers?.() ?? [], stageReadings(deps.store, opsStore.get("github"), opsStore.get("merged"), at), at);
     // Only fresh runner data counts: when GitHub failed the bridge resends its last reading.
     if (snapshot.runners && !snapshot.sources?.runners.failed.length) {
