@@ -80,7 +80,7 @@ async function load(more: boolean): Promise<void> {
       signedOut("Your session ended. Sign in again.");
       return;
     }
-    error = describe(failure);
+    error = describe(failure, "Try again.");
   } finally {
     if (mine === ticket) loading = false;
   }
@@ -122,7 +122,7 @@ export function clockLabel(iso: string): string {
 function render(): void {
   if (!root) return;
   const body: HTMLElement[] = [];
-  if (error) body.push(h("p", { class: "media-tab-note", attrs: { role: "alert" } }, `Could not load Media: ${error}`));
+  if (error) body.push(h("p", { class: "media-tab-note", attrs: { role: "alert" } }, `Could not load Media. ${error}`));
   if (!loaded && !error) body.push(h("p", { class: "media-tab-note" }, "Loading…"));
   else if (loaded && items.length === 0) body.push(h("p", { class: "media-tab-note" }, "No photos or videos yet."));
   let day = "";

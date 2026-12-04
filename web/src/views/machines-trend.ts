@@ -4,7 +4,7 @@ import { MACHINE_HISTORY_MS, type MachineHistoryResponse, type MachineMetric } f
 import type { OpsResponse } from "../../../src/shared/ops.js";
 import { clock, dayClock, dayDate, hourLabel, weekday } from "../../../src/shared/when.js";
 import * as api from "../api.js";
-import { h, type Child } from "../dom.js";
+import { describe, h, type Child } from "../dom.js";
 import { onSessionReset } from "../session.js";
 import { infoTip } from "./info-tip.js";
 
@@ -102,7 +102,7 @@ export function mergeHistory(answer: MachineHistoryResponse, at = Date.now()): v
   // Checked before anything is kept: an answer of another shape is a failed load, never a clock of NaN that breaks Ops.
   const now = Date.parse(answer?.now);
   if (!Number.isFinite(now) || !Array.isArray(answer.machines) || !answer.machines.every((m) => Array.isArray(m?.t) && typeof m.values === "object" && m.values !== null))
-    throw new Error("the answer was not readings");
+    throw new Error("Couldn't load the readings.");
   trend.skew = now - at;
   for (const series of answer.machines) {
     const machine = trend.machines.get(series.id) ?? { id: series.id, name: series.name, points: [] };
@@ -144,7 +144,7 @@ function load(at: string | null): void {
       trend.failed = null;
     })
     .catch((error: unknown) => {
-      trend.failed = error instanceof Error ? error.message : "Couldn't load the readings.";
+      trend.failed = describe(error, "Couldn't load the readings.");
     })
     .finally(() => {
       trend.loading = false;

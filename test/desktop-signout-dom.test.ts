@@ -73,6 +73,43 @@ describe("Sign out desktop apps", () => {
     unmount();
   });
 
+  it("stays offered when the read of how this window signed in fails, so a desktop app can still be signed out", async () => {
+    me = { error: "unavailable" };
+    meStatus = 503;
+    revoke = () => json({ ended: 0 });
+    const { named, unmount } = await mountSettings();
+    named("Sign out desktop apps")!.click();
+    named("Sign them out")!.click();
+    await flush();
+    expect(posts).toEqual(["/api/auth/device-sessions/revoke"]);
+    expect(document.body.textContent).toContain("No desktop app was signed in.");
+    unmount();
+  });
+
+  it("lets no slow older read undo a newer answer that no desktop app is signed in", async () => {
+    me = { signedIn: true, deviceSession: true, deviceSessions: 1 };
+    const first = await mountSettings();
+    first.unmount();
+    // The next open's read hangs, then fails after the sign-out's own read has landed.
+    let failSlow!: () => void;
+    const real = vi.mocked(fetch).getMockImplementation()!;
+    let reads = 0;
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      if (String(input) === "/api/me" && reads++ === 0) return new Promise((_, no) => (failSlow = () => no(new TypeError("network"))));
+      return real(input, init);
+    });
+    me = { signedIn: true };
+    const { named, unmount } = await mountSettings();
+    named("Sign out desktop apps")!.click();
+    named("Sign them out")!.click();
+    await flush();
+    expect(named("Sign out desktop apps")).toBeNull();
+    failSlow();
+    await flush();
+    expect(named("Sign out desktop apps")).toBeNull();
+    unmount();
+  });
+
   it("offers no Add a device in a window a code alone signed in, and says where one is added", async () => {
     me = { signedIn: true, deviceSession: true, deviceSessions: 1, via: "device-code" };
     const { root, named, unmount } = await mountSettings();
@@ -92,7 +129,7 @@ describe("Sign out desktop apps", () => {
     expect(posts).toEqual(["/api/auth/device-code"]);
     expect(named("Add a device")).toBeNull();
     expect(root.querySelector(".device")!.textContent).toContain("Add a device from a phone or computer signed in with a passkey.");
-    expect(document.body.textContent).not.toContain("sign in with a passkey to add a device");
+    expect(document.body.textContent).not.toMatch(/sign in with a passkey to add a device/i);
     unmount();
   });
 

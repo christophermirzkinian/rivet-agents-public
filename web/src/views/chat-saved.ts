@@ -1,11 +1,13 @@
 import "./chat-saved.css";
 
 import { quoteText, type ChatMessage, type SavedLine } from "../../../src/shared/command.js";
-import { RIVET_NAME } from "../../../src/shared/names.js";
+import { RIVET_NAME, hisOwnWords } from "../../../src/shared/names.js";
 import { maybeWhen } from "../../../src/shared/when.js";
 import { ApiError } from "../api.js";
 import * as cmd from "../command-api.js";
 import { button, describe, h, linkify, svg } from "../dom.js";
+import { TYPED } from "../rivet-words.js";
+import { answerNodes } from "./chat.js";
 import { closeSheet, openSheet } from "./sheet.js";
 import { flash } from "./toast.js";
 
@@ -17,6 +19,13 @@ const CROSS =
   '<svg viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>';
 
 export const SAVED_EMPTY = "Nothing saved yet. Tap Save on a message to keep it here.";
+
+/** A saved line's words as its bubble shows them: his own as he typed them, a card answer of his split as answerNodes. */
+function savedText(line: SavedLine, words: string): HTMLElement {
+  if (line.from === "owner" && line.card && line.text.trim()) return h("p", { class: "chat-saved-text" }, ...answerNodes(line.cardTitle, line.text));
+  const typed = line.from === "owner" && line.text.trim() !== "" && hisOwnWords(line);
+  return h("p", { class: "chat-saved-text", attrs: typed ? { [TYPED]: "" } : {} }, ...linkify(words));
+}
 
 export interface ChatSaved {
   /** The head's bookmark button, which opens the list. */
@@ -155,7 +164,7 @@ export function chatSaved(opts: {
       "article",
       { class: "chat-saved-item", attrs: { "data-id": line.id } },
       h("p", { class: "chat-saved-who" }, `${line.from === "owner" ? "You" : RIVET_NAME}${said ? ` · ${said}` : ""}`),
-      words ? h("p", { class: "chat-saved-text" }, ...linkify(words)) : null,
+      words ? savedText(line, words) : null,
       h(
         "div",
         { class: "chat-saved-tools" },

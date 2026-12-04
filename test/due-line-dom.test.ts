@@ -2,8 +2,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Ask } from "../src/shared/asks.js";
+import { fallbackTitle } from "../src/shared/short-titles.js";
 import { when } from "../src/shared/when.js";
-import { askLine, DONE_MAX, DONE_MIN, doneAsks, dueLine, dueTitle, dueWords } from "../web/src/views/due-line.js";
+import { askLine, DONE_MAX, DONE_MIN, doneAsks, dueLine, dueTitle, dueTyped, dueWords } from "../web/src/views/due-line.js";
+import { TYPED_LABEL } from "../web/src/rivet-words.js";
 import { chatLabel, CHUNK_GAP_MS, startsChunk } from "../web/src/views/chat.js";
 
 const NOW = Date.parse("2026-11-19T07:00:00.000Z");
@@ -61,6 +63,16 @@ describe("Chat's due line", () => {
   it("cuts long words to a short title", () => {
     expect(dueTitle(ask("a-1", "Make the checkout results row thirty percent taller on the phone"))).toMatch(/…$/);
     expect(dueTitle(ask("a-1", "Words"), "Its conversation")).toBe("Its conversation");
+  });
+
+  it("marks the title typed only when it is your typed ask's words, or your conversation's title", () => {
+    // The app's list serves every ask a short title: until Haiku names it, the fallback of its words.
+    expect(dueTyped(ask("a-1", "Ask Rivet to check", { wordsTyped: true, short: fallbackTitle("Ask Rivet to check") }))).toBe(true);
+    expect(dueTyped(ask("a-1", "Ask Rivet to check", { wordsTyped: true }))).toBe(true);
+    expect(dueTyped(ask("a-1", "Ask Rivet to check", { short: fallbackTitle("Ask Rivet to check") }))).toBe(false);
+    expect(dueTyped(ask("a-1", "Ask Rivet to check", { wordsTyped: true, short: "Rivet check" }))).toBe(false);
+    expect(dueTyped(ask("a-1", "Ask Rivet to check", { wordsTyped: true }), { title: "Its conversation" })).toBe(false);
+    expect(dueTyped(ask("a-1", "Ask Rivet to check"), { title: "Rivet talk", typed: true })).toBe(true);
   });
 
   it("goes to the line the ask was asked in, else the line it answered", () => {
@@ -122,6 +134,23 @@ describe("Chat's due button, a plain clock in the head", () => {
     expect(due.el.classList.contains("late")).toBe(true);
     expect(due.el.textContent).toBe("");
     expect(due.el.getAttribute("aria-label")).toBe(`Late ${when(dueAt)} · Pipeline month. Show what is done and due`);
+  });
+
+  it("marks its label your words only while its title is yours: your typed ask, or your conversation's title", async () => {
+    serve([ask("a-1", "Ask Rivet to check", { wordsTyped: true, short: fallbackTitle("Ask Rivet to check"), dueAt: soon(20) })]);
+    const due = dueLine(() => {});
+    await settle();
+    expect(due.el.hasAttribute(TYPED_LABEL)).toBe(true);
+    expect(due.el.getAttribute("aria-label")).toMatch(/Ask Rivet to check/);
+    serve([ask("a-1", "Ask Rivet to check", { short: fallbackTitle("Ask Rivet to check"), dueAt: soon(20) })]);
+    due.refresh();
+    await settle();
+    expect(due.el.hasAttribute(TYPED_LABEL)).toBe(false);
+    serve([ask("a-1", "Ask Rivet to check", { dueAt: soon(20) })]);
+    const named = dueLine(() => {}, () => ({ title: "Rivet talk", typed: true }));
+    await settle();
+    expect(named.el.hasAttribute(TYPED_LABEL)).toBe(true);
+    expect(named.el.getAttribute("aria-label")).toMatch(/Rivet talk/);
   });
 });
 

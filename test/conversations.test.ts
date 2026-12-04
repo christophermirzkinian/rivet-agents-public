@@ -512,8 +512,8 @@ describe("conversation routes", () => {
     expect(rows.find((row) => row.id === plain)).not.toHaveProperty("ask");
     const page = (await (await send("GET", "/api/chat", undefined, browser(cookie))).json()) as ChatPage;
     expect(page.labels).toEqual({
-      [asked]: { title: (await open(asked)).conversation.title, ask: "a-glow" },
-      [plain]: { title: (await open(plain)).conversation.title },
+      [asked]: { title: (await open(asked)).conversation.title, titleTyped: true, ask: "a-glow" },
+      [plain]: { title: (await open(plain)).conversation.title, titleTyped: true },
       [UPDATES_ID]: { title: "Updates", updates: true },
     });
   });

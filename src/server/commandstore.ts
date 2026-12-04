@@ -46,6 +46,7 @@ import type { UploadedFile } from "../shared/uploads.js";
 import type { MediaItemType, MediaSource } from "../shared/media.js";
 import { searchNeedles } from "../shared/names.js";
 import { NO_REPO } from "../shared/board.js";
+import { titleTyped } from "./threads.js";
 import { APP_ONLY_PROJECTS, MAX_THREAD_STEPS, MAX_THREAD_TITLE, textMentions, threadTitle, type Mentions, type PrRef, type StepKind, type ThreadPatch, type ThreadProject, type ThreadStatus } from "../shared/threads.js";
 
 // See store.ts: node:sqlite goes through createRequire under vitest.
@@ -435,7 +436,14 @@ function toMessage(row: Row): ChatMessage {
   // An app-only project Rivet filed it in outlasts your Move.
   const project = typeof row.thread_rivet_project === "string" && APP_ONLY_PROJECTS.has(row.thread_rivet_project as ThreadProject) ? row.thread_rivet_project : row.thread_project;
   if (typeof project === "string") message.project = project;
-  if (typeof row.quote_text === "string") message.quote = { from: row.quote_from as ChatQuote["from"], text: row.quote_text };
+  if (typeof row.quote_text === "string") {
+    message.quote = {
+      from: row.quote_from as ChatQuote["from"],
+      text: row.quote_text,
+      ...(Number(row.quote_typed) === 1 ? { typed: true as const } : {}),
+      ...(typeof row.quote_card === "string" ? { card: row.quote_card } : {}),
+    };
+  }
   // Your message shares its id with the chat action, whose request holds the images and files.
   if (typeof row.request === "string") {
     const request = JSON.parse(row.request) as ActionRequest;
@@ -503,8 +511,9 @@ const CARD_TITLE = `CASE WHEN m.sender = 'owner' AND m.media IS NOT NULL AND jso
 /** A chat message with its window's status and request, its thread's project and, for a card answer, its card's title. */
 const MESSAGE_SELECT = `SELECT m.*, a.status, a.request, a.batch_id, t.project AS thread_project, t.rivet_project AS thread_rivet_project,
   w.batch_first_at AS window_first, w.batch_last_at AS window_last, w.batch_quiet_ms AS window_quiet, json_extract(w.request, '$.fixIt') AS window_fix,
-  ${CARD_TITLE} AS card_title FROM chat_messages m
-  LEFT JOIN audit a ON a.id = m.id LEFT JOIN audit w ON w.id = a.batch_id LEFT JOIN chat_threads t ON t.root_id = m.thread_id`;
+  ${CARD_TITLE} AS card_title, json_extract(qa.request, '$.typed') AS quote_typed, json_extract(q.media, '$.card') AS quote_card FROM chat_messages m
+  LEFT JOIN audit a ON a.id = m.id LEFT JOIN audit w ON w.id = a.batch_id LEFT JOIN chat_threads t ON t.root_id = m.thread_id
+  LEFT JOIN chat_messages q ON q.id = m.reply_to LEFT JOIN audit qa ON qa.id = m.reply_to AND qa.kind = 'chat'`;
 
 /** One thread as the list sees it: its first and newest messages, and what Rivet set on it. */
 export interface ThreadRow {
@@ -513,6 +522,10 @@ export interface ThreadRow {
   lastSeq: number;
   rootFrom: ChatMessage["from"];
   rootText: string;
+  /** The first line was typed in a message box (ChatMessage.typed). */
+  rootTyped: boolean;
+  /** The card the first line answers (ChatMessage.card), or null. */
+  rootCard: string | null;
   rootReplyTo: string | null;
   rootImages: number;
   rootFiles: number;
@@ -745,7 +758,10 @@ export class CommandStore {
       }
       this.db.exec("COMMIT");
       const requests = rows.map(requestOf);
-      const { replyTo, quote } = requests[0]!;
+      const { replyTo, quote: stored } = requests[0]!;
+      // The stored quote is sender and words only; the strip it goes back to shows the quoted line's own marks.
+      const quoted = replyTo && stored ? this.getChatMessage(replyTo) : null;
+      const quote = stored && quoted ? { ...stored, ...(quoted.typed ? { typed: true as const } : {}), ...(quoted.card ? { card: quoted.card } : {}) } : stored;
       return { outcome: "cancelled", back: {
         ...(replyTo ? { replyTo, ...(quote ? { quote } : {}) } : {}),
         ids,
@@ -1343,6 +1359,7 @@ export class CommandStore {
       .prepare(
         `SELECT g.thread_id, g.n, g.last_seq, g.last_owner_at,
                 r.sender AS root_from, SUBSTR(r.text, 1, ?) AS root_text, r.reply_to AS root_reply_to,
+                json_extract(ra.request, '$.typed') AS root_typed, json_extract(r.media, '$.card') AS root_card,
                 COALESCE(json_array_length(ra.request, '$.images'), json_array_length(r.media, '$.images'), CASE WHEN json_type(ra.request, '$.image') IS NULL THEN 0 ELSE 1 END) AS root_images,
                 COALESCE(json_array_length(ra.request, '$.files'), json_array_length(r.media, '$.files'), 0) AS root_files,
                 COALESCE(json_array_length(l.media, '$.files'), 0) AS last_files,
@@ -1371,6 +1388,8 @@ export class CommandStore {
         lastSeq: Number(row.last_seq),
         rootFrom: row.root_from as ChatMessage["from"],
         rootText: row.root_text as string,
+        rootTyped: Number(row.root_typed) === 1,
+        rootCard: typeof row.root_card === "string" ? row.root_card : null,
         rootReplyTo: (row.root_reply_to as string | null) ?? null,
         rootImages: Number(row.root_images ?? 0),
         rootFiles: Number(row.root_files ?? 0),
@@ -1709,13 +1728,24 @@ export class CommandStore {
 
   /** What your app shows as a conversation's name: your rename, else Rivet's title, else the titler's, else its first line. */
   conversationTitle(id: string): string | null {
+    return this.conversationName(id)?.title ?? null;
+  }
+
+  /** conversationTitle, and whether it is your own words (titleTyped). */
+  conversationName(id: string): { title: string; typed: boolean } | null {
     const row = this.db
       .prepare(
-        `SELECT m.text, t.owner_title, t.title, t.ai_title FROM chat_messages m LEFT JOIN chat_threads t ON t.root_id = m.id WHERE m.id = ?`,
+        `SELECT m.sender, m.text, t.owner_title, t.title, t.ai_title, json_extract(a.request, '$.typed') AS typed, json_extract(m.media, '$.card') AS card
+           FROM chat_messages m LEFT JOIN chat_threads t ON t.root_id = m.id LEFT JOIN audit a ON a.id = m.id WHERE m.id = ?`,
       )
       .get(id) as Row | undefined;
     if (!row) return null;
-    return ((row.owner_title ?? row.title ?? row.ai_title) as string | null) ?? threadTitle(row.text as string);
+    const titles = { ownerTitle: (row.owner_title as string | null) ?? null, title: (row.title as string | null) ?? null, aiTitle: (row.ai_title as string | null) ?? null };
+    const root = { rootFrom: row.sender as ChatMessage["from"], rootText: row.text as string, rootTyped: Number(row.typed) === 1, rootCard: typeof row.card === "string" ? row.card : null };
+    return {
+      title: (titles.ownerTitle ?? titles.title ?? titles.aiTitle) ?? threadTitle(row.text as string),
+      typed: titleTyped({ ...titles, ...root }),
+    };
   }
 
   /**
@@ -1907,8 +1937,11 @@ export class CommandStore {
     return true;
   }
 
-  /** What a reply to `id` shows of it; null for an id that is no chat message. */
-  quoteOf(id: string): ChatQuote | null {
+  /**
+   * What a reply to `id` stores and sends of it: its sender and words only, the shape the bridge takes (validateCommand).
+   * The quoted line's typed and card marks are read back with the reply (MESSAGE_SELECT), never stored or sent.
+   */
+  quoteOf(id: string): Pick<ChatQuote, "from" | "text"> | null {
     const message = this.getChatMessage(id);
     return message ? { from: message.from, text: quoteText(message) } : null;
   }
@@ -1993,7 +2026,7 @@ export class CommandStore {
   }
 
   /** Case-insensitive substring search over both sides of the chat, newest first, with each one's conversation; a seed heading is no message. */
-  searchChat(query: string, limit: number): { id: string; from: ChatMessage["from"]; text: string; at: string; thread: string }[] {
+  searchChat(query: string, limit: number): { id: string; from: ChatMessage["from"]; text: string; typed?: true; card?: string; at: string; thread: string }[] {
     const needle = query.trim();
     if (!needle) return [];
     // Stored text keeps the old name; "Rivet Ops" finds a "Rivet Ops" title (names.ts searchNeedles).
@@ -2001,15 +2034,24 @@ export class CommandStore {
     return (
       this.db
         .prepare(
-          `SELECT id, sender, text, at, COALESCE(thread_id, id) AS thread FROM chat_messages
-            WHERE (text LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') AND id NOT IN (${SEED_IDS.map(() => "?").join(", ")}) ORDER BY seq DESC LIMIT ?`,
+          `SELECT m.id, m.sender, m.text, m.at, COALESCE(m.thread_id, m.id) AS thread, json_extract(a.request, '$.typed') AS typed, json_extract(m.media, '$.card') AS card
+             FROM chat_messages m LEFT JOIN audit a ON a.id = m.id
+            WHERE (m.text LIKE ? ESCAPE '\\' OR m.text LIKE ? ESCAPE '\\') AND m.id NOT IN (${SEED_IDS.map(() => "?").join(", ")}) ORDER BY m.seq DESC LIMIT ?`,
         )
         .all(pattern, old, ...SEED_IDS, limit) as Row[]
-    ).map((row) => ({ id: row.id as string, from: row.sender as ChatMessage["from"], text: row.text as string, at: row.at as string, thread: row.thread as string }));
+    ).map((row) => ({
+      id: row.id as string,
+      from: row.sender as ChatMessage["from"],
+      text: row.text as string,
+      ...(Number(row.typed) === 1 ? { typed: true as const } : {}),
+      ...(typeof row.card === "string" ? { card: row.card } : {}),
+      at: row.at as string,
+      thread: row.thread as string,
+    }));
   }
 
   /** Conversations whose title (your, else Rivet's, else the titler's) has `query` in it, case-insensitive, newest first. */
-  searchTitles(query: string, limit: number): { id: string; title: string; at: string }[] {
+  searchTitles(query: string, limit: number): { id: string; title: string; typed: boolean; at: string }[] {
     const needle = query.trim();
     if (!needle) return [];
     // Stored text keeps the old name; "Rivet Ops" finds a "Rivet Ops" title (names.ts searchNeedles).
@@ -2017,12 +2059,12 @@ export class CommandStore {
     return (
       this.db
         .prepare(
-          `SELECT t.root_id AS id, COALESCE(t.owner_title, t.title, t.ai_title) AS title, MAX(m.at) AS at FROM chat_threads t
+          `SELECT t.root_id AS id, COALESCE(t.owner_title, t.title, t.ai_title) AS title, t.owner_title IS NOT NULL AS typed, MAX(m.at) AS at FROM chat_threads t
              JOIN chat_messages m ON COALESCE(m.thread_id, m.id) = t.root_id
             WHERE (COALESCE(t.owner_title, t.title, t.ai_title) LIKE ? ESCAPE '\\' OR COALESCE(t.owner_title, t.title, t.ai_title) LIKE ? ESCAPE '\\') GROUP BY t.root_id ORDER BY MAX(m.seq) DESC LIMIT ?`,
         )
         .all(pattern, old, limit) as Row[]
-    ).map((row) => ({ id: row.id as string, title: row.title as string, at: row.at as string }));
+    ).map((row) => ({ id: row.id as string, title: row.title as string, typed: Number(row.typed) === 1, at: row.at as string }));
   }
 
   putMedia(sha: string, type: MediaType | FileType, size: number, now: number): void {

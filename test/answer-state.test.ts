@@ -24,6 +24,7 @@ describe("answerState", () => {
     expect(answerState({ ...base, delivery: { target: "chat", chat: "zoo" } } as Reply).text).toBe("Reached zoo");
     expect(answerState({ ...base, delivery: { target: "rivet" } } as Reply)).toEqual({ text: "Reached Rivet", tone: "ok" });
     expect(answerState({ ...base, error: "tmux pane gone" })).toEqual({ text: "Not delivered yet: tmux pane gone", tone: "warn" });
+    expect(answerState({ ...base, error: "SQLITE_BUSY: database is locked" })).toEqual({ text: "Not delivered yet", tone: "warn" });
     expect(answerState({ ...base, error: "x".repeat(200) }).text).toHaveLength("Not delivered yet: ".length + 60);
     expect(answerState(base)).toEqual({ text: "Waiting for the Mac", tone: "wait" });
     expect(answerState(base, true).tone).toBe("wait");

@@ -2200,6 +2200,26 @@ describe("worker sheet", () => {
     }
   });
 
+  it("a message-in line is a bridge template, not your typed words alone: it reads Rivet like the worker's own words", async () => {
+    const { showRivetWords } = await import("../web/src/rivet-words.js");
+    const lines = ["> Tell Rivet it's done", "⏺ Rivet knows."];
+    const times = ["2026-10-26T06:52:00.000Z", "2026-10-26T06:53:00.000Z"];
+    const logs = vi.spyOn(cmd, "getLogsIfChanged").mockResolvedValue({ logs: { repo: worker.repo, chat: worker.chat, lines, times, updatedAt: null, leaseUntil: null, feed: logFeed(lines, times) }, etag: null });
+    const subscribe = vi.spyOn(cmd, "subscribeLogs").mockResolvedValue({ leaseUntil: "later" });
+    const stop = showRivetWords(document.body);
+    try {
+      openWorkerSheet(worker);
+      await settle();
+      await settle();
+      expect([...document.querySelectorAll(".cmd-log .cmd-feed-text")].map((text) => text.textContent)).toEqual(["Rivet knows.", "Tell Rivet it's done"]);
+    } finally {
+      stop();
+      closeWorkerSheet();
+      logs.mockRestore();
+      subscribe.mockRestore();
+    }
+  });
+
   it("a second tap on Send while the first is in flight sends nothing", async () => {
     openWorkerSheet(worker);
     document.querySelector<HTMLTextAreaElement>(".cmd-text")!.value = "run the tests";

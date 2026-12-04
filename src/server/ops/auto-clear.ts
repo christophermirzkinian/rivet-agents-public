@@ -1,8 +1,9 @@
 import { KNOWN_REPOS, NO_REPO } from "../../shared/repos.js";
 import { opsStatusKey } from "../../shared/ops-status-key.js";
 import type { OpsStatus } from "../../shared/ops-status.js";
-import { isOneOff, isRed, latestMainRuns, partialCi, type ClosedPr, type MergedPr, type OpsResponse } from "../../shared/ops.js";
+import { GITHUB_STALE_MS, isOneOff, isRed, latestMainRuns, partialCi, type ClosedPr, type GithubSnapshot, type MergedPr, type OpsResponse } from "../../shared/ops.js";
 import { newestFinished, type Schedule } from "../../shared/schedules.js";
+import { statusKeyRepo } from "../../shared/ops-status-key.js";
 
 // Stale records: a record whose item has plainly ended is set fixed by Rivet, so nothing is left saying work is under way
 // on a merged PR or a workflow main has run green since. A PR's record clears when it merges or closes, a ci or schedule
@@ -90,4 +91,16 @@ export function staleRecords(statuses: readonly OpsStatus[], readings: ClearRead
     }
   }
   return due;
+}
+
+/**
+ * Whether no run in Ops's GitHub reading has this ci key. The reading is a window of recent runs, not every workflow,
+ * but Ops's ci items come only from it, and a record is cleared above only on a run's key (CI's is "ci_0zh2u01"). One
+ * on any other key, such as "main" or a workflow whose runs left the window, owns no item, so nothing sets it fixed and
+ * a closed chat leaves it in backlog for good. Only a fresh reading whose runs read for the key's repo can say.
+ */
+export function noWorkflowHas(github: GithubSnapshot | null, key: string, at: Date): boolean {
+  if (!github?.sources || github.sources.runs.failed.includes(short(statusKeyRepo("ci", key)))) return false;
+  if (!(at.getTime() - Date.parse(github.at) <= GITHUB_STALE_MS)) return false;
+  return !github.runs.some((run) => opsStatusKey("ci", run.workflow, run.repo) === key);
 }

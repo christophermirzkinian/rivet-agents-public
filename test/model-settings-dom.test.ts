@@ -302,7 +302,7 @@ describe("Who does what", () => {
     };
     pickMonitor("claude-fable-5-2");
     await vi.advanceTimersByTimeAsync(0);
-    expect(flash).toHaveBeenCalledWith(expect.stringMatching(/^Not confirmed: /), "warn");
+    expect(flash).toHaveBeenCalledWith(expect.stringMatching(/^Not confirmed\. /), "warn");
     expect(editable()).toBe(false);
     expect(flash).not.toHaveBeenCalledWith(SAVED);
     await vi.advanceTimersByTimeAsync(UNREAD_EVERY_MS * 2);
@@ -330,7 +330,7 @@ describe("Who does what", () => {
     const id = `act-${posts[1]!.clientId}`;
     actions.set(id, { ...actions.get(id)!, status: "refused", updatedAt: at(21), detail: { reason: "Not on the allowed list." } });
     await vi.advanceTimersByTimeAsync(3000);
-    expect(flash).toHaveBeenCalledWith("Not saved: Not on the allowed list.", "error");
+    expect(flash).toHaveBeenCalledWith("Not saved. Not on the allowed list.", "error");
     expect(editable()).toBe(false);
     expect(monitorSelect().value).toBe("claude-opus-5-5");
     served = reported(defaultPicks(), "a0", 22);
@@ -346,7 +346,7 @@ describe("Who does what", () => {
     onPost = (_jobs, clientId) => json(action(clientId, "failed", "the Mac restarted while saving these picks"), 202);
     pickMonitor("claude-fable-5-2");
     await vi.advanceTimersByTimeAsync(0);
-    expect(flash).toHaveBeenCalledWith("Not saved: the Mac restarted while saving these picks", "error");
+    expect(flash).toHaveBeenCalledWith("Not saved. The Mac restarted while saving these picks.", "error");
     expect(editable()).toBe(false);
     await vi.advanceTimersByTimeAsync(UNREAD_EVERY_MS * 2);
     expect(editable()).toBe(false);
@@ -437,7 +437,7 @@ describe("Who does what", () => {
     onPost = () => json({ error: "the Mac is offline", undelivered: true }, 503);
     pickMonitor("claude-opus-5-5");
     await vi.advanceTimersByTimeAsync(0);
-    expect(flash).toHaveBeenCalledWith(expect.stringMatching(/^Not saved: /), "error");
+    expect(flash).toHaveBeenCalledWith(expect.stringMatching(/^Not saved\. /), "error");
     expect(editable()).toBe(true);
     expect(monitorSelect().value).toBe("claude-fable-5-2");
   });

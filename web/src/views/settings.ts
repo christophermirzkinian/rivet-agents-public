@@ -13,6 +13,7 @@ import type { BehaviourSection } from "../../../src/shared/behaviours.js";
 import { behavioursPanel, loadBehaviours } from "./behaviours.js";
 import { closeModels, loadModels, modelSettings } from "./model-settings.js";
 import { infoTip } from "./info-tip.js";
+import { STALE_WORDS } from "./reading.js";
 import { flash } from "./toast.js";
 import { voiceSettings } from "./voice-settings.js";
 
@@ -33,6 +34,8 @@ let pushReads = 0;
 let desktopApps = false;
 let desktopAsk = false;
 let desktopBusy = false;
+/** Reads of the desktop apps started: only the latest one's answer counts, so a slow older one, failed or not, never undoes a newer. */
+let desktopReads = 0;
 /** This window signed in with a code alone: such a session can add no device and turn on no notifications (the server refuses it). */
 const byCode = (): boolean => signedInByCode() === true;
 onSessionReset(() => {
@@ -41,14 +44,21 @@ onSessionReset(() => {
 
 function readDesktopApps(): void {
   const current = sameSession();
+  const mine = ++desktopReads;
+  const latest = () => mine === desktopReads;
   void api.me().then(
     (me) => {
-      if (!current()) return;
+      if (!current() || !latest()) return;
       desktopApps = me.deviceSession === true || (me.deviceSessions ?? 0) > 0;
       setSignedInByCode(me.via === "device-code");
       changed();
     },
-    () => {},
+    // Unread, there may be desktop apps signed in: the sign-out stays offered, and says so if none was.
+    () => {
+      if (!current() || !latest()) return;
+      desktopApps = true;
+      changed();
+    },
   );
 }
 

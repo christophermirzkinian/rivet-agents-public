@@ -6,7 +6,7 @@ import type { PullRequest } from "../../../src/shared/ops.js";
 import { linkedAsks, movingMerges, prWhat, shownAsk } from "../../../src/shared/ask-links.js";
 import type { Ask, AskStage } from "../../../src/shared/asks.js";
 import { STAGE_LABELS, type ServedNeed } from "../../../src/shared/board.js";
-import { fallbackTitle, shownTitle } from "../../../src/shared/short-titles.js";
+import { fallbackTitle, showsWords, shownTitle } from "../../../src/shared/short-titles.js";
 import { isRepo } from "../../../src/shared/repos.js";
 import { when } from "../../../src/shared/when.js";
 import type { Worker } from "../../../src/shared/workers.js";
@@ -19,6 +19,7 @@ import { isGotIt, isUpdate } from "../../../src/shared/answers.js";
 import { h, ICONS, svg } from "../dom.js";
 import { opsData, watchOps } from "../ops-data.js";
 import { MOOD_WORDS, rivet, type Mood } from "../rivet/rivet.js";
+import { shownText, TYPED, TYPED_LABEL } from "../rivet-words.js";
 import { app, boardRead, countedCards, crewLapsed, deck, isWorking, readAgain, subscribe } from "../state.js";
 import { openChatPeek, type PeekFacts } from "./chat-peek.js";
 import { openBacklog } from "./backlog-sheet.js";
@@ -270,6 +271,7 @@ export function peekFacts(id: string): PeekFacts | null {
   return {
     worker: w,
     title: rowTitle(w, ask, TWO_LINES),
+    ...(ask?.wordsTyped && showsWords(ask.short, ask.words) ? { titleTyped: true as const } : {}),
     project: projectName(homeOf(w)),
     ...(shown ? { ask: shown } : {}),
     asks: linked,
@@ -308,6 +310,8 @@ function agentRow(w: Worker, i: number, asks: readonly Ask[], now: number, crew:
   const fill = progress !== undefined ? h("span", { class: "desk-agent-fill" }) : null;
   // The page's CSP takes no style attribute, so the fill is sized through the CSSOM.
   if (fill && progress !== undefined) fill.style.width = `${Math.round(progress * 100)}%`;
+  const title = rowTitle(w, ask, oneLine ? undefined : TWO_LINES);
+  const typed = ask?.wordsTyped && showsWords(ask.short, ask.words);
   return h(
     "div",
     { class: `desk-agent${oneLine ? " is-line" : ""}${mood === "asking" ? " is-asking" : ""}${holds ? " has-card" : " has-chat"}${late ? " is-late" : ""}`, attrs: { "data-agent": w.id } },
@@ -318,7 +322,7 @@ function agentRow(w: Worker, i: number, asks: readonly Ask[], now: number, crew:
       h(
         "span",
         { class: "desk-agent-what" },
-        rowTitle(w, ask, oneLine ? undefined : TWO_LINES),
+        typed ? h("span", { attrs: { [TYPED]: "" } }, title) : title,
         w.boxGuess ? h("span", { class: "desk-agent-guess", attrs: { role: "img", "aria-label": "Its project is a guess", title: "Its project is a guess" } }, "?") : null,
       ),
       h("span", { class: `desk-agent-meta${said.tone && said.tone !== "due" ? ` is-${said.tone}` : ""}` }, said.text),
@@ -334,7 +338,13 @@ function agentRow(w: Worker, i: number, asks: readonly Ask[], now: number, crew:
         })
       : h("button", {
           class: "desk-agent-tap",
-          attrs: { type: "button", "data-use": "desks.worker.open-chat", "aria-label": `${chatName(w.chat)}: ${rowTitle(w, ask, oneLine ? undefined : TWO_LINES)}. Open its chat` },
+          attrs: {
+            type: "button",
+            "data-use": "desks.worker.open-chat",
+            ...(typed
+              ? { "aria-label": shownText(h("span", {}, `${chatName(w.chat)}: `, h("span", { attrs: { [TYPED]: "" } }, title), ". Open its chat")), [TYPED_LABEL]: "" }
+              : { "aria-label": `${chatName(w.chat)}: ${title}. Open its chat` }),
+          },
           // From the "N more" sheet, the chat sheet opens once that sheet's Back has landed.
           on: { click: () => leaveTallSheet(() => openChatPeek(underWay().find((one) => one.id === w.id) ?? w, () => peekFacts(w.id))) },
         }),

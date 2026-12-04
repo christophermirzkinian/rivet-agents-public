@@ -520,6 +520,14 @@ describe("the band's one line", () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) => (String(url).includes("/api/asks") ? new Response(JSON.stringify({ asks: served }), { status: 200, headers: { "content-type": "application/json" } }) : new Promise(() => {}))));
     await asks.refresh();
   };
+
+  it("shows a job's title and label as you typed them only while the server says they are your typed words", async () => {
+    mount();
+    await serveAsks([{ ...job("soon", 30), wordsTyped: true }]);
+    expect([say()!.hasAttribute("data-typed-label"), say()!.querySelector(".home-line-text")!.hasAttribute("data-typed")]).toEqual([true, true]);
+    await serveAsks([job("soon", 30)]);
+    expect([say()!.hasAttribute("data-typed-label"), say()!.querySelector(".home-line-text")!.hasAttribute("data-typed")]).toEqual([false, false]);
+  });
   const runnerDown = () => {
     opsData.ops = {
       ...opsData.ops!,

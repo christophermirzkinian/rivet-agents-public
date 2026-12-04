@@ -70,7 +70,7 @@ export interface BacklogSnapshot {
   repos: BacklogRepo[];
 }
 
-export type BacklogAsk = Pick<Ask, "id" | "words" | "short" | "stage" | "repo" | "issue" | "chat" | "why" | "prs" | "createdAt" | "stageAt">;
+export type BacklogAsk = Pick<Ask, "id" | "words" | "short" | "stage" | "repo" | "issue" | "chat" | "why" | "prs" | "createdAt" | "stageAt" | "wordsTyped">;
 
 export interface BacklogResponse {
   /** When the bridge last read GitHub; null before its first reading. */

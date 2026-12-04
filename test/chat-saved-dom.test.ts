@@ -156,6 +156,13 @@ describe("the Saved list", () => {
     expect(document.activeElement).toBe(head());
   });
 
+  it("shows his own saved words as he typed them and Rivet's as the page's", async () => {
+    server.saved = ["b1", "a"];
+    await onChat();
+    await openList();
+    expect(items().map((one) => one.querySelector(".chat-saved-text")!.hasAttribute("data-typed"))).toEqual([false, true]);
+  });
+
   it("Escape puts it away and gives the head's bookmark the focus back", async () => {
     server.saved = ["b2"];
     await onChat();

@@ -1036,6 +1036,9 @@ describe("thread routes", () => {
     expect(cardThreads([named, byPr], cards, () => [answer("card-y", "r1", { askId: "a1", pr: 335 })])).toEqual([{ card: "card-y", thread: "named", title: "Named", round: 2 }]);
     // Without its askId it is the PR's thread's, as before.
     expect(cardThreads([named, byPr], [{ id: "card-y", rev: "r2", repo, pr: 335 }], () => []).map((link) => link.thread)).toEqual(["by-pr"]);
+    // A title of the owner's own words carries its mark to the card.
+    const his = { ...named, summary: { ...named.summary, title: "Rivet login", titleTyped: true as const } };
+    expect(cardThreads([his], cards, () => [])).toEqual([{ card: "card-y", thread: "named", title: "Rivet login", titleTyped: true, round: 1 }]);
     // The thread's Your OK finds it too.
     const live = { openPrs: new Set<string>(), merged: new Map(), chats: new Set<string>(), cards: [{ id: "card-y", repo, askId: "a1" }] };
     expect(statusFacts(ask("a1", { cardId: "card-x" }), [], live).card).toEqual({ id: "card-y" });
@@ -1070,7 +1073,7 @@ describe("thread routes", () => {
     expect((await cardThreads()).cards).toEqual([]);
     expect((await send("PUT", "/api/board", PR_BOARD)).status).toBe(200);
     // Both threads name PR #105: the card goes with the one active last.
-    expect((await cardThreads()).cards).toEqual([{ card: "pr105-touch", thread: id, title: "Approve the touch guard", round: 1 }]);
+    expect((await cardThreads()).cards).toEqual([{ card: "pr105-touch", thread: id, title: "Approve the touch guard", titleTyped: true, round: 1 }]);
     expect((await threads()).threads.find((thread) => thread.id === id)).toMatchObject({ statusFrom: "card", statusCard: "pr105-touch" });
     // The older thread on the same PR is not the card's, so it shows no Your OK for it.
     expect((await threads()).threads.find((thread) => thread.id === older)!.statusCard).toBeUndefined();
@@ -1081,7 +1084,7 @@ describe("thread routes", () => {
     // Asked again, the card is the thread's second round.
     const again = { ...PR_BOARD, needs: PR_BOARD.needs.map((need) => (need.id === "pr105-touch" ? { ...need, title: "Touch action guard, v2" } : need)) };
     expect((await send("PUT", "/api/board", again)).status).toBe(200);
-    expect((await cardThreads()).cards).toEqual([{ card: "pr105-touch", thread: id, title: "Approve the touch guard", round: 2 }]);
+    expect((await cardThreads()).cards).toEqual([{ card: "pr105-touch", thread: id, title: "Approve the touch guard", titleTyped: true, round: 2 }]);
   });
 
   it("counts a card's rounds in a thread that only names its PR", async () => {

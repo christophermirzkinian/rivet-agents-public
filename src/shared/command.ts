@@ -65,6 +65,9 @@ export const MAX_QUOTE_TEXT = 120;
 export interface ChatQuote {
   from: "owner" | "rivet";
   text: string;
+  /** The quoted line's stored marks (ChatMessage.typed, .card), as a message is read: hisOwnWords decides by them. */
+  typed?: true;
+  card?: string;
 }
 
 /**
@@ -437,8 +440,9 @@ export interface ChatPage {
   /**
    * Each line's conversation, by its id (threadId, else the line's own id), for the line's label: its title as the
    * conversation list names it, its linked ask's id as ThreadSummary.ask, and `updates` for the Updates conversation.
+   * `titleTyped` as ThreadSummary's.
    */
-  labels?: Record<string, { title: string; ask?: string; updates?: boolean }>;
+  labels?: Record<string, { title: string; titleTyped?: true; ask?: string; updates?: boolean }>;
 }
 
 export interface LogsResponse {

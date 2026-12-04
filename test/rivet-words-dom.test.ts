@@ -3,8 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { APP_NAME, STORED_NAME } from "../src/shared/names.js";
 import { probeCloud, resetCloud } from "../web/src/cloud-agent.js";
-import { keepFocus } from "../web/src/dom.js";
-import { showRivetWords, TYPED } from "../web/src/rivet-words.js";
+import { h, keepFocus } from "../web/src/dom.js";
+import { showRivetWords, shownText, TYPED, TYPED_LABEL, typedEnd } from "../web/src/rivet-words.js";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 let stop: (() => void) | null = null;
@@ -31,6 +31,62 @@ describe("showRivetWords", () => {
     await flush();
     expect(quote.textContent).toBe("I said RIVET");
     expect(text.data).toBe("Rivet again");
+  });
+
+  it("leaves the label of a thing named by his words as typed, and still fixes its other labels' neighbours", async () => {
+    document.body.innerHTML = `<button id="mine" data-typed-label aria-label="Rivet talk">x</button><button id="theirs" aria-label="Rivet talk">x</button>`;
+    stop = showRivetWords();
+    expect(document.getElementById("mine")!.getAttribute("aria-label")).toBe("Rivet talk");
+    expect(document.getElementById("theirs")!.getAttribute("aria-label")).toBe("Rivet talk");
+    document.getElementById("mine")!.setAttribute("aria-label", "Rivet again");
+    await flush();
+    expect(document.getElementById("mine")!.getAttribute("aria-label")).toBe("Rivet again");
+    expect(TYPED_LABEL).toBe("data-typed-label");
+  });
+
+  it("keeps a sheet's label his words when its title is his, and reads Rivet when it is not", async () => {
+    const { openSheet, closeSheet } = await import("../web/src/views/sheet.js");
+    const body = { mount: (el: HTMLElement) => el.append("Body"), unmount: () => {} };
+    stop = showRivetWords();
+    openSheet("Rivet talk", body, "Close", undefined, { typedTitle: true });
+    await flush();
+    const panel = () => document.querySelector<HTMLElement>(".sheet")!;
+    expect(panel().getAttribute("aria-label")).toBe("Rivet talk");
+    expect(panel().hasAttribute(TYPED_LABEL)).toBe(true);
+    closeSheet();
+    openSheet("Rivet talk", body);
+    await flush();
+    expect(panel().getAttribute("aria-label")).toBe("Rivet talk");
+    closeSheet();
+  });
+
+  it("hears a sheet titled by nodes with his typed part as he typed it and the rest as the page reads", async () => {
+    const { openSheet, closeSheet } = await import("../web/src/views/sheet.js");
+    const body = { mount: (el: HTMLElement) => el.append("Body"), unmount: () => {} };
+    stop = showRivetWords();
+    openSheet(["Rivet card: ", h("span", { attrs: { [TYPED]: "" } }, "ask Rivet first")], body);
+    await flush();
+    const panel = () => document.querySelector<HTMLElement>(".sheet")!;
+    expect(panel().getAttribute("aria-label")).toBe("Rivet card: ask Rivet first");
+    expect(panel().hasAttribute(TYPED_LABEL)).toBe(true);
+    closeSheet();
+    openSheet(["Rivet card: ", h("b", {}, "Rivet")], body);
+    await flush();
+    expect(panel().getAttribute("aria-label")).toBe("Rivet card: Rivet");
+    expect(panel().hasAttribute(TYPED_LABEL)).toBe(false);
+    closeSheet();
+  });
+
+  it("reads a label's words as the page shows them: his typed parts kept, the rest Rivet", () => {
+    expect(shownText(h("span", {}, "Rivet: ", h("span", { attrs: { [TYPED]: "" } }, "Rivet login"), ". Open its chat"))).toBe("Rivet: Rivet login. Open its chat");
+  });
+
+  it("leaves only his end of a line as typed: the start of it reads Rivet, and a line not ending in his words is all the page's", () => {
+    const line = h("p", {}, ...typedEnd("Rivet in Rivet's mind", "Rivet's mind"));
+    const other = h("p", {}, ...typedEnd("Rivet Ops", "Rivet's mind"));
+    document.body.append(line, other);
+    stop = showRivetWords();
+    expect([line.textContent, other.textContent]).toEqual(["Rivet in Rivet's mind", "Rivet Ops"]);
   });
 
   it("shows a PR title, a note and a label with the old name as Rivet, on the page and as it changes", async () => {

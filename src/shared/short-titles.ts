@@ -68,3 +68,12 @@ export function shownTitle(title: string | null | undefined, words: string, max 
   const clean = title?.replace(/\s+/g, " ").trim();
   return clean && isShowable(clean) ? clean : fallbackTitle(words, max);
 }
+
+/**
+ * Whether shownTitle shows `words`, cut, rather than a title of Haiku's. The app's lists serve `short` already shown, so
+ * until Haiku names a row its short is fallbackTitle(words) itself.
+ */
+export function showsWords(title: string | null | undefined, words: string): boolean {
+  const clean = title?.replace(/\s+/g, " ").trim();
+  return !(clean && isShowable(clean)) || clean === fallbackTitle(words);
+}

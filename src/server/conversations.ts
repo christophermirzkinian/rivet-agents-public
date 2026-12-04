@@ -218,6 +218,7 @@ export function conversationSummary(
   return {
     id: thread.id,
     title: thread.title,
+    ...(thread.titleTyped ? { titleTyped: true as const } : {}),
     lastAt: thread.lastAt,
     lastFrom: thread.lastFrom,
     lastText: thread.lastText,

@@ -6,6 +6,7 @@ import "./talk.css";
 
 import { MAX_TALK_LINES, MAX_TALK_TEXT, TALK_ASK, TALK_NOT_NOW, TALK_OFFLINE, TALK_USE, TALK_VOICE_KEY, type Talk, type TalkAnswer, type TalkCard, type TalkLine } from "../../../../src/shared/talk.js";
 import { ApiError } from "../../api.js";
+import { describe } from "../../dom.js";
 import { answerTalkCard, getTalk, sendTalkLine, startTalk, talkState, talkStream, wrapTalk } from "../api.js";
 import type { TalkDeps, TalkUnmount } from "../index.js";
 
@@ -130,6 +131,8 @@ const writeUnsent = unsentStore.write;
  */
 const CARD_REFUSED = new Set([400, 409, 507]);
 const NO_TALK = "no such talk";
+/** A Talk failure's words: the server's own sentence, the Mac offline for a bare 503, else `fallback`. */
+const talkFailure = (err: unknown, fallback: string): string => describe(err, err instanceof ApiError && err.status === 503 ? `${TALK_OFFLINE}.` : fallback);
 const cardRefused = (err: unknown) => err instanceof ApiError && (CARD_REFUSED.has(err.status) || (err.status === 404 && err.message === NO_TALK));
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -628,7 +631,7 @@ export function mount(host: HTMLElement, deps: TalkDeps): TalkUnmount {
           return;
         } catch (err) {
           if (gone) return;
-          const message = err instanceof Error && err.message ? err.message : TALK_OFFLINE;
+          const message = talkFailure(err, "That didn't go through.");
           if (cardRefused(err)) {
             forgetPending(cardId);
             if (here()) {
@@ -871,7 +874,7 @@ export function mount(host: HTMLElement, deps: TalkDeps): TalkUnmount {
         if (gone) liveSheet?.show(clientId);
       }
       if (gone) return;
-      showOffline(err instanceof Error && err.message ? err.message : TALK_OFFLINE);
+      showOffline(talkFailure(err, "That didn't go through. Try again."));
       if (call !== "off") hearAgain();
     }
   };
@@ -893,7 +896,7 @@ export function mount(host: HTMLElement, deps: TalkDeps): TalkUnmount {
       await wrapTalk(current.id);
       showOffline(null);
     } catch (err) {
-      showOffline(err instanceof Error && err.message ? err.message : TALK_OFFLINE);
+      showOffline(talkFailure(err, "That didn't go through. Try again."));
     }
   };
 

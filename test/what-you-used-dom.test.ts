@@ -179,7 +179,7 @@ describe("What you used", () => {
     await flush();
     await flush();
     expect(api.askUsage).toHaveBeenLastCalledWith("chat.aloud", "rework", "phone");
-    expect(host.querySelector(".used-note.no")!.textContent).toBe("Not sent: a card already asked about it.");
+    expect(host.querySelector(".used-note.no")!.textContent).toBe("Not sent. A card already asked about it.");
     // A server failure is plain words, never its own (review R1.5).
     api.askUsage.mockRejectedValueOnce(new ApiError(500, "Request failed (500)"));
     host.querySelector<HTMLButtonElement>('[data-id="chat.aloud"] [data-use="used.rework"]')!.click();

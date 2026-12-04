@@ -60,7 +60,7 @@ import { rivet } from "../rivet/rivet.js";
 import { decideUp } from "./decide-sheet.js";
 import { closeLightbox } from "./lightbox.js";
 import { leaveOverlays } from "./navigation.js";
-import { TYPED } from "../rivet-words.js";
+import { TYPED, TYPED_LABEL } from "../rivet-words.js";
 import { clearWords } from "./progress-mark.js";
 import { closeSheet, openSheet } from "./sheet.js";
 import { clearUndo, flash, showUndo } from "./toast.js";
@@ -257,10 +257,17 @@ function topCard(need: ServedNeed, minimisable = false, sheet = false): HTMLElem
                 "button",
                 {
                   class: "card-thread",
-                  attrs: { type: "button", "aria-label": `Round ${thread.round} of the conversation ${thread.title}. Open the conversation.`, "data-use": "cards.thread.open" },
+                  attrs: {
+                    type: "button",
+                    "aria-label": `Round ${thread.round} of the conversation ${thread.title}. Open the conversation.`,
+                    "data-use": "cards.thread.open",
+                    // Its label's other words are fixed and never the old name: the owner's title in it is heard as typed.
+                    ...(thread.titleTyped ? { [TYPED_LABEL]: "" } : {}),
+                  },
                   on: { click: () => openConversation(thread.thread) },
                 },
-                `Round ${thread.round} · ${thread.title}`,
+                `Round ${thread.round} · `,
+                thread.titleTyped ? h("span", { attrs: { [TYPED]: "" } }, thread.title) : thread.title,
               )
             : null,
           h("div", { class: "head-tools" }, minimisable ? minimiseButton(need, "top") : null, isUpdate(need) ? null : rejectButton(need)),

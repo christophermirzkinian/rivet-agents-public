@@ -7,6 +7,7 @@ import { getBacklog } from "../api.js";
 import { backlogOf, moreLabel, projectName, TAG_WORDS, type BacklogRow, type BacklogSection } from "../backlog-logic.js";
 import { h, ICONS, svg } from "../dom.js";
 import { freshPrs, opsData, watchOps } from "../ops-data.js";
+import { TYPED } from "../rivet-words.js";
 import { app } from "../state.js";
 import { openIssuePage, type IssuePage } from "./backlog-issue.js";
 import { closeTallSheet, leaveTallSheet, openTallSheet } from "./sheet.js";
@@ -30,7 +31,7 @@ function openRow(row: BacklogRow, openIssue: (row: BacklogRow) => void): void {
 function rowEl(row: BacklogRow, openIssue: (row: BacklogRow) => void): HTMLElement {
   const parts = [
     h("span", { class: `backlog-tag is-${row.tag}` }, TAG_WORDS[row.tag]),
-    h("span", { class: "backlog-text" }, h("b", { class: "backlog-title" }, row.title), row.sub ? h("small", { class: "backlog-sub" }, row.sub) : null),
+    h("span", { class: "backlog-text" }, h("b", { class: "backlog-title", attrs: row.typed ? { [TYPED]: "" } : {} }, row.title), row.sub ? h("small", { class: "backlog-sub" }, row.sub) : null),
   ];
   if (!row.ask?.chat && !row.url) return h("div", { class: "backlog-row", attrs: { "data-key": row.key } }, ...parts);
   const use = row.issue !== null ? "backlog.issue" : row.ask ? "backlog.ask" : "backlog.github";

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { APP_NAME, chatName, checkedAgentName, checkedAppName, RIVET_NAME, nameHostedAgent, rivetWords, STORED_NAME, UNNAMED_AGENT } from "../src/shared/names.js";
+import { APP_NAME, chatName, checkedAgentName, checkedAppName, RIVET_NAME, hisOwnWords, nameHostedAgent, rivetWords, STORED_NAME, UNNAMED_AGENT } from "../src/shared/names.js";
 
 describe("chatName", () => {
   it("reads the monitor's chat as Rivet and a chat named for the old name with rivet", () => {
@@ -91,5 +91,29 @@ describe("rivetWords", () => {
     expect(rivetWords(`${APP_NAME} · Rivet is on it`)).toBe(`${APP_NAME} · Pip is on it`);
     nameHostedAgent("Pip", "Acme Agents");
     expect(rivetWords(`${APP_NAME} · Rivet is on it`)).toBe("Acme Agents · Pip is on it");
+  });
+});
+
+describe("hisOwnWords", () => {
+  it("takes a typed line, and his plain line, as his own words", () => {
+    expect(hisOwnWords({ text: "Ask Rivet to check", typed: true })).toBe(true);
+    expect(hisOwnWords({ text: "Ask Rivet to check" })).toBe(true);
+    expect(hisOwnWords({ text: "Approved: Rivet fix", typed: true })).toBe(true);
+  });
+
+  it("never takes a tap's line, a card answer, a Talk ask or a backlog Start work as his own words", () => {
+    expect(hisOwnWords({ text: "Fix it: Rivet row" })).toBe(false);
+    // Stop it names the chat as the board holds it (ID_PATTERN): any case, dots, underscores.
+    for (const chat of ["this", "cache.fix", "Ops_fix", "Bolt", "ops-rivet-v2"]) expect(hisOwnWords({ text: `Stop ${chat}: Rivet cache warm-up` })).toBe(false);
+    expect(hisOwnWords({ text: "Stop the Rivet deploy: it is broken" })).toBe(true);
+    expect(hisOwnWords({ text: "Ask Rivet", card: "need-1" })).toBe(false);
+    expect(hisOwnWords({ text: "Rivet check (ask a-12, from Talk)\n- one point\n- two" })).toBe(false);
+    expect(hisOwnWords({ text: "Rivet check (ask a-12, from Talk)" })).toBe(false);
+    expect(hisOwnWords({ text: "Start work on Rivet/rivet #42 (ask a-12). Brief a chat to take it. https://github.com/Rivet/rivet/issues/42" })).toBe(false);
+  });
+
+  it("keeps a line of his that only mentions Talk or an ask in his own words", () => {
+    expect(hisOwnWords({ text: "Did Rivet see it (ask a-12, from Talk) yet?" })).toBe(true);
+    expect(hisOwnWords({ text: "Rivet said\nsomething (ask a-12, from Talk)" })).toBe(true);
   });
 });

@@ -25,6 +25,7 @@ import {
   type ThreadSummary,
 } from "../shared/threads.js";
 import type { StoredStep, ThreadRow } from "./commandstore.js";
+import { hisOwnWords } from "../shared/names.js";
 
 // What a thread shows that nobody set: its status from real state (cards, the ask, open chats, open and merged PRs),
 // its project from the ask linked to it, and timeline steps from that ask, merged PRs and your card answers. Worked
@@ -282,6 +283,16 @@ export function rowTitle(row: Pick<ThreadRow, "ownerTitle" | "title" | "aiTitle"
   return row.ownerTitle ?? row.title ?? row.aiTitle ?? threadTitle(row.rootText, { images: row.rootImages, files: row.rootFiles });
 }
 
+/**
+ * rowTitle is the owner's own words: his rename, or his own first line (hisOwnWords by its stored typed mark and card) with
+ * no other title.
+ */
+export function titleTyped(row: Pick<ThreadRow, "ownerTitle" | "title" | "aiTitle" | "rootFrom" | "rootText" | "rootTyped" | "rootCard">): boolean {
+  if (row.ownerTitle !== null) return true;
+  const root = { text: row.rootText, ...(row.rootTyped ? { typed: true as const } : {}), ...(row.rootCard !== null ? { card: row.rootCard } : {}) };
+  return row.title === null && row.aiTitle === null && row.rootFrom === "owner" && hisOwnWords(root);
+}
+
 export function summarize(row: ThreadRow, ask: Ask | undefined, now: Date, facts: Partial<StatusFacts> = {}): ThreadSummary {
   const { status, from, pr, chat, card } = threadStatus({
     ...facts,
@@ -294,6 +305,7 @@ export function summarize(row: ThreadRow, ask: Ask | undefined, now: Date, facts
   return {
     id: row.id,
     title: rowTitle(row),
+    ...(titleTyped(row) ? { titleTyped: true as const } : {}),
     status,
     statusFrom: from,
     ...(pr !== undefined ? { statusPr: pr } : {}),
@@ -342,7 +354,7 @@ export function cardOwner(threads: readonly LinkedThread[]): (item: CardItem) =>
  * that belong, by the same rule, to that thread.
  */
 export function cardThreads(
-  threads: readonly { summary: Pick<ThreadSummary, "id" | "title" | "lastAt">; links: ThreadLinks }[],
+  threads: readonly { summary: Pick<ThreadSummary, "id" | "title" | "titleTyped" | "lastAt">; links: ThreadLinks }[],
   cards: readonly (CardItem & { id: string; rev: string })[],
   repliesFor: (links: ThreadLinks) => readonly Pick<Reply, "itemId" | "rev" | "item">[],
 ): CardThread[] {
@@ -356,7 +368,7 @@ export function cardThreads(
         .filter((reply) => !(reply.itemId === card.id && reply.rev === card.rev) && ownerOf({ ...reply.item, id: reply.itemId })?.thread === owner.summary.id)
         .map((reply) => `${reply.itemId}\n${reply.rev}`),
     );
-    return [{ card: card.id, thread: owner.summary.id, title: owner.summary.title, round: answered.size + 1 }];
+    return [{ card: card.id, thread: owner.summary.id, title: owner.summary.title, ...(owner.summary.titleTyped ? { titleTyped: true as const } : {}), round: answered.size + 1 }];
   });
 }
 

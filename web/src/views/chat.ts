@@ -3,7 +3,7 @@ import "./conversations.css";
 
 import { isUpdate } from "../../../src/shared/answers.js";
 import { DONE_CARD } from "../../../src/shared/asks.js";
-import type { ServedNeed } from "../../../src/shared/board.js";
+import { CODE_ANSWER, type ServedNeed } from "../../../src/shared/board.js";
 import {
   CHAT_WINDOW_QUIET_MS,
   chatImages,
@@ -25,7 +25,7 @@ import {
   TEAM_ROOM_ID,
   UPDATES_ID,
 } from "../../../src/shared/conversations.js";
-import { chatName, rivetWords } from "../../../src/shared/names.js";
+import { chatName, hisOwnWords, rivetWords } from "../../../src/shared/names.js";
 import { rivet, type Mood } from "../rivet/rivet.js";
 
 /** Rivet's face beside what he says: a tick when it is done, dots while on it, ? when he asks, a cross when broken. */
@@ -45,7 +45,7 @@ import type { ChatMessage } from "../command-api.js";
 import { dictation, MIC, STOP } from "../dictation.js";
 import { maybeWhen } from "../../../src/shared/when.js";
 import { localDay } from "../day.js";
-import { button, describe, h, ICONS, keepFocus, linkify, parkFocus, svg } from "../dom.js";
+import { button, describe, h, ICONS, keepFocus, linkify, parkFocus, svg, type Child } from "../dom.js";
 import { coveredOver } from "../push.js";
 import {
   app,
@@ -95,7 +95,7 @@ import { flash } from "./toast.js";
 import { stopText, thingFacts } from "./thing.js";
 import { useTap, watchDepth } from "../usage.js";
 import { fellAsleep, onCap, onWake } from "../rivet-sleep.js";
-import { TYPED } from "../rivet-words.js";
+import { TYPED, typedEnd } from "../rivet-words.js";
 
 // The Chat tab: one conversation with Rivet, like messaging one
 // person. Every send from Chat starts a server conversation of its own, so a card Rivet files for it makes that one a
@@ -202,7 +202,11 @@ function dayOf(t: number): string {
 const SHOWN_STATES: ReadonlySet<string> = new Set(["collecting", "unconfirmed", "failed", "cancelled"]);
 
 /** What Chat knows of a line's conversation: ChatPage.labels, else its row in the list. */
-export type LabelSource = { title?: string; ask?: string; updates?: boolean };
+export type LabelSource = { title?: string; titleTyped?: true; ask?: string; updates?: boolean };
+
+/** The end of chatLabel that is your own words: a title you gave it or your own first line, as you typed it. */
+const labelTyped = (source: LabelSource | null | undefined): string | undefined =>
+  source?.titleTyped && !source.updates ? source.title?.trim() || undefined : undefined;
 
 /** The grey label over a run of Rivet's lines: its ask and title, its title, "Update" for Updates; null with nothing known. */
 export function chatLabel(source: LabelSource | null | undefined): string | null {
@@ -236,27 +240,42 @@ export const showConversation = (id: string): void => showLine(id);
  * shows once ("You approved “X”", "You dismissed “X”", "You answered “X”: Yes"), and a note follows after " · ".
  */
 export function answerLine(title: string | undefined, text: string): string {
+  const { head, his, notes } = answerParts(title, text);
+  return [head + his, ...notes].join(" · ");
+}
+
+/** answerLine as nodes: your own words in it (a comment, an answer you typed, your notes) left as you typed them. */
+export function answerNodes(title: string | undefined, text: string): Child[] {
+  const { head, his, notes } = answerParts(title, text);
+  const typed = (words: string): Child => (words === CODE_ANSWER ? words : h("span", { attrs: { [TYPED]: "" } }, ...linkify(words)));
+  return [...linkify(head), his ? typed(his) : null, ...notes.flatMap((note) => [" · ", typed(note)])];
+}
+
+/** answerLine's parts: `head` names the card, `his` is what you typed after it, and `notes` follow after " · ". */
+function answerParts(title: string | undefined, text: string): { head: string; his: string; notes: string[] } {
   const [said = "", ...notes] = text.trim().split(/\s*\n\s*/);
   const after = (verb: string): string => said.slice(verb.length).replace(/^:\s*/, "");
   // An approval names its card in its own text ("Approved: <title>"), which outlives the board and the conversation.
   const named = title ?? (said.startsWith("Approved:") ? after("Approved") || undefined : undefined);
   const card = named ? `“${named}”` : "a card";
-  const head = said.startsWith("Approved")
-    ? `You approved ${card}`
+  const [head, his = ""] = said.startsWith("Approved")
+    ? [`You approved ${card}`]
     : said.startsWith("Dismissed")
-      ? `You dismissed ${card}`
+      ? [`You dismissed ${card}`]
       : said.startsWith("Rejected")
-        ? `You sent ${card} back to fix`
+        ? [`You sent ${card} back to fix`]
         : said === "Seen"
-          ? `You marked ${card} seen`
+          ? [`You marked ${card} seen`]
           : said === "Done"
-            ? `You marked ${card} done`
+            ? [`You marked ${card} done`]
             : said.startsWith("Comment")
               ? after("Comment")
-                ? `You commented on ${card}: ${after("Comment")}`
-                : `You commented on ${card}`
-              : `You answered ${card}: ${said.startsWith("Chose:") ? after("Chose") : said}`;
-  return notes.length ? `${head} · ${notes.join(" · ")}` : head;
+                ? [`You commented on ${card}: `, after("Comment")]
+                : [`You commented on ${card}`]
+              : said.startsWith("Chose:")
+                ? [`You answered ${card}: ${after("Chose")}`]
+                : [`You answered ${card}: `, said];
+  return { head, his, notes };
 }
 
 /**
@@ -614,6 +633,8 @@ interface ReplyTarget {
   conversation?: string;
   /** Picked in Chat: the label of the run it answers, which the strip names in place of a quote. */
   label?: string;
+  /** The end of `label` that is your own words (labelTyped). */
+  labelTyped?: string;
   /** In the Team room, the chat it answers: the sender of the line it was picked on. */
   owner?: string;
 }
@@ -635,12 +656,13 @@ function readReply(): ReplyTarget | null {
       return null;
     return {
       id: saved.id,
-      quote: { from: quote.from, text: quote.text },
+      quote: { from: quote.from, text: quote.text, ...(quote.typed === true ? { typed: true as const } : {}), ...(typeof quote.card === "string" ? { card: quote.card } : {}) },
       ...(typeof saved.conversation === "string"
         ? { conversation: saved.conversation }
         : {}),
       ...(typeof saved.owner === "string" ? { owner: saved.owner } : {}),
       ...(typeof saved.label === "string" ? { label: saved.label } : {}),
+      ...(typeof saved.labelTyped === "string" ? { labelTyped: saved.labelTyped } : {}),
     };
   } catch {
     return null;
@@ -787,20 +809,8 @@ export function receiveShare(share: Shared): void {
   putShare?.();
 }
 
-/**
- * The words a tap sends as his (Stop it, Start it or Drop it from Coming, Fix it, Start work) and a card answer's: they
- * carry agent-written titles, so they read as the rest of the page. Lines from before the typed mark have no
- * mark, so these words are how a tap's line is told from his own, as the server's Asked-before fill does.
- */
-const TAP_WORDS = /^(?:Stop (?:this|[a-z0-9][a-z0-9-]*): |Start it \(from Coming\)|Drop it \(from Coming\)|Fix it: |Start work on |Approved\b|Dismissed\b|Rejected\b|Chose:|Comment\b|Seen$|Done$)/;
-
-/** His own words, left as he typed them (rivet-words.ts): typed in a box, or any line of his but a tap's or a card answer. */
-export function hisOwnWords(message: { text: string; typed?: true; card?: unknown }): boolean {
-  return message.typed === true || (!message.card && !TAP_WORDS.test(message.text.trimStart()));
-}
-
 function quoteParts(quote: ChatQuote): HTMLElement[] {
-  const typed = quote.from === "owner" && hisOwnWords({ text: quote.text });
+  const typed = quote.from === "owner" && hisOwnWords(quote);
   return [
     h(
       "span",
@@ -1442,7 +1452,9 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
       const message = line ? messages.get(line) : undefined;
       if (!message) return null;
       const id = threadOf(message);
-      return (chatLabels.get(id) ?? summaryOf(id))?.title?.trim() || null;
+      const named = chatLabels.get(id) ?? summaryOf(id);
+      const title = named?.title?.trim();
+      return title ? { title, typed: named?.titleTyped === true } : null;
     },
   );
   dueSlot.replaceWith(due.el);
@@ -1611,7 +1623,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     replyBar.hidden = target === null;
     replyBar.classList.toggle("labelled", !!target?.label);
     if (!target) return replyQuote.replaceChildren();
-    replyQuote.replaceChildren(...(target.label ? ["Replying to ", h("strong", {}, target.label)] : quoteParts(target.quote)));
+    replyQuote.replaceChildren(...(target.label ? ["Replying to ", h("strong", {}, ...typedEnd(target.label, target.labelTyped))] : quoteParts(target.quote)));
     if (focus) text.focus();
   }
 
@@ -1870,8 +1882,12 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
 
   /** The label of a line's conversation, "<ask id> · <title>", in its strip and on its Reply. */
   function labelOf(group: ChatMessage[]): string | null {
+    return chatLabel(labelSourceOf(group));
+  }
+
+  function labelSourceOf(group: ChatMessage[]): LabelSource | null {
     const id = threadOf(group[0]!);
-    return chatLabel(chatLabels.get(id) ?? summaryOf(id));
+    return chatLabels.get(id) ?? summaryOf(id);
   }
 
   /** Each run as last drawn, by its first message: its turns list is kept, so no bubble or clip leaves the page. */
@@ -1884,7 +1900,8 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
    * thing's line Stop it.
    */
   function moreOf(message: ChatMessage): void {
-    const words = message.posted ? message.posted.title : message.card && message.from === "owner" ? answerLine(answeredTitle(message), message.text) : message.text;
+    const answer = !message.posted && message.card && message.from === "owner";
+    const words = message.posted ? message.posted.title : answer ? answerLine(answeredTitle(message), message.text) : message.text;
     const card = cardOf(message);
     const theirs = message.from !== "owner";
     const id = threadOf(message);
@@ -1893,7 +1910,8 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     const facts = thing ? thingFacts([...messages.values()].filter((one) => threadOf(one) === id), allCards(), summary) : null;
     const title = (summary?.title ?? chatLabels.get(id)?.title)?.trim() || "Conversation";
     openMore({
-      line: words.replace(/\s+/g, " ").trim() || (theirs ? agentName() : "Your line"),
+      line: answer ? answerNodes(answeredTitle(message), message.text) : words.replace(/\s+/g, " ").trim() || (theirs ? agentName() : "Your line"),
+      typed: !theirs && !message.posted && hisOwnWords(message) && words.trim() !== "",
       listen: theirs && !message.team && !message.posted && message.text.trim() ? rivetWords(message.text) : null,
       copy: words.trim() || null,
       // Share sends text: a line that is only photos or a video has none to send, and a card is no answer.
@@ -1909,11 +1927,14 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
   /** Reply on a line: it answers that line, and in Chat the strip names its run's label. */
   function replyToLine(message: ChatMessage): void {
     const group = [...cardGroups.values()].find((one) => one.some((line) => line.id === message.id));
-    const label = group ? labelOf(group) : null;
+    const source = group ? labelSourceOf(group) : null;
+    const label = chatLabel(source);
+    const typed = label ? labelTyped(source) : undefined;
     setReply({
       id: message.id,
-      quote: { from: message.from, text: quoteText(message) },
+      quote: { from: message.from, text: quoteText(message), ...(message.typed ? { typed: true as const } : {}), ...(message.card ? { card: message.card } : {}) },
       ...(label ? { label } : {}),
+      ...(typed ? { labelTyped: typed } : {}),
     });
   }
 
@@ -1957,7 +1978,8 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     const posted = message.posted;
     // A line still collecting, or one that did not go, says so under its words without a tap.
     const state = mine && message.status && SHOWN_STATES.has(message.status) ? message.status : null;
-    const label = mine ? null : labelOf([message]);
+    const labelSource = mine ? null : labelSourceOf([message]);
+    const label = chatLabel(labelSource);
     // A card answer is his message too; its card opens from here while it is still on the board. Rivet's "Card: … ›"
     // line (say.mjs --card) opens its update card the same way, the line itself one tap; so does the line beside a
     // question card (a reply that asked him something) while that card is open, and a card Rivet posted here.
@@ -1970,7 +1992,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     const ackBelow = ack !== null && !state && !answered.has(windowOf(message));
     const said = [
       timeOf(message.at) ?? "",
-      label ? ` · ${label}` : null,
+      ...(label ? [" · ", ...typedEnd(label, labelTyped(labelSource))] : []),
       message.card && mine ? " · from a card" : null,
       ack !== null && !ackBelow
         ? h("span", { class: "chat-status acked" }, ` · ${ack}`)
@@ -2181,7 +2203,11 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
               text,
             )
           : // His own line stays as he typed it (rivet-words.ts); a tap's line or a card answer carries agent-written words.
-            h("p", { class: "chat-body", attrs: mine && hisOwnWords(message) ? { [TYPED]: "" } : {} }, ...linkify(text))
+            h(
+              "p",
+              { class: "chat-body", attrs: mine && hisOwnWords(message) ? { [TYPED]: "" } : {} },
+              ...(mine && message.card ? answerNodes(answeredTitle(message), message.text) : linkify(text)),
+            )
         : null,
       openCard ? h("div", { class: "chat-foot" }, h("div", { class: "chat-foot-tools" }, openCard)) : null,
       kept ? h("p", { class: "chat-mark" }, svg(BOOKMARKED, "chat-mark-icon"), "Saved") : null,
@@ -3092,7 +3118,8 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
         ...((entry.replyTo ?? target?.id)
           ? {
               replyTo: (entry.replyTo ?? target?.id)!,
-              ...(entry.quote ? { quote: entry.quote } : {}),
+              // The stream's copy carries the quoted line's typed and card marks; the answer's is sender and words only.
+              ...((messages.get(entry.id)?.quote ?? entry.quote) ? { quote: (messages.get(entry.id)?.quote ?? entry.quote)! } : {}),
             }
           : {}),
         typed: true,

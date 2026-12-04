@@ -53,7 +53,7 @@ import { idLike, namedPrs, textWords, THREAD_WINDOW_MS, type PrRef } from "../..
 import { CommandStore, type ActionRequest } from "../commandstore.js";
 import { decodeSegment, HttpError, json, readJson, requireBearer, requireSameOrigin } from "../httputil.js";
 import { LogLeases } from "../logs.js";
-import { allAsksByThread, noticeThreads, rowTitle } from "../threads.js";
+import { allAsksByThread, noticeThreads, rowTitle, titleTyped } from "../threads.js";
 import { resolveConversation } from "../conversations.js";
 import { ownsNoCard, TEAM_ROOM_ID, UPDATES_ID } from "../../shared/conversations.js";
 import { ensureAsk } from "./asks.js";
@@ -73,7 +73,7 @@ import type { RouteContext, Router } from "./router.js";
 import { registerThreads } from "./threads.js";
 import { mayActByCode } from "../answer-acts.js";
 import { parseRedacted, redactFeed, redactLog, redactScreen, SAY_MEDIA } from "../redact.js";
-import { RIVET_NAME, searchNeedles } from "../../shared/names.js";
+import { RIVET_NAME, hisOwnWords, searchNeedles } from "../../shared/names.js";
 
 
 const SMALL_BODY_MAX = 64 * 1024;
@@ -571,7 +571,7 @@ export function register(router: Router): void {
     return Object.fromEntries(
       rows.map((row) => {
         const ask = asks.get(row.id)?.[0];
-        return [row.id, { title: rowTitle(row), ...(ask ? { ask: ask.id } : {}), ...(row.id === UPDATES_ID ? { updates: true } : {}) }];
+        return [row.id, { title: rowTitle(row), ...(titleTyped(row) ? { titleTyped: true as const } : {}), ...(ask ? { ask: ask.id } : {}), ...(row.id === UPDATES_ID ? { updates: true } : {}) }];
       }),
     );
   }
@@ -585,18 +585,24 @@ export function register(router: Router): void {
       kind: "message",
       key: `conversation:${hit.id}`,
       title: hit.title,
+      ...(hit.typed ? { titleTyped: true as const } : {}),
       detail: "Conversation",
       at: hit.at,
       open: { type: "message", id: hit.id },
     }));
-    const said: SearchItem[] = commands.searchChat(query, 20).map((hit) => ({
-      kind: "message",
-      key: `message:${hit.id}`,
-      title: snippet(hit.text, query),
-      detail: `${hit.from === "owner" ? "You" : RIVET_NAME} in ${commands.conversationTitle(hit.thread) ?? "a conversation"}`,
-      at: hit.at,
-      open: { type: "message", id: hit.id },
-    }));
+    const said: SearchItem[] = commands.searchChat(query, 20).map((hit) => {
+      const name = commands.conversationName(hit.thread);
+      return {
+        kind: "message",
+        key: `message:${hit.id}`,
+        title: snippet(hit.text, query),
+        ...(hit.from === "owner" && hisOwnWords(hit) ? { titleTyped: true as const } : {}),
+        detail: `${hit.from === "owner" ? "You" : RIVET_NAME} in ${name?.title ?? "a conversation"}`,
+        ...(name?.typed ? { detailTyped: name.title } : {}),
+        at: hit.at,
+        open: { type: "message", id: hit.id },
+      };
+    });
     json(response, 200, { results: [...titles, ...said] });
   });
 

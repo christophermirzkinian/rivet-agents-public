@@ -257,9 +257,11 @@ const CONTROLS: UsageId[] = [
     ["answered.show-done", "Answered: show done"],
     ["answered.reopen", "Reopen a card"],
     ["answered.send-again", "Send a reopen again"],
+    ["answered.retry", "Try again when Answered could not be read", { added: "2026-12-05" }],
   ]),
   ...group("control", "Search", [
     ["search.enter", "Enter in Search"],
+    ["search.retry", "Try again when the history search failed", { added: "2026-12-05" }],
     ...(["card", "coming", "shipped", "waiting", "answer", "worker", "pr", "app", "timeline", "agent", "chat"].map(
       (hit): Entry => [`search.hit.${hit}`, `Search result: ${hit}`],
     )),

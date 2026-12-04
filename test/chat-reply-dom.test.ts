@@ -44,7 +44,7 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
   if (readHeld && path === "/api/chat") await readHeld;
   return json(path === "/api/chat" ? { messages: history, older: null, labels } : EMPTY_LIST);
 }
-let labels: Record<string, { title: string }>;
+let labels: Record<string, { title: string; titleTyped?: true }>;
 
 let listeners: Record<string, ((event: { data: string }) => void)[]> = {};
 /** While set, a POST, or a read of Chat, waits for it. */
@@ -428,6 +428,9 @@ describe("reply in chat", () => {
       // A line from before the typed mark, and a quote of his line that is not on the page.
       { id: "c8", from: "owner", text: "Rivet, what's next?", at: "2030-01-01T00:00:07.000Z", status: "replied" },
       { id: "h9", from: "rivet", text: "Next up.", at: "2030-01-01T00:00:08.000Z", replyTo: "long-gone", quote: { from: "owner", text: "Is Rivet Ops up?" } },
+      // The quote carries the quoted line's stored marks: his typed line that reads like a tap, and a card answer.
+      { id: "h10", from: "rivet", text: "Waiting.", at: "2030-01-01T00:00:09.000Z", replyTo: "gone-1", quote: { from: "owner", text: "Approved, but Rivet must wait", typed: true } },
+      { id: "h11", from: "rivet", text: "Asked.", at: "2030-01-01T00:00:10.000Z", replyTo: "gone-2", quote: { from: "owner", text: "Ask Rivet", card: "card-x" } },
     );
     const stop = showRivetWords(root);
     try {
@@ -440,6 +443,51 @@ describe("reply in chat", () => {
       expect(bubble("h7").querySelector(".chat-quote-text")!.textContent).toBe("Stop this: Rivet Ops cleanup");
       expect(bubble("c8").querySelector(".chat-body")!.textContent).toBe("Rivet, what's next?");
       expect(bubble("h9").querySelector(".chat-quote-text")!.textContent).toBe("Is Rivet Ops up?");
+      expect(bubble("h10").querySelector(".chat-quote-text")!.textContent).toBe("Approved, but Rivet must wait");
+      expect(bubble("h11").querySelector(".chat-quote-text")!.textContent).toBe("Ask Rivet");
+    } finally {
+      stop();
+    }
+  });
+
+  it("his words in a card answer, his line's More, and a conversation he named keep the old name; agent words beside them read Rivet", async () => {
+    const { showRivetWords } = await import("../web/src/rivet-words.js");
+    history.push(
+      { id: "c3", from: "owner", text: "Comment: Rivet, make it bigger\nRivet note", at: "2030-01-01T00:00:03.000Z", status: "sent", card: "card-x", cardTitle: "Rivet Ops card", threadId: "c3" },
+      { id: "c4", from: "owner", text: "Chose: Ask Rivet\nTell Rivet", at: "2030-01-01T00:00:04.000Z", status: "sent", card: "card-y", cardTitle: "Rivet Ops plan", threadId: "c3" },
+      { id: "c5", from: "owner", text: "Rivet, what's next?", at: "2030-01-01T00:00:05.000Z", status: "replied", typed: true, threadId: "c3" },
+      { id: "h6", from: "rivet", text: "Next up.", at: "2030-01-01T00:00:06.000Z", threadId: "c3" },
+      { id: "c7", from: "owner", text: "Stop this: Rivet Ops cleanup", at: "2030-01-01T00:00:07.000Z", status: "replied", threadId: "c3" },
+      { id: "h8", from: "rivet", text: "Stopped.", at: "2030-01-01T00:00:08.000Z", threadId: "c1" },
+    );
+    labels = { c3: { title: "Rivet's mind", titleTyped: true }, c1: { title: "Rivet Ops" } };
+    const stop = showRivetWords(document.body);
+    try {
+      chat.mount(root);
+      await settle();
+      // The card's title sits in its quote marks (.): the title reads Rivet, his comment and notes as he typed them.
+      expect(bubble("c3").querySelector(".chat-body")!.textContent).toMatch(/^You commented on .Rivet Ops card.: Rivet, make it bigger · Rivet note$/);
+      expect(bubble("c4").querySelector(".chat-body")!.textContent).toMatch(/^You answered .Rivet Ops plan.: Ask Rivet · Tell Rivet$/);
+      openLine("h6");
+      expect(bubble("h6").querySelector(".chat-meta")!.textContent).toContain(" · Rivet's mind");
+      openLine("h8");
+      expect(bubble("h8").querySelector(".chat-meta")!.textContent).toContain(" · Rivet Ops");
+      replyOn("h6").click();
+      await settle();
+      expect(bar().textContent).toContain("Replying to Rivet's mind");
+      const sheetTitle = () => document.querySelector(".chat-more-sheet .sheet-title")!.textContent;
+      moreOn("c5")!.click();
+      await settle();
+      expect(sheetTitle()).toBe("Rivet, what's next?");
+      closeSheet();
+      moreOn("c7")!.click();
+      await settle();
+      expect(sheetTitle()).toBe("Stop this: Rivet Ops cleanup");
+      closeSheet();
+      moreOn("c3")!.click();
+      await settle();
+      expect(sheetTitle()).toMatch(/^You commented on .Rivet Ops card.: Rivet, make it bigger · Rivet note$/);
+      closeSheet();
     } finally {
       stop();
     }

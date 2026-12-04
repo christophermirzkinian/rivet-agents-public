@@ -74,14 +74,14 @@ test("codexRows: every window named, shortest first, the week's row carries cred
       { mask: "bb***", limits: weekly },
       { mask: "cc***", note: "stale", limits: both },
       { mask: "zz***", limits: null },
-      { mask: "so***", note: "signed out", limits: null },
+      { mask: "dd***", note: "signed out", limits: null },
     ]),
     [
       { kind: "codex_1_week", label: "bb***, week", percent: 47, severity: "normal", resetsAt: "2025-10-09T08:53:20.000Z", active: false, credits: 61900.4, unlimited: false },
       { kind: "codex_2_5hr", label: "cc***, 5 hr (stale)", percent: 12, severity: "normal", resetsAt: "2025-10-09T06:06:40.000Z", active: false },
       { kind: "codex_2_week", label: "cc***, week (stale)", percent: 100, severity: "critical", resetsAt: "2025-10-09T08:53:20.000Z", active: false, credits: null, unlimited: true },
       { kind: "codex_3", label: "zz*** (no reading)", percent: 0, severity: "normal", resetsAt: null, active: false },
-      { kind: "codex_4", label: "so*** (signed out, no reading)", percent: 0, severity: "normal", resetsAt: null, active: false },
+      { kind: "codex_4", label: "dd*** (signed out, no reading)", percent: 0, severity: "normal", resetsAt: null, active: false },
     ],
   );
   const busy = parseCodexLimits(reply({ primary: { usedPercent: 90, windowDurationMins: 10080, resetsAt: 1 }, credits: { unlimited: false, balance: "0" } }));

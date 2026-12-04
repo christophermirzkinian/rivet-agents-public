@@ -1,7 +1,8 @@
 import { MIN_QUERY, type SearchItem } from "../../../src/shared/search.js";
 import * as cmd from "../command-api.js";
 import { maybeWhen } from "../../../src/shared/when.js";
-import { h, svg } from "../dom.js";
+import { h, svg, type Child } from "../dom.js";
+import { TYPED, typedEnd } from "../rivet-words.js";
 
 // Chat's own search: one bar over conversation titles and message text, from /api/chat/search.
 // A hit opens its conversation at that message. The bar is made once per mount, so a redraw of the list never takes
@@ -10,6 +11,13 @@ import { h, svg } from "../dom.js";
 const DEBOUNCE_MS = 180;
 const CLEAR =
   '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>';
+
+/** A hit's detail and time, "You in <conversation> · <time>", with his own words in it as he typed them. */
+function detailOf(hit: SearchItem): Child[] {
+  const at = maybeWhen(hit.at);
+  if (!hit.detail) return [at ?? ""];
+  return [...typedEnd(hit.detail, hit.detailTyped), at ? ` · ${at}` : null];
+}
 
 export interface ChatSearch {
   el: HTMLElement;
@@ -68,8 +76,8 @@ export function chatSearch(open: (id: string, whole: boolean) => void, changed: 
               attrs: { type: "button", "data-open": hit.open.type === "message" ? hit.open.id : "", "data-use": "chat.search.hit" },
               on: { click: () => pick(hit) },
             },
-            h("span", { class: "chat-search-title" }, hit.title),
-            h("span", { class: "chat-search-detail" }, [hit.detail, maybeWhen(hit.at)].filter(Boolean).join(" · ")),
+            h("span", { class: "chat-search-title", attrs: hit.titleTyped ? { [TYPED]: "" } : {} }, hit.title),
+            h("span", { class: "chat-search-detail" }, ...detailOf(hit)),
           ),
         ),
       ),

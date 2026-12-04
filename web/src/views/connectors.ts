@@ -6,7 +6,7 @@ import { CLAUDE_CODE, type ConnectorAccount, type ConnectorService, type SigninM
 import { when } from "../../../src/shared/when.js";
 import { ApiError, getSignin, sendSigninCode, startSignin } from "../api.js";
 import { logoOf } from "../connector-logos.js";
-import { h, svg } from "../dom.js";
+import { describe, h, svg } from "../dom.js";
 import { closeInfoTip, infoTip } from "./info-tip.js";
 import { loadConnectors, opsData, watchOps } from "../ops-data.js";
 import { signedInByCode } from "../session.js";
@@ -42,6 +42,7 @@ let input: HTMLInputElement | null = null;
 let list: HTMLElement | null = null;
 
 const POLL_MS = 2_000;
+const SIGNIN_DIDNT_START = "The sign-in didn't start. Try again.";
 
 /** The sign-in this sheet started: its last status, or the words it ended on before it had one. */
 interface Run {
@@ -216,7 +217,7 @@ async function begin(service: ConnectorService, mode: SigninMode, account?: Conn
     take(mine, await startSignin({ service: service.id as SigninService, mode, ...(account ? { account: account.id } : {}) }));
   } catch (err) {
     if (run !== mine) return;
-    mine.word = err instanceof ApiError && err.status < 500 ? err.message : "The sign-in didn't start. Try again.";
+    mine.word = err instanceof ApiError && err.status < 500 ? describe(err, SIGNIN_DIDNT_START) : SIGNIN_DIDNT_START;
     paint();
   }
 }

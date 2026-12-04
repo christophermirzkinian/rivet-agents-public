@@ -8,6 +8,7 @@ import { answeredTab, askDone, CHAT_TOLD, NO_ANSWERED, noAnsweredIn, openTab, re
 import { app, changed, refresh, resetSession } from "../web/src/state.js";
 import { resetAnsweredFilters, showAnswered } from "../web/src/views/answered.js";
 import { resetFeed } from "../web/src/views/feed.js";
+import { STALE_WORDS } from "../web/src/views/reading.js";
 import { isDesk } from "../web/src/desk.js";
 import { mountShell } from "../web/src/views/shell.js";
 import { stubCanvas } from "./canvas-stub.js";
@@ -267,14 +268,43 @@ describe("Cards › Answered", () => {
     expect(band()?.dataset.told).toBe("told");
   });
 
-  it("a read that failed is tried again, with nothing else changing", async () => {
+  it("a first read that failed says so with Try again, and is tried again by itself too", async () => {
     answeredFails = 1;
     await signIn();
     await toAnswered();
     expect(rows()).toHaveLength(0);
-    expect(document.querySelector(".ans")?.getAttribute("aria-busy")).toBe("true");
+    expect(document.querySelector(".ans")?.getAttribute("aria-busy")).toBeNull();
+    expect(document.querySelector(".ans-empty")?.textContent).toBe("Couldn't load Answered.");
     await settle(11_000);
-    expect(rows().map((one) => one.dataset.card)).toEqual(["banner", "pear", "billing"]);
+    expect(rows().map((one) => one.dataset.card)).toEqual(answered.map((one) => one.card.id));
+    expect(document.querySelector(".ans-retry")).toBeNull();
+  });
+
+  it("Try again on a failed first read reads the list at once, and stays pressable when it fails again", async () => {
+    answeredFails = 2;
+    await signIn();
+    await toAnswered();
+    const retry = () => document.querySelector<HTMLButtonElement>(".ans-retry")!;
+    expect(retry().disabled).toBe(false);
+    retry().click();
+    await settle();
+    expect(document.querySelector(".ans-empty")?.textContent).toBe("Couldn't load Answered.");
+    expect(retry().disabled).toBe(false);
+    retry().click();
+    await settle();
+    expect(rows().map((one) => one.dataset.card)).toEqual(answered.map((one) => one.card.id));
+  });
+
+  it("a refresh that fails keeps the list under the stale line, which goes at the next read that lands", async () => {
+    await signIn();
+    await toAnswered();
+    expect(document.querySelector(".ans .reading-stale")).toBeNull();
+    answeredFails = 1;
+    await settle(61_000);
+    expect(rows().map((one) => one.dataset.card)).toEqual(answered.map((one) => one.card.id));
+    expect(document.querySelector(".ans .reading-stale")?.textContent).toBe(STALE_WORDS);
+    await settle(11_000);
+    expect(document.querySelector(".ans .reading-stale")).toBeNull();
   });
 
   it("a Send again that failed can be pressed again", async () => {
@@ -330,7 +360,7 @@ describe("Cards › Answered", () => {
     answered = answered.map((one) => (one.card.id === "banner" ? { ...one, card: { ...one.card, rev: "banner-9" } } : one));
     await reopenRow("banner");
     expect(againPosts).toHaveLength(1);
-    expect(document.querySelector(".toast.flash")?.textContent).toBe("this card changed; look again");
+    expect(document.querySelector(".toast.flash")?.textContent).toBe("This card changed; look again.");
     expect(side()).toBe("done");
     expect(band()).toBeNull();
   });

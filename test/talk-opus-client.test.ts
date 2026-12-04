@@ -323,7 +323,7 @@ test("a card tap is kept while Talk is switched off, and dropped only when its t
   find(TALK_USE.cardAsk)!.click();
   await vi.waitFor(() => expect(posted(TALK_PATH.answer(talk.id))).toHaveLength(2), { timeout: 3_000 });
   await vi.waitFor(() => expect(localStorage.getItem("talk.opus.answers")).toBeNull());
-  expect(find(TALK_USE.offline)?.textContent).toBe("no such talk");
+  expect(find(TALK_USE.offline)?.textContent).toBe("No such talk.");
   expect((find(TALK_USE.cardAsk) as HTMLButtonElement).disabled).toBe(false);
 });
 

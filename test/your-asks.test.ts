@@ -29,6 +29,11 @@ describe("Your asks", () => {
     expect(open[0]!.sub).toContain("#7");
   });
 
+  it("shows a row's words as you typed them only when the server says they are your typed words", () => {
+    const { open } = askRows([ask("typed", { words: "Rivet, ship it", wordsTyped: true }), ask("mine", { words: "Rivet check" })], NOW);
+    expect(open.map((row) => [row.id, row.typed === true])).toEqual(expect.arrayContaining([["typed", true], ["mine", false]]));
+  });
+
   it("opens a needs-you ask's card, and says it needs you", () => {
     const { open } = askRows([ask("n", { stage: "needs-you", cardId: "c-1" })], NOW);
     expect(open[0]).toMatchObject({ tone: "needs", go: { card: "c-1" } });

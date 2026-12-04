@@ -2036,6 +2036,20 @@ describe("the crew on the feed", () => {
     expect(root.querySelector(".card.top .card-thread")).toBeNull();
   });
 
+  it("keeps the conversation's title on a card's top line as typed when it is the owner's own words, and its label with it", async () => {
+    needs = [need("a", "a1"), need("b", "b1")];
+    cardLinks = [{ card: "a", thread: "t-login", title: "Rivet login", titleTyped: true, round: 2 }];
+    await signIn();
+    const line = root.querySelector<HTMLButtonElement>(".card.top .card-head .card-thread")!;
+    expect(line.textContent).toBe("Round 2 · Rivet login");
+    expect(line.querySelector("[data-typed]")!.textContent).toBe("Rivet login");
+    expect(line.hasAttribute("data-typed-label")).toBe(true);
+    cardLinks = [{ card: "a", thread: "t-login", title: "Login", round: 2 }];
+    await signIn();
+    const plain = root.querySelector<HTMLButtonElement>(".card.top .card-head .card-thread")!;
+    expect([plain.querySelector("[data-typed]"), plain.hasAttribute("data-typed-label")]).toEqual([null, false]);
+  });
+
   it.each([
     ["Pip", "Pip"],
     [null, "Agent"],
@@ -3618,7 +3632,7 @@ describe("counts and search follow-ups", () => {
     root.querySelector<HTMLButtonElement>(".ans-row .ans-reopen")!.click();
     await settle(0);
     expect(againPosts).toHaveLength(1);
-    expect(root.querySelector(".toast.flash")?.textContent).toBe("this card changed; look again");
+    expect(root.querySelector(".toast.flash")?.textContent).toBe("This card changed; look again.");
     expect(segment()).toBe("done");
   });
 
@@ -4294,7 +4308,7 @@ describe("a merge-ready card in a window a device code alone signed in", () => {
       actionButton("Approve").click();
       await settle(6000);
       expect(posts).toHaveLength(2);
-      expect(root.querySelector(".card-error")?.textContent).toContain("sign in with a passkey");
+      expect(root.querySelector(".card-error")?.textContent).toContain("Sign in with a passkey");
     });
   });
 });

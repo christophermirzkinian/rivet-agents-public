@@ -186,6 +186,8 @@ export interface ThreadSummary {
   /** The id of the thread's first message. */
   id: string;
   title: string;
+  /** The title is the owner's own words (his rename, or his own first line): it shows as he typed it. */
+  titleTyped?: true;
   /** Null: nothing is open on it and it has gone quiet, or Rivet only posted a note (Idle). */
   status: ThreadStatus | null;
   /** Where the status came from (STATUS_SOURCES); statusText says it in words. */
@@ -266,6 +268,8 @@ export interface CardThread {
   card: string;
   thread: string;
   title: string;
+  /** The title is the owner's own words (ThreadSummary.titleTyped): it shows as he typed it. */
+  titleTyped?: true;
   round: number;
 }
 

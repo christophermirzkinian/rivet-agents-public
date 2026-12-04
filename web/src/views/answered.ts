@@ -7,10 +7,12 @@ import { localDay } from "../day.js";
 import { askDone, CHAT_TOLD, noAnsweredIn, REOPEN, reopenedBand, SEND_AGAIN, SHOW_DONE, YES, youAnswered, youSaidCalledOff, youSaidUnderWay, type ChatTold } from "../../../src/shared/words.js";
 import * as api from "../api.js";
 import { answerState } from "../answer-state.js";
-import { button, h } from "../dom.js";
+import { button, describe, h } from "../dom.js";
+import { TYPED } from "../rivet-words.js";
 import { onSessionReset, StaleSession } from "../session.js";
 import { app, cardState, changed, macOffline, refresh, sameSession, subscribe } from "../state.js";
 import { showCard, showSegment } from "./feed.js";
+import { failedWords, STALE_WORDS } from "./reading.js";
 import { flash } from "./toast.js";
 
 // Cards › Answered:
@@ -28,6 +30,8 @@ let data: AnsweredResponse | null = null;
 /** The dataRev the list was last read at: a poll that changed the board or the answers reads it again. */
 let readRev = -1;
 let reading = false;
+/** The last read failed: with no list yet Answered says so with Try again; over a list, the shared stale line. */
+let failed = false;
 /** The next read while a chat is being told, so its band turns without another redraw, or after a read failed. */
 let againTimer: ReturnType<typeof setTimeout> | null = null;
 /**
@@ -83,6 +87,7 @@ onSessionReset(() => {
   if (againTimer) clearTimeout(againTimer);
   againTimer = null;
   found = null;
+  failed = false;
   busy.clear();
 });
 
@@ -106,6 +111,7 @@ async function readAnswered(): Promise<void> {
   reading = true;
   const rev = app.dataRev;
   const current = sameSession();
+  let redraw = false;
   try {
     const next = await api.getAnswered();
     if (!current()) return;
@@ -115,15 +121,31 @@ async function readAnswered(): Promise<void> {
     if (againTimer) clearTimeout(againTimer);
     againTimer = null;
     readAgainIn(next.reopened.some((reopen) => chatTold(reopen) === "telling") ? AGAIN_MS : READ_EVERY_MS);
-    if (!same) changed();
+    const was = failed;
+    failed = false;
+    if (!same || was) changed();
   } catch {
-    // Tried again in 10 s, or at the next poll that changes the board; the switch keeps the last count it read.
+    // Tried again in 10 s, or at the next poll that changes the board; the switch keeps the last count it read, and
+    // the list says the read failed.
     if (!current()) return;
     readRev = rev;
     readAgainIn(AGAIN_MS);
+    // Redrawn once `reading` is clear, so Try again is pressable; with no list, a retry that fails again redraws too.
+    const was = failed;
+    failed = true;
+    if (!was || !data) redraw = true;
   } finally {
     if (current()) reading = false;
   }
+  if (redraw && current()) changed();
+}
+
+/** Try again on a failed first read: reads now, rather than when the 10 s retry runs. */
+function retry(): void {
+  if (reading) return;
+  void readAnswered();
+  // The redraw shows Try again pressed while the read is out.
+  changed();
 }
 
 /** Answered N on the switch: the rows Show done leaves; null until the list has loaded once. Drawing it reads the list when that is due. */
@@ -156,7 +178,10 @@ function withAnswer(line: string, reply: Reply): (HTMLElement | string)[] {
   const answer = answerText(reply);
   const at = line.indexOf(answer);
   if (at < 0) return [line];
-  return [h("span", {}, line.slice(0, at)), h("b", { class: `ans-word ${tone(reply)}` }, answer), h("span", {}, line.slice(at + answer.length))];
+  const typed = reply.text?.trim();
+  // answerText ends with his words in their quote marks: the word and the marks read as the page, his words as typed.
+  const word = typed ? [answer.slice(0, answer.length - typed.length - 1), h("span", { attrs: { [TYPED]: "" } }, typed), answer.slice(-1)] : [answer];
+  return [h("span", {}, line.slice(0, at)), h("b", { class: `ans-word ${tone(reply)}` }, ...word), h("span", {}, line.slice(at + answer.length))];
 }
 
 /**
@@ -181,7 +206,7 @@ async function reopen(entry: AnsweredCard): Promise<void> {
     if (error instanceof StaleSession || !current()) return;
     busy.delete(id);
     changed();
-    flash(error instanceof Error ? error.message : "Could not open the card again. Try again.", "error");
+    flash(describe(error, "Could not open the card again. Try again."), "error");
     readRev = -1;
     await refresh();
     return;
@@ -204,7 +229,7 @@ async function sendAgain(reopenId: string): Promise<void> {
     await api.sendReopenAgain(reopenId);
   } catch (error) {
     if (error instanceof StaleSession || !current()) return;
-    flash(error instanceof Error ? error.message : "Could not send it again. Try again.", "error");
+    flash(describe(error, "Could not send it again. Try again."), "error");
   }
   if (!current()) return;
   busy.delete(reopenId);
@@ -282,9 +307,18 @@ function filters(): HTMLElement {
 
 /** Decide › Answered: Show done, then the rows they keep, newest first and grouped by local day. */
 export function answeredList(): HTMLElement {
-  if (!data) return h("section", { class: "ans", attrs: { "aria-label": "Answered", "aria-busy": "true" } });
+  if (!data)
+    return failed
+      ? h(
+          "section",
+          { class: "ans", attrs: { "aria-label": "Answered" } },
+          h("p", { class: "feed-quiet ans-empty", attrs: { role: "status" } }, failedWords("Answered")),
+          button("Try again", retry, "primary ans-retry", reading, "answered.retry"),
+        )
+      : h("section", { class: "ans", attrs: { "aria-label": "Answered", "aria-busy": "true" } });
+  const stale = failed ? h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS) : null;
   const all = entries();
-  if (!all.length) return h("section", { class: "ans", attrs: { "aria-label": "Answered" } }, filters(), h("p", { class: "feed-quiet ans-empty" }, noneLine()));
+  if (!all.length) return h("section", { class: "ans", attrs: { "aria-label": "Answered" } }, filters(), stale, h("p", { class: "feed-quiet ans-empty" }, noneLine()));
   const days: { day: string; at: string; rows: AnsweredCard[] }[] = [];
   for (const entry of all) {
     const day = localDay(entry.reply.at);
@@ -296,6 +330,7 @@ export function answeredList(): HTMLElement {
     "section",
     { class: "ans", attrs: { "aria-label": "Answered" } },
     filters(),
+    stale,
     ...days.flatMap(({ at, rows }) => [h("h2", { class: "ans-day" }, dayHeading(at)), h("ol", { class: "ans-list" }, ...rows.map((entry) => row(entry, reopens(entry))))]),
   );
   if (found && !found.scrolled) {

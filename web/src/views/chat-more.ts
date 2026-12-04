@@ -1,7 +1,7 @@
 // A line's More: the line on top, then Read aloud, Copy, Share and Open card, on the shared bottom sheet; a thing's
 // line adds Stop it, which its own page had before Chat took the page's place.
 import { agentName } from "../cloud-agent.js";
-import { h, ICONS, svg } from "../dom.js";
+import { h, ICONS, svg, type Child } from "../dom.js";
 import { say } from "../voice.js";
 import { copyText } from "./agents-copy.js";
 import { closeSheet, openSheet } from "./sheet.js";
@@ -16,8 +16,10 @@ const CARD =
   '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M8 10h8M8 14h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>';
 
 export interface MoreFor {
-  /** The line, the sheet's top line. */
-  line: string;
+  /** The line, the sheet's top line: as nodes for a card answer of his, his words in it as he typed them (answerNodes). */
+  line: string | Child[];
+  /** The line is his own words (hisOwnWords): the sheet's top line shows them as he typed them. */
+  typed?: boolean;
   /** Rivet's words to read aloud; null on his own line or one with no words. */
   listen: string | null;
   /** The words Copy puts on the clipboard; null with none. */
@@ -71,6 +73,6 @@ export function openMore(more: MoreFor): void {
     },
     "Close",
     undefined,
-    { className: "chat-more-sheet", use: "chat.more" },
+    { className: "chat-more-sheet", use: "chat.more", typedTitle: more.typed },
   );
 }

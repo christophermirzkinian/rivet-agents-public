@@ -102,6 +102,11 @@ describe("Stale Ops records clear themselves", () => {
     expect(staleRecords([ci], readings({ github: github({ runs: [run("failure", "2026-10-13T00:00:00Z"), nightly, dispatched] }) }))).toEqual([]);
   });
 
+  it("leaves a backlog ci record whose workflow has no run in the reading: the reading is a window of runs, not every workflow", () => {
+    const aged = status({ kind: "ci", key: opsStatusKey("ci", "Docs check"), state: "backlog" });
+    expect(staleRecords([aged], readings({ github: github({ runs: [run("success", "2026-10-13T00:00:00Z")] }) }))).toEqual([]);
+  });
+
   it("sets a schedule record fixed once its next run passes", () => {
     const record = status({ kind: "schedule", key: "nightly" });
     const schedule = (result: string, at: string, runs?: { at: string; result: string }[]) => [{ id: "nightly", source: "github", lastRun: { at, result }, runs }] as unknown as Schedule[];

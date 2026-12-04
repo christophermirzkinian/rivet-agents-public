@@ -117,7 +117,9 @@ export function registerBacklog(
     const reading = ops.get("backlog");
     // Each stage has its own cap, so parked asks never crowd out one not started.
     const pins = store.boxPins();
-    const asks: BacklogAsk[] = [...store.listAsks({ stage: "queued", limit: MAX_BACKLOG_ASKS }), ...store.listAsks({ stage: "parked", limit: MAX_BACKLOG_ASKS })]
+    const listed = [...store.listAsks({ stage: "queued", limit: MAX_BACKLOG_ASKS }), ...store.listAsks({ stage: "parked", limit: MAX_BACKLOG_ASKS })];
+    const typed = store.typedAskIds(listed);
+    const asks: BacklogAsk[] = listed
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
       .map((ask) => ({
         id: ask.id,
@@ -131,6 +133,7 @@ export function registerBacklog(
         ...(ask.issue !== undefined ? { issue: ask.issue } : {}),
         ...(ask.chat ? { chat: ask.chat } : {}),
         ...(ask.why ? { why: ask.why } : {}),
+        ...(typed.has(ask.id) ? { wordsTyped: true as const } : {}),
       }));
     const started = openAsks().flatMap((ask) => (ask.source?.startsWith("backlog:") ? (startOf(ask) ?? []) : []));
     const body: BacklogResponse = {

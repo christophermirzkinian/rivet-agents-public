@@ -439,6 +439,17 @@ describe("chat", () => {
     // An id it does not know answers nothing: refused, not stored without a quote (2026-11-16).
     const unknown = await fetch(`${server.base}/api/bridge/say`, { method: "POST", headers: bearer(BOARD_TOKEN), body: JSON.stringify({ text: "Hm.", replyTo: "gone" }) });
     expect(unknown.status).toBe(404);
+    // A quote of the owner's typed line carries the line's typed mark, as the line itself does.
+    const typedLine = (await (await post("/api/chat", { clientId: clientId(), text: "Approved, but wait", typed: true })).json()) as AuditEntry;
+    const typedAnswer = (await (
+      await fetch(`${server.base}/api/bridge/say`, { method: "POST", headers: bearer(BOARD_TOKEN), body: JSON.stringify({ text: "Waiting.", replyTo: typedLine.id }) })
+    ).json()) as ChatMessage;
+    expect(typedAnswer.quote).toEqual({ from: "owner", text: "Approved, but wait", typed: true });
+    const read = (await (await fetch(`${server.base}/api/chat`, { headers: { cookie } })).json()) as ChatPage;
+    expect(read.messages.find((message) => message.id === typedAnswer.id)?.quote).toEqual({ from: "owner", text: "Approved, but wait", typed: true });
+    // His reply to that line sends the bridge a quote of just its sender and words: the bridge refuses any other shape.
+    const reply = (await (await post("/api/chat", { clientId: clientId(), text: "Go now", typed: true, replyTo: typedLine.id })).json()) as AuditEntry;
+    expect(reply.quote).toEqual({ from: "owner", text: "Approved, but wait" });
     stream.abort();
   });
 
@@ -551,6 +562,14 @@ describe("chat windows", () => {
       outcome: "cancelled",
       back: { ids: [reply.id], clientIds: [`c-${reply.id}`], text: "yes, do it", images: [], files: [], replyTo: "h1", quote: { from: "rivet", text: "Ship it?" } },
     });
+  });
+
+  it("a cancelled reply to his typed line comes back with the line's typed mark", () => {
+    const line = add(0, { text: "Approved, but wait", typed: true } as never).entry;
+    expect(flush(BATCH_QUIET_MS)).toHaveLength(1);
+    const reply = add(BATCH_QUIET_MS + 1_000, { text: "go now", replyTo: line.id, quote: store.quoteOf(line.id)! } as never).entry;
+    const cancelled = store.cancelChat(reply.id, new Date(T0 + BATCH_QUIET_MS + 2_000).toISOString());
+    expect(cancelled).toMatchObject({ outcome: "cancelled", back: { replyTo: line.id, quote: { from: "owner", text: "Approved, but wait", typed: true } } });
   });
 
   it("Cancel after the sweep has handed a window on takes nothing back", () => {

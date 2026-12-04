@@ -1,4 +1,5 @@
-import { h, inertBehind } from "../dom.js";
+import { h, inertBehind, type Child } from "../dom.js";
+import { shownText, TYPED, TYPED_LABEL } from "../rivet-words.js";
 import { afterOverlayBack, backOffEntry, entryId, pushOverlayEntry } from "../overlay-history.js";
 import { enterScreen, leaveScreen, useTap } from "../usage.js";
 import type { View } from "./view.js";
@@ -154,19 +155,30 @@ export function fitAboveKeyboard(backdrop: HTMLElement): () => void {
  * heading.
  */
 export function openSheet(
-  title: string,
+  title: string | Child[],
   body: View,
   closeLabel = "Close",
   action?: HTMLElement,
-  look: { className?: string; mark?: HTMLElement; cancelFirst?: boolean; use?: string; closeUse?: string } = {},
+  look: { className?: string; mark?: HTMLElement; cancelFirst?: boolean; use?: string; closeUse?: string; typedTitle?: boolean } = {},
 ): void {
   closeSheet();
   const content = h("div", { class: "sheet-body" });
   const close = h("button", { class: "btn", attrs: { type: "button", "data-use": look.closeUse ?? "sheet.close" }, on: { click: () => closeSheet() } }, closeLabel);
-  const heading = h("h2", { class: "sheet-title" }, title);
+  // A title that is his own words stays as he typed it (rivet-words.ts).
+  const typed = look.typedTitle && typeof title === "string";
+  const heading = h("h2", { class: "sheet-title", attrs: typed ? { [TYPED]: "" } : {} }, ...(typeof title === "string" ? [title] : title));
+  const typedPart = !typed && heading.querySelector(`[${TYPED}]`) !== null;
   const panel = h(
     "div",
-    { class: look.className ? `sheet ${look.className}` : "sheet", attrs: { role: "dialog", "aria-modal": "true", "aria-label": title } },
+    {
+      class: look.className ? `sheet ${look.className}` : "sheet",
+      attrs: {
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-label": typedPart ? shownText(heading) : (heading.textContent ?? ""),
+        ...(typed || typedPart ? { [TYPED_LABEL]: "" } : {}),
+      },
+    },
     look.mark ? h("div", { class: "sheet-head" }, look.mark, heading) : heading,
     content,
     action ? h("div", { class: "sheet-foot" }, ...(look.cancelFirst ? [close, action] : [action, close])) : close,

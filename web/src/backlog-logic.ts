@@ -1,7 +1,7 @@
 import type { BacklogAsk, BacklogIssue, BacklogResponse, BacklogStart } from "../../src/shared/backlog.js";
 import type { PullRequest } from "../../src/shared/ops.js";
 import { NO_REPO } from "../../src/shared/repos.js";
-import { shownTitle } from "../../src/shared/short-titles.js";
+import { showsWords, shownTitle } from "../../src/shared/short-titles.js";
 import { clock, isToday, shortDate } from "../../src/shared/when.js";
 import type { Worker } from "../../src/shared/workers.js";
 
@@ -21,6 +21,8 @@ export interface BacklogRow {
   key: string;
   tag: BacklogTag;
   title: string;
+  /** The title is his ask's words as he typed them (Ask.wordsTyped): it shows as he typed it. */
+  typed?: true;
   sub: string;
   /** GitHub's page for an issue or PR. */
   url: string | null;
@@ -65,6 +67,7 @@ function askRow(ask: BacklogAsk, now: number): BacklogRow {
     key: `ask-${ask.id}`,
     tag: ask.stage === "parked" ? "parked" : "start",
     title: shownTitle(ask.short, ask.words),
+    ...(ask.wordsTyped && showsWords(ask.short, ask.words) ? { typed: true as const } : {}),
     sub: join(ask.why, issue, shortDate(ask.createdAt, now)),
     url: ask.issue === undefined || !repo ? null : `https://github.com/${repo}/issues/${ask.issue}`,
     ask,

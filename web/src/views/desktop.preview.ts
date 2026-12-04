@@ -1238,6 +1238,8 @@ const backlog: BacklogResponse = {
 };
 
 const passThrough = window.fetch.bind(window);
+/** How many GETs each ?fail= path has had. */
+const failReads = new Map<string, number>();
 window.fetch = async (input, init) => {
   const url = String(input);
   if (url.startsWith("/media/")) return (await previewMediaFile(url)) ?? passThrough(input, init);
@@ -1246,6 +1248,17 @@ window.fetch = async (input, init) => {
   if (!url.startsWith("/api/")) return passThrough(input, init);
   if (serverDown) return json({ error: "Unavailable" }, 503);
   const method = init?.method ?? "GET";
+  // ?fail=answered|answered-refresh|search: that read fails (answered-refresh after its first lands), so each
+  // failed-read state can be shot.
+  const fail = new URLSearchParams(location.search).get("fail");
+  const failRead = (path: string, after: boolean) => {
+    if (!url.startsWith(path) || method !== "GET") return false;
+    const seen = (failReads.get(path) ?? 0) + 1;
+    failReads.set(path, seen);
+    return !after || seen > 1;
+  };
+  if ((fail === "answered" && failRead("/api/answered", false)) || (fail === "answered-refresh" && failRead("/api/answered", true)) || (fail === "search" && failRead("/api/ops/search", false)))
+    return json({ error: "Unavailable" }, 503);
   const served = board.needs.map((need, i) => ({ ...need, rev: String(i).repeat(16) }));
   if (url === "/api/board") return json({ version: 1, updatedAt: board.updatedAt, board: { ...board, needs: served } });
   if (url === "/api/summary") {

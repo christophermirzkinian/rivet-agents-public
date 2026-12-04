@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Ask } from "../src/shared/asks.js";
 import { PROMISE_KEEPER_ID, type BehaviourRow } from "../src/shared/behaviours.js";
+import { fallbackTitle } from "../src/shared/short-titles.js";
 import { resetSession } from "../web/src/state.js";
 import { behavioursPanel, loadBehaviours } from "../web/src/views/behaviours.js";
 import { chatNotDoneItem, notDone, notDoneList } from "../web/src/views/chat-not-done.js";
@@ -94,6 +95,17 @@ describe("Anything I asked not done?", () => {
     // The late one first, though the one waiting on him was due earlier.
     expect(rows.map((row) => [row.id, row.late])).toEqual([["late", true], ["waits", false]]);
     expect(rows[1]!.time).toMatch(/^Due /);
+  });
+
+  it("shows a title of his typed words as he typed them, never a short line made for it", () => {
+    // The app's list serves every ask a short title: until Haiku names it, the fallback of its words.
+    const rows = notDone(
+      [ask("a", { wordsTyped: true, short: fallbackTitle("Ask a") }), ask("b", { wordsTyped: true, short: "Cards count" }), ask("c", { short: fallbackTitle("Ask c") }), ask("d", { wordsTyped: true })],
+      NOW,
+    );
+    expect(rows.map((row) => [row.id, row.typed === true]).sort()).toEqual([["a", true], ["b", false], ["c", false], ["d", true]]);
+    const list = notDoneList(rows);
+    expect(list.querySelectorAll(".chat-not-done-title[data-typed]")).toHaveLength(2);
   });
 
   it("titles a row by the ask's short line, else its first line, clipped", () => {

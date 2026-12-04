@@ -7,9 +7,10 @@ import { MIN_QUERY, rankSearch, type SearchItem, type SearchTarget } from "../..
 import { ticketOf } from "../../../src/shared/ticket.js";
 import type { Worker } from "../../../src/shared/workers.js";
 import * as api from "../api.js";
-import { h } from "../dom.js";
+import { button, h } from "../dom.js";
 import { opsData, refreshOps } from "../ops-data.js";
 import { app, changed, go, navStamp } from "../state.js";
+import { TYPED, typedEnd } from "../rivet-words.js";
 import { useTap } from "../usage.js";
 import { showAnswered } from "./answered.js";
 import { comingRowRepo, shownComing } from "./board.js";
@@ -28,6 +29,7 @@ import { RIVET_NAME, chatName } from "../../../src/shared/names.js";
 export { registerSearchSource, searchSources, type SearchSource } from "./search-sources.js";
 
 const DEBOUNCE_MS = 180;
+const HISTORY_FAILED = "Couldn't search history.";
 let workers: Worker[] = [];
 onSessionReset(() => {
   workers = [];
@@ -66,6 +68,7 @@ registerSearchSource("replies", () =>
     key: `reply:${reply.id}`,
     title: reply.itemTitle,
     detail: [reply.decision, reply.choice, reply.text].filter(Boolean).join(" "),
+    ...(reply.text ? { detailTyped: reply.text } : {}),
     at: reply.at,
     open: { type: "reply", id: reply.id } as const,
   })),
@@ -124,9 +127,18 @@ const KIND_LABEL: Record<string, string> = {
 
 const KIND_TONE: Record<string, string> = { card: "bad", pr: "info", worker: "warn", timeline: "info" };
 
-/** Every local source's items; a source that throws is left out. */
-export async function localItems(query = ""): Promise<SearchItem[]> {
-  const all = await Promise.all([...searchSources.values()].map((source) => Promise.resolve(query).then(source).catch(() => [] as SearchItem[])));
+/** Every local source's items; a source that throws is left out, and its name added to `failed` when given. */
+export async function localItems(query = "", failed?: string[]): Promise<SearchItem[]> {
+  const all = await Promise.all(
+    [...searchSources].map(([name, source]) =>
+      Promise.resolve(query)
+        .then(source)
+        .catch(() => {
+          failed?.push(name);
+          return [] as SearchItem[];
+        }),
+    ),
+  );
   return all.flat();
 }
 
@@ -193,9 +205,30 @@ export function mount(el: HTMLElement): void {
   });
   const status = h("p", { class: "srch-status", attrs: { role: "status" } }, `Type ${MIN_QUERY} or more letters.`);
   const list = h("ul", { class: "srch-results" });
-  el.replaceChildren(h("div", { class: "srch" }, input, status, list));
+  // A history search that failed says so, with Try again, never a false "No matches."
+  // Pressed, it hides while the search runs, so the field keeps the focus (and Enter); typing hides it too, and its
+  // pending search is dropped for the press's own, so only one goes out.
+  const retry = button(
+    "Try again",
+    () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = null;
+      input.focus();
+      void run();
+    },
+    "ghost srch-retry",
+    false,
+    "search.retry",
+  );
+  retry.hidden = true;
+  el.replaceChildren(h("div", { class: "srch" }, input, status, retry, list));
 
-  const show = (results: SearchItem[], query: string, pending: boolean) => {
+  const show = (results: SearchItem[], query: string, pending: boolean, failed = false) => {
+    retry.hidden = !failed;
+    if (failed) {
+      const found = results.length ? `${results.length} ${results.length === 1 ? "match" : "matches"}. ` : "";
+      status.textContent = `${found}${HISTORY_FAILED}`;
+    }
     list.replaceChildren(
       ...results.map((item) =>
         h(
@@ -205,12 +238,13 @@ export function mount(el: HTMLElement): void {
             "button",
             { class: "srch-hit box", attrs: { type: "button", "data-use": item.kind === "reply" ? "search.hit.answer" : item.kind === "chat" ? "search.hit.agent" : item.kind === "message" ? "search.hit.chat" : `search.hit.${item.kind}` }, on: { click: () => openTarget(item.open) } },
             h("span", { class: `srch-kind t-${KIND_TONE[item.kind] ?? "idle"}` }, KIND_LABEL[item.kind] ?? "Result"),
-            h("span", { class: "srch-title" }, item.title),
-            item.detail ? h("span", { class: "srch-detail" }, item.detail) : null,
+            h("span", { class: "srch-title", attrs: item.titleTyped ? { [TYPED]: "" } : {} }, item.title),
+            item.detail ? h("span", { class: "srch-detail" }, ...typedEnd(item.detail, item.detailTyped)) : null,
           ),
         ),
       ),
     );
+    if (failed) return;
     status.textContent = query.trim().length < MIN_QUERY
       ? `Type ${MIN_QUERY} or more letters.`
       : results.length
@@ -223,21 +257,26 @@ export function mount(el: HTMLElement): void {
   const run = async () => {
     const query = input.value;
     const mine = ++generation;
+    retry.hidden = true;
     if (query.trim().length < MIN_QUERY) return show([], query, false);
-    const local = await localItems(query.trim());
+    // Chat's own history search reads the server too, so its failure counts as a failed history search; the other
+    // sources read only memory.
+    const failed: string[] = [];
+    const local = await localItems(query.trim(), failed);
     if (mine !== generation) return;
     show(rankSearch(local, query, Date.now()), query, true);
     const history = await api.searchHistory(query.trim()).then(
       (response) => response.results,
-      () => [] as SearchItem[],
+      () => null,
     );
     if (mine !== generation) return;
-    show(rankSearch([...local, ...history], query, Date.now()), query, false);
+    show(rankSearch([...local, ...(history ?? [])], query, Date.now()), query, false, history === null || failed.includes("chat-history"));
   };
 
   input.addEventListener("input", () => {
     // An answer to what was typed before never shows under this.
     generation += 1;
+    retry.hidden = true;
     if (timer !== null) window.clearTimeout(timer);
     timer = window.setTimeout(() => void run(), DEBOUNCE_MS);
   });

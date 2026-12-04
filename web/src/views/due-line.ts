@@ -2,10 +2,12 @@ import "./due-line.css";
 
 import { isFinished, type Ask } from "../../../src/shared/asks.js";
 import { NO_REPO } from "../../../src/shared/repos.js";
+import { showsWords } from "../../../src/shared/short-titles.js";
 import { when } from "../../../src/shared/when.js";
 import { stageWord } from "../../../src/shared/words.js";
 import { getAsks } from "../api.js";
 import { h, ICONS, svg } from "../dom.js";
+import { TYPED, TYPED_LABEL } from "../rivet-words.js";
 import { closeSheet, openSheet } from "./sheet.js";
 import { openChatSheet } from "./worker-sheet.js";
 
@@ -63,6 +65,18 @@ export function dueTitle(ask: Ask, conversationTitle?: string | null): string {
   return words.length > TITLE_MAX ? `${words.slice(0, TITLE_MAX - 1).trimEnd()}…` : words;
 }
 
+/** A conversation's title as Chat holds it, and whether it is his own words (ThreadSummary.titleTyped). */
+export type DueConversation = { title: string; typed?: boolean } | null;
+
+/**
+ * Whether dueTitle names the ask by his own words: a conversation title of his, or with none and no title of Haiku's,
+ * his ask's words as he typed them (Ask.wordsTyped). They show as he typed them.
+ */
+export function dueTyped(ask: Ask, conversation?: DueConversation): boolean {
+  if (conversation?.title.trim()) return conversation.typed === true;
+  return ask.wordsTyped === true && showsWords(ask.short, ask.words);
+}
+
 /**
  * The line's parts: "Late <time> · <title>" or "Next <time> · <title>", the time amber when late, and how many
  * more; null when nothing has a time.
@@ -71,11 +85,11 @@ export function dueWords(
   asks: readonly Ask[],
   now: number,
   titleOf: (ask: Ask) => string,
-): { late: number; title: string; time: string; more: number } | null {
+): { late: number; title: string; time: string; more: number; ask: Ask } | null {
   const { late, next } = dueAsks(asks, now);
   const first = late[0] ?? next[0];
   if (!first) return null;
-  return { late: late.length, title: titleOf(first), time: when(first.dueAt!, now), more: late.length + next.length - 1 };
+  return { late: late.length, title: titleOf(first), time: when(first.dueAt!, now), more: late.length + next.length - 1, ask: first };
 }
 
 /** The Chat line an ask was asked in: its `message:` source, else the line it replied to. */
@@ -93,13 +107,14 @@ export interface DueLine {
 }
 
 /** `jump` brings Chat to a line; `conversationTitle` names an ask by its conversation when Chat holds one. */
-export function dueLine(jump: (message: string) => void, conversationTitle: (ask: Ask) => string | null = () => null): DueLine {
+export function dueLine(jump: (message: string) => void, conversationTitle: (ask: Ask) => DueConversation = () => null): DueLine {
   let asks: readonly Ask[] = [];
   let active = true;
   let reads = 0;
   const el = h("button", { class: "icon-btn chat-options chat-due", attrs: { type: "button", "data-use": "chat.due.open" }, on: { click: () => openList() } });
   el.hidden = true;
-  const titleOf = (ask: Ask) => dueTitle(ask, conversationTitle(ask));
+  const titleOf = (ask: Ask) => dueTitle(ask, conversationTitle(ask)?.title);
+  const titleEl = (ask: Ask) => h("strong", { attrs: dueTyped(ask, conversationTitle(ask)) ? { [TYPED]: "" } : {} }, titleOf(ask));
 
   function paint(): void {
     const now = Date.now();
@@ -112,9 +127,12 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
     if (!el.firstChild) el.replaceChildren(svg(ICONS.clock, "icon-btn-icon"));
     if (!words) {
       el.classList.remove("late");
+      el.removeAttribute(TYPED_LABEL);
       return el.setAttribute("aria-label", "Nothing has a time. Show what is done and due");
     }
-    const { late, title, time, more } = words;
+    const { late, title, time, more, ask } = words;
+    // Its label's other words are fixed and never the old name: his title in it is heard as he typed it.
+    el.toggleAttribute(TYPED_LABEL, dueTyped(ask, conversationTitle(ask)));
     el.classList.toggle("late", late > 0);
     // A plain clock, no time on it;
     // a screen reader still hears what is next. Never a bare count of late things (words §3d): it says the late time.
@@ -143,7 +161,7 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
           on: { click: () => go(ask) },
         },
         h("span", { class: "chat-due-row-time" }, late ? `due ${time}` : time),
-        h("span", { class: "chat-due-row-words" }, h("strong", {}, titleOf(ask)), h("small", {}, `${ask.id} · ${stageWord(ask.stage)}`)),
+        h("span", { class: "chat-due-row-words" }, titleEl(ask), h("small", {}, `${ask.id} · ${stageWord(ask.stage)}`)),
       ),
     );
   }
@@ -162,7 +180,7 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
           on: { click: () => go(ask) },
         },
         h("span", { class: "chat-due-row-time" }, when(ask.stageAt, now)),
-        h("span", { class: "chat-due-row-words" }, h("strong", {}, titleOf(ask)), h("small", {}, `${stageWord(ask.stage)} · ${ask.id}${pr ? ` · #${pr}` : ""}`)),
+        h("span", { class: "chat-due-row-words" }, titleEl(ask), h("small", {}, `${stageWord(ask.stage)} · ${ask.id}${pr ? ` · #${pr}` : ""}`)),
       ),
     );
   }

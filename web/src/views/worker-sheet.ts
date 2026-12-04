@@ -10,7 +10,7 @@ import * as api from "../api.js";
 import { needsPlan } from "../cloud-agent.js";
 import * as cmd from "../command-api.js";
 import { stopDictation, withMic } from "../dictation.js";
-import { button, describe, h, inertBehind, keepFocus } from "../dom.js";
+import { button, describe, h, inertBehind, keepFocus, ownerWords } from "../dom.js";
 import { enterScreen, leaveScreen } from "../usage.js";
 import { latestRead } from "../latest-read.js";
 import { STATE_WORDS } from "../crew-words.js";
@@ -345,7 +345,7 @@ function sendBox(getWorker: () => Worker, onStop: (stop: () => void) => void, ab
           follow = cmd.followAction(entry.id, (next) => {
             if (next.status === "failed") {
               progress.el.hidden = true;
-              status.textContent = next.detail?.reason ?? "Not delivered.";
+              status.textContent = ownerWords(next.detail?.reason, "Not delivered.");
               return;
             }
             if (next.status === "cancelled") {

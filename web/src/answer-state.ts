@@ -1,6 +1,7 @@
 import type { Reply } from "../../src/shared/board.js";
 import { when } from "../../src/shared/when.js";
 import { RIVET_NAME, chatName } from "../../src/shared/names.js";
+import { machineText } from "./dom.js";
 
 export type AnswerTone = "ok" | "warn" | "wait" | "acted";
 
@@ -19,6 +20,7 @@ export function answerState(reply: Reply, macOffline = false): { text: string; t
   if (delivery?.lost) return { text: `Didn't reach the chat. ${RIVET_NAME} has been told.`, tone: "warn" };
   if (delivery?.confirmed === false) return { text: "Reached the chat, not confirmed. Check the chat.", tone: "warn" };
   if (delivery) return { text: `Reached ${delivery.target === "chat" ? (delivery.chat ? chatName(delivery.chat) : "the chat") : RIVET_NAME}`, tone: "ok" };
+  if (reply.error && machineText(reply.error)) return { text: "Not delivered yet", tone: "warn" };
   if (reply.error) {
     const error = reply.error.length > SHORT_ERROR ? `${reply.error.slice(0, SHORT_ERROR - 1).trimEnd()}…` : reply.error;
     return { text: `Not delivered yet: ${error}`, tone: "warn" };

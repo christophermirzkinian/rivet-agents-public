@@ -110,6 +110,28 @@ function oldNameWords(text: string): string {
   return out + words(text.slice(from));
 }
 
+/**
+ * The words a tap sends as his (Stop it, Start it or Drop it from Coming, Fix it, Start work) and a card answer's: they
+ * carry agent-written titles, so they read as the rest of the page. Lines from before the typed mark (18 Nov) have no
+ * mark, so these words are how a tap's line is told from his own, as the server's Asked-before fill does.
+ */
+const TAP_WORDS = /^(?:Stop [A-Za-z0-9._-]+:|Start it \(from Coming\)|Drop it \(from Coming\)|Fix it: |Start work on |Approved\b|Dismissed\b|Rejected\b|Chose:|Comment\b|Seen$|Done$)/;
+/**
+ * The lines the server writes as his: a Talk card's ask (routes/talk.ts, its title then its points) and Start work from
+ * a backlog (routes/backlog.ts).
+ */
+const SERVER_LINES =
+  /^(?:[^\n]* \(ask a-\d+, from Talk\)(?:\n|$)|Start work on [\w.-]+\/[\w.-]+ #\d+ \(ask a-\d+\)\. Brief a chat to take it\. https:\/\/github\.com\/\S+$)/;
+
+/**
+ * His own words, left as he typed them (web/src/rivet-words.ts): typed in a box, or any line of his but a tap's, a card
+ * answer or one the server wrote.
+ */
+export function hisOwnWords(message: { text: string; typed?: true; card?: unknown }): boolean {
+  const text = message.text.trimStart();
+  return message.typed === true || (!message.card && !TAP_WORDS.test(text) && !SERVER_LINES.test(text));
+}
+
 /** What a stored-text search looks for: the words you typed, and with Rivet as the old name stored text may still say. */
 export function searchNeedles(query: string): [string, string] {
   return [query, query.replace(/\brivet\b/gi, "Rivet")];

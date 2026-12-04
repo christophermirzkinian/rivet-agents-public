@@ -1319,7 +1319,7 @@ describe("timeline and alerts", () => {
   it("accepts the bridge's Codex credit fields, and rejects a negative figure", () => {
     const limits = [
       { kind: "session", label: "Session (5 hr)", percent: 40, severity: "normal" as const, resetsAt: null, active: true },
-      { kind: "codex_1_week", label: "sa***, week", percent: 93, severity: "warning" as const, resetsAt: null, active: false, credits: 61_467, unlimited: false },
+      { kind: "codex_1_week", label: "dd***, week", percent: 93, severity: "warning" as const, resetsAt: null, active: false, credits: 61_467, unlimited: false },
     ];
     const at = "2026-09-28T02:00:00.000Z";
     expect(claudeUsageSnapshotSchema.safeParse({ at, limits }).success).toBe(true);

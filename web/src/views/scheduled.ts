@@ -10,7 +10,7 @@ import { NO_REPO } from "../../../src/shared/repos.js";
 import { ApiError, call } from "../api.js";
 import * as cmd from "../command-api.js";
 import { latestRead } from "../latest-read.js";
-import { button, describe, h, keepFocus } from "../dom.js";
+import { button, describe, h, keepFocus, ownerWords } from "../dom.js";
 import { changed, sameSession, signedOut, subscribe } from "../state.js";
 import { watchOps } from "../ops-data.js";
 import { onSessionReset, signedInByCode } from "../session.js";
@@ -99,7 +99,7 @@ export async function loadJobs(): Promise<void> {
     loadError = null;
   } catch (failure) {
     if (!current() || !latest()) return;
-    loadError = failure instanceof Error ? failure.message : "Couldn't read the jobs.";
+    loadError = describe(failure, "Couldn't read the jobs.");
   }
   if (`${shown(jobs)}${loadError}` !== was) changed();
 }
@@ -112,7 +112,7 @@ function send(job: Job, op: Op): void {
   changed();
   const settle = (entry: AuditEntry) => {
     const ok = entry.status === "succeeded";
-    pending.set(job.id, { text: entry.detail?.reason ?? (ok ? "Done." : "The Mac did not do it."), tone: ok ? "ok" : "bad" });
+    pending.set(job.id, { text: ownerWords(entry.detail?.reason, ok ? "Done." : "The Mac did not do it."), tone: ok ? "ok" : "bad" });
     // Starting the completion read invalidates every poll begun before the operation landed.
     void loadJobs();
   };

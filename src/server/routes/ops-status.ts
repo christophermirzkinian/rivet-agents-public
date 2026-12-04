@@ -15,6 +15,7 @@ import { MAX_OPS_DISMISSALS, OPS_DISMISS_DAYS, opsDismissPutSchema, type OpsDism
 import { hasBearer, HttpError, json, readJson, requireBearer, requireSameOrigin } from "../httputil.js";
 import { parseRedacted, redactId } from "../redact.js";
 import type { Router } from "./router.js";
+import { noWorkflowHas } from "../ops/auto-clear.js";
 import { isOpeningNote, isPickupLine } from "../../shared/pickup-lines.js";
 import { APP_NAME } from "../../shared/names.js";
 import { parkPickupAsk, reopenPickupAsk } from "../asks/made.js";
@@ -44,6 +45,11 @@ export function register(router: Router): void {
     requireBearer(request, config.boardTokenDigest);
     const { kind, key } = itemOf(url.pathname);
     const ifMatch = parseIfMatch(request.headers["if-match"]);
+    // A new ci record on a key no run in Ops's reading has owns no item (ops/auto-clear.ts noWorkflowHas); one under way may change.
+    // A fixed one, pruned or not yet, counts as none: reopening it is new work on that key.
+    if (kind === "ci" && (store.getOpsStatus(kind, key)?.state ?? "fixed") === "fixed" && noWorkflowHas(router.deps.ops.get("github"), key, now())) {
+      throw new HttpError(400, `no run in Ops's GitHub reading has the ci key "${key}", so no Ops item does: rivet status key ci "<workflow name>" [--repo <owner/name>] gives a workflow's key`);
+    }
     const parsed = parseRedacted(opsStatusPutSchema, await readJson(request, BODY_MAX));
     if (!parsed.success) {
       json(response, 400, { error: "invalid status", issues: parsed.error.issues.slice(0, 20) });

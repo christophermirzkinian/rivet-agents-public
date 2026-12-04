@@ -184,8 +184,7 @@ export function noteWaiting(progress: Progress, waiting: boolean, now = Date.now
 function uploadError(error: unknown, progress: Progress): string {
   if (error instanceof ApiError && error.status === 507) return FILE_NO_ROOM;
   if (error instanceof ApiError && (error.status === 0 || error.status >= 500)) return stoppedAt(progress);
-  if (error instanceof ApiError && error.message.startsWith("Request failed")) return FILE_FAILED;
-  return describe(error);
+  return describe(error, FILE_FAILED);
 }
 
 /** The documents uploading now, in every strip: the screen stays on while there is one (a-18). */
@@ -413,7 +412,7 @@ export function photosControl(state: PhotosState, options: { onChange(): void; o
       if (!present(photo)) return;
       if (photo.preview) URL.revokeObjectURL(photo.preview);
       photo.preview = null;
-      photo.error = photo.doc && photo.progress ? uploadError(error, photo.progress) : describe(error);
+      photo.error = photo.doc && photo.progress ? uploadError(error, photo.progress) : describe(error, photo.doc ? FILE_FAILED : PHOTO_FAILED);
       if (error instanceof ApiError && error.status === 401) options.onSignedOut();
     } finally {
       if (present(photo)) {

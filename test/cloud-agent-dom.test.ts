@@ -794,7 +794,7 @@ describe("the agent's name in the app's words", () => {
 
   function words(): Record<string, unknown> {
     app.notice = "Request failed (500)";
-    openMore({ line: "a line", listen: null, copy: null, share: null, card: null, stop: () => {} });
+    openMore({ line: "a line", typed: false, listen: null, copy: null, share: null, card: null, stop: () => {} });
     return {
       desk: READ_WORDS.failed,
       offline: offlineBar()!.querySelector(".feed-offline-t")!.textContent,

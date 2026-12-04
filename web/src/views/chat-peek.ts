@@ -18,6 +18,7 @@ import { PROJECTS, WORKSHOPS, type Workshop } from "../../../src/shared/workshop
 import * as api from "../api.js";
 import { pinBox } from "./box-pin.js";
 import { h, ICONS, svg } from "../dom.js";
+import { TYPED } from "../rivet-words.js";
 import { rivet } from "../rivet/rivet.js";
 import { mediaName } from "./card-media.js";
 import { fetchDocument } from "./documents.js";
@@ -57,6 +58,8 @@ import { askTime, watchAsks } from "./your-asks.js";
 export interface PeekFacts {
   worker: Worker;
   title: string;
+  /** The title is his ask's words as he typed them, as its map row shows them: it shows as he typed it. */
+  titleTyped?: true;
   project: string;
   /** The box the row sits in; its sheet's Bucket chips mark it. */
   place?: Workshop;
@@ -175,7 +178,7 @@ function askView(ask: Ask, facts: PeekFacts): HTMLElement {
     "div",
     { class: "peek-ask" },
     ask.why ? h("p", { class: "peek-writeup" }, ask.why) : null,
-    h("p", {}, h("q", { class: "peek-words" }, ask.words)),
+    h("p", {}, h("q", { class: "peek-words", attrs: ask.wordsTyped ? { [TYPED]: "" } : {} }, ask.words)),
     h("p", { class: "peek-from" }, `${ask.id} · ${askedBy(ask)}`),
     source || prs.length ? h("p", { class: "peek-sources" }, source, ...prs.map((pr) => prChip(pr.number, pr.repo))) : null,
   );
@@ -210,7 +213,7 @@ function activityView(row: ActivityRow): HTMLElement {
       h("span", { class: "peek-role" }, dot(row.who), row.role),
       row.at ? h("span", { class: "peek-act-at" }, when(row.at)) : null,
     ),
-    h("p", { class: "peek-act-text" }, row.text, row.quote ? h("q", { class: "peek-words" }, row.quote) : null),
+    h("p", { class: "peek-act-text" }, row.text, row.quote ? h("q", { class: "peek-words", attrs: { [TYPED]: "" } }, row.quote) : null),
     row.attach ? h("span", { class: "peek-attach" }, row.attach) : null,
   );
 }
@@ -572,6 +575,7 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
   const paint = () => {
     facts = read() ?? facts;
     title.textContent = facts.title;
+    title.toggleAttribute(TYPED, facts.titleTyped === true);
     sub.textContent = [chatName(facts.worker.chat), facts.project].filter(Boolean).join(" · ");
     const chipsNow: HTMLElement[] = [];
     if (facts.stage) chipsNow.push(h("span", { class: "peek-chip peek-stage" }, dot(facts.stageKey ?? "building"), facts.stage));

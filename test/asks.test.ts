@@ -747,6 +747,31 @@ describe("an ask from a message", () => {
     expect((await send("POST", "/api/asks", { id: "a-3", from: "msg-8" })).status).toBe(404);
     expect((await send("POST", "/api/asks", { id: "a-3" })).status).toBe(400);
   });
+
+  it("lists an ask's words as typed only while they are his typed message's own words", async () => {
+    const commands = new CommandStore(server.dataDir);
+    const at = "2026-10-01T01:59:00.000Z";
+    const chat = (id: string, text: string, typed?: true, card?: string) =>
+      commands.addActionWithMessage({ id, clientId: `client-${id}`, kind: "chat", at, request: { text, ...(typed ? { typed } : {}) } }, { from: "owner", text, ...(card ? { card } : {}) });
+    chat("msg-1", "Tell Rivet  to ship it", true);
+    chat("msg-2", "Stop this: Rivet Ops", true);
+    chat("msg-3", "Rivet check (ask a-7, from Talk)");
+    chat("msg-4", "Make it bigger", true);
+    chat("msg-5", "Ask Rivet", undefined, "need-1");
+    chat("msg-6", `Rivet, ${"long ".repeat(MAX_ASK_WORDS / 5)}`, true);
+    commands.close();
+    await create({ id: "a-1", from: "msg-1", who: "owner" });
+    await create({ id: "a-2", from: "msg-2", who: "owner" });
+    await create({ id: "a-3", from: "msg-3", who: "owner" });
+    await create({ id: "a-4", from: "msg-4", words: "Make Rivet bigger", who: "owner" });
+    await create({ id: "a-5", from: "msg-5", who: "owner" });
+    await create({ id: "a-6", words: "Rivet, by hand", who: "owner" });
+    // A line longer than an ask holds is cut: the cut is still his words.
+    expect((await create({ id: "a-7", from: "msg-6", who: "owner" })).words).toMatch(/…$/);
+    const typed = (asks: readonly Ask[]) => asks.filter((ask) => ask.wordsTyped).map((ask) => ask.id);
+    expect(typed((await page()).asks).sort()).toEqual(["a-1", "a-2", "a-7"]);
+    expect(typed((await page("?all=1")).asks).sort()).toEqual(["a-1", "a-2", "a-7"]);
+  });
 });
 
 describe("the CLI's side of asks", () => {

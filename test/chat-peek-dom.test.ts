@@ -322,6 +322,26 @@ describe("the chat sheet as a ticket", () => {
     expect(document.querySelector<HTMLElement>('.peek-pane[data-pane="activity"]')!.hidden).toBe(true);
   });
 
+  it("his typed ask's words and his note with an answer keep the old name; the chat's words and its Typed in line read Rivet", async () => {
+    const { showRivetWords } = await import("../web/src/rivet-words.js");
+    answered.mockResolvedValue({ cards: [{ card: plan, reply: { ...reply, text: "Rivet first" } }], reopened: [] } as never);
+    reads = [logs(["> Tell Rivet it's done", "⏺ Rivet knows."])];
+    const stop = showRivetWords(document.body);
+    try {
+      openChatPeek(worker, () => facts({ title: "Give Rivet three boxes", titleTyped: true, ask: { ...ask, words: "Give Rivet three boxes.", wordsTyped: true } as never }));
+      await settle();
+      await settle();
+      expect(document.querySelector(".peek-title")!.textContent).toBe("Give Rivet three boxes");
+      const pane = (name: string) => document.querySelector<HTMLElement>(`.peek-pane[data-pane="${name}"]`)!;
+      expect(pane("ticket").querySelector(".peek-words")!.textContent).toBe("Give Rivet three boxes.");
+      expect(document.querySelector(".peek-act q.peek-words")!.textContent).toBe("Rivet first");
+      expect(box().querySelector(".peek-asked")!.textContent).toBe("Typed inTell Rivet it's done");
+      expect(box().querySelector(".peek-said")!.textContent).toBe("Rivet knows.");
+    } finally {
+      stop();
+    }
+  });
+
   it("keeps to its own ask: another ask's, another repo's and older cards stay out; Picked is the plan's own answer; `by` credits only who it names", async () => {
     const other = { ...plan, id: "plan-0", askId: "a-2", title: "An older ask's plan", media: { kind: "stills", stills: [still("z")] } };
     const elsewhere = { ...plan, id: "plan-x", askId: undefined, repo: "sam/other-repo", title: "Another repo's plan" };

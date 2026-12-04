@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { AsksResponse } from "../src/shared/asks.js";
-import { fallbackTitle, MAX_SHORT_TITLE, shownTitle } from "../src/shared/short-titles.js";
+import { fallbackTitle, MAX_SHORT_TITLE, showsWords, shownTitle } from "../src/shared/short-titles.js";
 import { askProject, shortHash, ShortTitles } from "../src/server/short-titles.js";
 import { APP_NAME } from "../src/shared/names.js";
 import { PROJECTS, repoTitleProject, titleProject } from "../src/shared/workshops.js";
@@ -46,6 +46,14 @@ describe("the fallback title", () => {
     expect(shownTitle("x".repeat(MAX_SHORT_TITLE + 1), LINKED)).toBe(fallbackTitle(LINKED));
     expect(shownTitle("bell\u0007here", LINKED)).toBe(fallbackTitle(LINKED));
     expect(shownTitle(" two\n lines ", LINKED)).toBe("two lines");
+  });
+
+  it("is told apart from a title of Haiku's, though the app's lists serve it as the short title", () => {
+    expect(showsWords(undefined, LINKED)).toBe(true);
+    expect(showsWords("x".repeat(MAX_SHORT_TITLE + 1), LINKED)).toBe(true);
+    expect(showsWords(fallbackTitle(LINKED), LINKED)).toBe(true);
+    expect(showsWords(shownTitle(undefined, LINKED), LINKED)).toBe(true);
+    expect(showsWords("Weekly pack check", LINKED)).toBe(false);
   });
 });
 

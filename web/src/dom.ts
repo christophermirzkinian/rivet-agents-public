@@ -217,9 +217,57 @@ export function linksIn(text: string): HTMLAnchorElement[] {
   return links;
 }
 
-export function describe(error: unknown): string {
+/** What a failure says when nothing it carries is meant for the owner. */
+export const SOMETHING_WENT_WRONG = "Something went wrong. Try again.";
+
+/**
+ * Text that is a machine's, not a sentence for the owner: api.ts's own "Request failed (N)" for an answer with no
+ * sentence in it, the server's catch-all, a malformed-request refusal, and raw internals such as `SQLITE_BUSY: database
+ * is locked`, an errno, a snake_case code, a JavaScript error's name, markup, JSON or a stack.
+ */
+const MACHINE_TEXT = [
+  /^Request failed \(\d+\)$/,
+  /^internal error$/i,
+  /^(invalid|bad|malformed)\b/i,
+  // A code such as SQLITE_BUSY that leads the text or a clause; a sentence may still name a setting like CI_RUNNER.
+  /(?:^|:\s*)[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/,
+  /\bE(?:CONN\w*|ADDR\w*|NOENT|NOTFOUND|TIMEDOUT|PIPE|ACCES|PERM|HOSTUNREACH|NETUNREACH|AI_AGAIN|MFILE|EXIST|BUSY)\b/,
+  /\b[a-z][a-z0-9]*_[a-z0-9_]+\b/,
+  /\b\w*(?:Error|Exception)\b/,
+  /[{}<>[\]\\`\n]/,
+  /\bat \S+ \(/,
+];
+
+/** Whether `text` is a machine's (MACHINE_TEXT), not words for the owner. */
+export const machineText = (text: string): boolean => MACHINE_TEXT.some((pattern) => pattern.test(text));
+
+/** `text` as a sentence: its first letter a capital and a stop at its end. */
+const asSentence = (text: string): string => {
+  const whole = text.charAt(0).toUpperCase() + text.slice(1);
+  return /[.!?…]$/.test(whole) ? whole : `${whole}.`;
+};
+
+/** A reason the server or the Mac gave, as a sentence for the owner, or `fallback` when it is missing or a machine's. */
+export function ownerWords(text: string | null | undefined, fallback: string): string {
+  const words = text?.trim() ?? "";
+  return words && !machineText(words) ? asSentence(words) : fallback;
+}
+
+/**
+ * A failure in plain words for the owner: a sentence the server (or this app) wrote on purpose, such as "the Mac bridge
+ * is offline", is kept, as a sentence; api.ts's own words for a request it gave up on (status 0) are kept as they are;
+ * anything else (a generic "Request failed (500)", a server's raw internals, a JavaScript error) is `fallback`.
+ */
+export function describe(error: unknown, fallback = SOMETHING_WENT_WRONG): string {
   if (error instanceof DOMException && error.name === "NotAllowedError") return "Your browser didn't allow that.";
-  return error instanceof Error ? error.message : "Something went wrong.";
+  if (!(error instanceof Error)) return fallback;
+  const text = error.message.trim();
+  const status = (error as { status?: unknown }).status;
+  // A request api.ts gave up on itself, in its own plain words: no server wrote them.
+  if (status === 0 && text) return text;
+  // Only an Error thrown on purpose (or an ApiError) carries words meant for the owner; a TypeError and the rest are bugs.
+  if (typeof status !== "number" && error.name !== "Error") return fallback;
+  return ownerWords(text, fallback);
 }
 
 export const ICONS = {

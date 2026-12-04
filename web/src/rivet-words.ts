@@ -1,4 +1,5 @@
 import { onRename, rivetWords } from "../../src/shared/names.js";
+import { h, type Child } from "./dom.js";
 
 /** Attributes a person reads or hears: a tooltip, a screen reader's label, an empty box's hint. */
 const READ_ATTRS = ["aria-label", "title", "placeholder", "alt"];
@@ -9,15 +10,38 @@ const NOT_TEXT = new Set(["SCRIPT", "STYLE", "TEXTAREA", "CODE"]);
  */
 export const TYPED = "data-typed";
 const LEFT_ALONE = [...NOT_TEXT, `[${TYPED}]`].join(",");
+/** On an element whose read attributes (READ_ATTRS) say his own words: they are heard as he typed them. */
+export const TYPED_LABEL = "data-typed-label";
+
+/** `text` whose end, `his`, is his own words: that end left as he typed it, the rest read as the page. */
+export function typedEnd(text: string, his: string | null | undefined): Child[] {
+  if (!his || !text.endsWith(his)) return [text];
+  return [text.slice(0, text.length - his.length), h("span", { attrs: { [TYPED]: "" } }, his)];
+}
+
+function readAs(node: Text): string {
+  return node.parentElement?.closest(LEFT_ALONE) ? node.data : rivetWords(node.data);
+}
+
+/**
+ * `root`'s words as the page shows them, for a label that holds his own words (TYPED_LABEL): his typed parts as he typed
+ * them, every other word renamed.
+ */
+export function shownText(root: Node): string {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let text = "";
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) text += readAs(node as Text);
+  return text;
+}
 
 // rivetWords(rivetWords(x)) is rivetWords(x), so what a pass writes raises one more mutation and no change: it ends.
 function fixText(node: Text): void {
-  if (node.parentElement?.closest(LEFT_ALONE)) return;
-  const next = rivetWords(node.data);
+  const next = readAs(node);
   if (next !== node.data) node.data = next;
 }
 
 function fixAttrs(element: Element): void {
+  if (element.hasAttribute(TYPED_LABEL)) return;
   for (const name of READ_ATTRS) {
     const value = element.getAttribute(name);
     if (value === null) continue;

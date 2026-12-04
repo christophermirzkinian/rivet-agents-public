@@ -14,7 +14,7 @@ import {
 import { when } from "../../../src/shared/when.js";
 import * as api from "../api.js";
 import * as cmd from "../command-api.js";
-import { button, describe, h } from "../dom.js";
+import { button, describe, h, ownerWords } from "../dom.js";
 import { onSessionReset, setSignedInByCode, signedInByCode, StaleSession } from "../session.js";
 import { changed, sameSession, signedOut } from "../state.js";
 import { infoTip } from "./info-tip.js";
@@ -187,7 +187,7 @@ function follow(): void {
 /** The unsure save's action is final: the rows wait for a report carrying it, or one the server took after this ack. */
 function ended(pending: Unsure, entry: AuditEntry): void {
   pending.final = entry;
-  if (entry.status !== "succeeded") flash(`Not saved: ${entry.detail?.reason ?? entry.status}`, "error");
+  if (entry.status !== "succeeded") flash(`Not saved. ${ownerWords(entry.detail?.reason, "Try again.")}`, "error");
   void read();
 }
 
@@ -210,7 +210,7 @@ function resend(pending: Unsure): void {
       unsure = null;
       if (models) picks = shown(models);
       if (api.needsPasskey(error)) setSignedInByCode(true);
-      else flash(`Not saved: ${describe(error)}`, "error");
+      else flash(`Not saved. ${describe(error, "Try again.")}`, "error");
       void read();
     },
   );
@@ -233,11 +233,11 @@ function save(next: ModelPicks): void {
         saving = false;
         return signedOut(SIGNED_OUT);
       }
-      if (!refused(error)) return doubt(sent, null, `Not confirmed: ${describe(error)}`);
+      if (!refused(error)) return doubt(sent, null, `Not confirmed. ${describe(error, "It may still have saved.")}`);
       saving = false;
       picks = previous;
       if (api.needsPasskey(error)) setSignedInByCode(true);
-      else flash(`Not saved: ${describe(error)}`, "error");
+      else flash(`Not saved. ${describe(error, "Try again.")}`, "error");
       changed();
     },
   );
@@ -255,7 +255,7 @@ function confirm(entry: AuditEntry, mine: number, sent: Sent): void {
     stop();
     if (mine !== lastSave) return;
     if (done.status === "succeeded") return void reported(done.id, mine, sent);
-    doubt(sent, done.id, `Not saved: ${done.detail?.reason ?? done.status}`, "error", done);
+    doubt(sent, done.id, `Not saved. ${ownerWords(done.detail?.reason, "Try again.")}`, "error", done);
   };
   if (FINAL_STATUSES.has(entry.status)) return settle(entry);
   stop = cmd.followAction(

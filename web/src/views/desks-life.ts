@@ -1,11 +1,12 @@
 import type { Ask } from "../../../src/shared/asks.js";
 import { STAGE_LABELS, type ComingStage } from "../../../src/shared/board.js";
 import type { TimelineEvent, TimelineResponse } from "../../../src/shared/ops.js";
-import { fallbackTitle, shownTitle } from "../../../src/shared/short-titles.js";
+import { fallbackTitle, showsWords, shownTitle } from "../../../src/shared/short-titles.js";
 import type { Worker } from "../../../src/shared/workers.js";
 import { IN_HAND, NEEDS_YOU, stageWord } from "../../../src/shared/words.js";
 import { h } from "../dom.js";
 import { MOOD_WORDS, setMood, type Mood } from "../rivet/rivet.js";
+import { TYPED } from "../rivet-words.js";
 
 /**
  * The desks come alive: now and then an
@@ -20,6 +21,8 @@ import { MOOD_WORDS, setMood, type Mood } from "../rivet/rivet.js";
 const SAY_MAX = 64;
 /** A merge or ship this recent is Rivet's news. */
 const NEWS_MS = 12 * 3_600_000;
+/** A line that is that news. */
+const NEWS = /^(Merged|Shipped): /;
 /** A merge first read later than this after it happened is old news: no cheer. */
 const CHEER_FRESH_MS = 15 * 60_000;
 const FIRST_MS = 900;
@@ -183,6 +186,8 @@ interface Speaker {
   key: string;
   bot: HTMLElement;
   lines: string[];
+  /** Its lines that name its ask by his words as he typed them (Ask.wordsTyped): they show as he typed them. */
+  typed?: ReadonlySet<string>;
   worker?: Worker;
 }
 
@@ -272,7 +277,11 @@ export function deskLife(
       const box = bot ? bot.getBoundingClientRect() : null;
       const shown = floor.getBoundingClientRect();
       if (box && (box.right > shown.right || box.left < shown.left)) continue;
-      if (worker && bot) list.push({ key: worker.id, bot, lines: agentLines(worker, merges, askOf(worker), row.classList.contains("is-asking")), worker });
+      if (!worker || !bot) continue;
+      const ask = askOf(worker);
+      const lines = agentLines(worker, merges, ask, row.classList.contains("is-asking"));
+      const typed = ask?.wordsTyped && showsWords(ask.short, ask.words) ? new Set(lines.filter((line) => !NEWS.test(line))) : undefined;
+      list.push({ key: worker.id, bot, lines, ...(typed ? { typed } : {}), worker });
     }
     return list.filter((one) => one.lines.length);
   }
@@ -286,8 +295,12 @@ export function deskLife(
 
   /** Measures a bubble beside `by` (the speaker where it is, or will be) and where it would stand; null when it fits nowhere. */
   function fit(who: Speaker, words: string, by: Box, how: SayHow = {}): { bubble: HTMLElement; spot: NonNullable<ReturnType<typeof placeBubble>> } | null {
-    const news = /^(Merged|Shipped): /.test(words);
-    const bubble = h("div", { class: `desks-say${who.key === "rivet" ? " is-rivet" : ""}${news ? " is-news" : ""}${how.tone ? ` is-${how.tone}` : ""}` }, words);
+    const news = NEWS.test(words);
+    const bubble = h(
+      "div",
+      { class: `desks-say${who.key === "rivet" ? " is-rivet" : ""}${news ? " is-news" : ""}${how.tone ? ` is-${how.tone}` : ""}`, attrs: who.typed?.has(words) ? { [TYPED]: "" } : {} },
+      words,
+    );
     layer.append(bubble);
     const base = floor.getBoundingClientRect();
     const top = floor.scrollTop + (floor.scrollTop > 0 ? parseFloat(getComputedStyle(floor).paddingTop) || 0 : 8);
