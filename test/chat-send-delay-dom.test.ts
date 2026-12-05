@@ -4,11 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatSendDelay } from "../src/shared/command.js";
 import { ApiError } from "../web/src/api.js";
 import { endSession, StaleSession } from "../web/src/session.js";
-import { chatSendDelayRow, sendDelayNote } from "../web/src/views/chat-send-delay.js";
+import { chatSendDelayRow, SEND_DELAY_CHANGED_ELSEWHERE, sendDelayNote } from "../web/src/views/chat-send-delay.js";
+
+/** An answer as a server from before versions gave it, or with its version. */
+type ChatSendDelayState = ChatSendDelay & { version?: number };
 
 const api = vi.hoisted(() => ({
-  get: vi.fn<() => Promise<ChatSendDelay>>(),
-  put: vi.fn<(delay: ChatSendDelay) => Promise<ChatSendDelay>>(),
+  get: vi.fn<() => Promise<ChatSendDelayState>>(),
+  put: vi.fn<(delay: ChatSendDelayState) => Promise<ChatSendDelayState>>(),
   flash: vi.fn(),
 }));
 vi.mock("../web/src/command-api.js", async () => {
@@ -240,19 +243,24 @@ describe("Chat's Send delay row", () => {
     seconds(3).click();
     await settle();
     seconds(7).click();
-    // 3 s: the answer is lost, but 7 s is already waiting, so 3 s isn't sent again and says nothing; 7 s goes next.
+    // 3 s: the answer is lost (it landed), but 7 s is already waiting, so 3 s isn't sent again and says nothing; the
+    // server is asked what it holds, without repainting, and 7 s goes next.
+    api.get.mockClear();
+    api.get.mockResolvedValue({ on: true, seconds: 3 });
     answers[1]!.reject(lost());
     await settle();
+    await settle();
+    expect(api.get).toHaveBeenCalledTimes(1);
     expect(api.put.mock.calls.slice(1)).toEqual([[{ on: true, seconds: 3 }], [{ on: true, seconds: 7 }]]);
     expect(api.flash).not.toHaveBeenCalled();
     expect(picked()).toEqual([7]);
     // 7 s, the newest: its answer is lost and it isn't sent again; the server can't be asked either, so it goes back
-    // to 5 s and says so.
+    // to the 3 s the server was last heard holding, and says so.
     api.get.mockRejectedValue(lost());
     answers[2]!.reject(lost());
     await settle();
     expect(api.put).toHaveBeenCalledTimes(3);
-    expect(picked()).toEqual([5]);
+    expect(picked()).toEqual([3]);
     expect(api.flash).toHaveBeenCalledWith("Send delay didn't save. Try again.", "error");
   });
 
@@ -337,5 +345,137 @@ describe("Chat's Send delay row", () => {
     expect(toggle().disabled).toBe(false);
     expect(api.flash).not.toHaveBeenCalled();
     first.el.remove();
+  });
+
+  it("a queued pick never saves over a newer Settings › Behaviours save; it is refused and the row shows that save", async () => {
+    api.get.mockResolvedValue({ on: true, seconds: 10, version: 0 });
+    row.refresh();
+    await settle();
+    const answers: Array<{ resolve: (delay: ChatSendDelayState) => void; reject: (error: Error) => void }> = [];
+    api.put.mockImplementation(() => new Promise((resolve, reject) => answers.push({ resolve, reject })));
+    // 3 s goes out from version 0 and its answer is held; Off waits in the queue.
+    seconds(3).click();
+    await settle();
+    toggle().click();
+    await settle();
+    expect(api.put.mock.calls).toEqual([[{ on: true, seconds: 3, version: 0 }]]);
+    // 3 s landed as version 1; Settings › Behaviours then saved On at 7 s as version 2. The held answer comes back.
+    answers[0]!.resolve({ on: true, seconds: 3, version: 1 });
+    await settle();
+    // Off goes from the version 3 s answered with, and the server refuses it.
+    expect(api.put).toHaveBeenLastCalledWith({ on: false, seconds: 3, version: 1 });
+    api.get.mockResolvedValue({ on: true, seconds: 7, version: 2 });
+    answers[1]!.reject(new ApiError(409, "stale"));
+    await settle();
+    await settle();
+    expect(api.put).toHaveBeenCalledTimes(2);
+    expect([toggle().getAttribute("aria-checked"), picked()]).toEqual(["true", [7]]);
+    expect(api.flash).toHaveBeenCalledWith(SEND_DELAY_CHANGED_ELSEWHERE, "error");
+    // The next tap goes from version 2.
+    api.put.mockImplementation(async ({ version, ...delay }) => ({ ...delay, version: (version ?? 0) + 1 }));
+    seconds(5).click();
+    await settle();
+    expect(api.put).toHaveBeenLastCalledWith({ on: true, seconds: 5, version: 2 });
+  });
+
+  it("a lost save that landed never makes the pick queued behind it stale: the version is read again first", async () => {
+    api.get.mockResolvedValue({ on: true, seconds: 10, version: 0 });
+    row.refresh();
+    await settle();
+    const answers: Array<{ resolve: (delay: ChatSendDelayState) => void; reject: (error: Error) => void }> = [];
+    api.put.mockImplementation(() => new Promise((resolve, reject) => answers.push({ resolve, reject })));
+    // 3 s goes from version 0; Off waits behind it. 3 s lands as version 1, but its answer is lost.
+    seconds(3).click();
+    await settle();
+    toggle().click();
+    await settle();
+    api.get.mockResolvedValue({ on: true, seconds: 3, version: 1 });
+    answers[0]!.reject(lost());
+    await settle();
+    await settle();
+    // Off goes from the version the lost save left, and the row keeps showing Off.
+    expect(api.put).toHaveBeenLastCalledWith({ on: false, seconds: 3, version: 1 });
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    answers[1]!.resolve({ on: false, seconds: 3, version: 2 });
+    await settle();
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(api.flash).not.toHaveBeenCalled();
+  });
+
+  it("a save from elsewhere between a lost save and its re-read is never saved over: the queued pick is refused", async () => {
+    api.get.mockResolvedValue({ on: true, seconds: 10, version: 0 });
+    row.refresh();
+    await settle();
+    const answers: Array<{ resolve: (delay: ChatSendDelayState) => void; reject: (error: Error) => void }> = [];
+    api.put.mockImplementation(() => new Promise((resolve, reject) => answers.push({ resolve, reject })));
+    seconds(3).click();
+    await settle();
+    toggle().click();
+    await settle();
+    // 3 s landed as version 1 and its answer was lost; Settings › Behaviours then saved On at 7 s as version 2.
+    api.get.mockResolvedValue({ on: true, seconds: 7, version: 2 });
+    answers[0]!.reject(lost());
+    await settle();
+    await settle();
+    // The read is not this row's own save, so its version is not taken: Off goes from version 0 and is refused.
+    expect(api.put).toHaveBeenLastCalledWith({ on: false, seconds: 3, version: 0 });
+    answers[1]!.reject(new ApiError(409, "stale"));
+    await settle();
+    await settle();
+    expect([toggle().getAttribute("aria-checked"), picked()]).toEqual(["true", [7]]);
+    expect(api.flash).toHaveBeenCalledWith(SEND_DELAY_CHANGED_ELSEWHERE, "error");
+  });
+
+  it.each([
+    ["a lost answer", lost, 2],
+    ["a 409", () => new ApiError(409, "stale"), 1],
+  ])("a pick made during the read after %s never takes a save from elsewhere unseen: it is refused", async (_, failure, held) => {
+    api.get.mockResolvedValue({ on: true, seconds: 10, version: 0 });
+    row.refresh();
+    await settle();
+    const answers: Array<{ resolve: (delay: ChatSendDelayState) => void; reject: (error: Error) => void }> = [];
+    api.put.mockImplementation(() => new Promise((resolve, reject) => answers.push({ resolve, reject })));
+    let readBack: (delay: ChatSendDelayState) => void = () => undefined;
+    api.get.mockImplementation(() => new Promise((resolve) => (readBack = resolve)));
+    seconds(3).click();
+    await settle();
+    // 3 s fails with nothing queued, so the row reads; Off is picked while that read is out.
+    answers[0]!.reject(failure());
+    await settle();
+    toggle().click();
+    await settle();
+    // Settings › Behaviours had saved Off at 7 s: the read is not this row's own save, so its version is not taken.
+    readBack({ on: false, seconds: 7, version: held });
+    await settle();
+    await settle();
+    expect(api.put).toHaveBeenLastCalledWith({ on: false, seconds: 3, version: 0 });
+    api.get.mockResolvedValue({ on: false, seconds: 7, version: held });
+    answers[1]!.reject(new ApiError(409, "stale"));
+    await settle();
+    await settle();
+    expect([toggle().getAttribute("aria-checked"), picked()]).toEqual(["false", [7]]);
+    expect(api.flash).toHaveBeenCalledWith(SEND_DELAY_CHANGED_ELSEWHERE, "error");
+  });
+
+  it("a pick made during the read after a lost answer goes from the lost save's version when the read shows it landed", async () => {
+    api.get.mockResolvedValue({ on: true, seconds: 10, version: 0 });
+    row.refresh();
+    await settle();
+    const answers: Array<{ resolve: (delay: ChatSendDelayState) => void; reject: (error: Error) => void }> = [];
+    api.put.mockImplementation(() => new Promise((resolve, reject) => answers.push({ resolve, reject })));
+    let readBack: (delay: ChatSendDelayState) => void = () => undefined;
+    api.get.mockImplementation(() => new Promise((resolve) => (readBack = resolve)));
+    seconds(3).click();
+    await settle();
+    answers[0]!.reject(lost());
+    await settle();
+    toggle().click();
+    await settle();
+    readBack({ on: true, seconds: 3, version: 1 });
+    await settle();
+    await settle();
+    expect(api.put).toHaveBeenLastCalledWith({ on: false, seconds: 3, version: 1 });
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(api.flash).not.toHaveBeenCalled();
   });
 });

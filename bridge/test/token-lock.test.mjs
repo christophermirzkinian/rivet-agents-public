@@ -67,7 +67,7 @@ test("a take that finds another file beside its own backs off", () => {
   rmSync(dir, { recursive: true });
 });
 
-test("a legacy holder file replaced after it was judged is put back, not removed", () => {
+test("a legacy holder file replaced after it was judged is kept, never moved, and no second holder takes the lock", () => {
   const dir = scratch();
   const lock = join(dir, "lock");
   mkdirSync(lock);
@@ -83,8 +83,33 @@ test("a legacy holder file replaced after it was judged is put back, not removed
     }
     return ageMs > 60_000;
   };
-  assert.equal(reclaim(lock, stale), false);
+  const rename = fs.renameSync;
+  fs.renameSync = () => assert.fail("a holder file was moved");
+  try {
+    assert.equal(reclaim(lock, stale), false);
+  } finally {
+    fs.renameSync = rename;
+  }
   assert.deepEqual(readdirSync(lock), ["owner"]);
+  assert.equal(fs.readFileSync(join(lock, "owner"), "utf8"), String(process.pid));
+  assert.equal(tryLock(lock), null, "the live holder still holds it");
+  rmSync(dir, { recursive: true });
+});
+
+test("a stale legacy holder file is unlinked where it lies, never moved aside first", () => {
+  const dir = scratch();
+  const lock = join(dir, "lock");
+  mkdirSync(lock);
+  writeFileSync(join(lock, "pid"), String(DEAD_PID));
+  age(lock, 120_000);
+  const rename = fs.renameSync;
+  fs.renameSync = () => assert.fail("a holder file was moved");
+  try {
+    assert.equal(reclaim(lock, byAge(60_000)), true);
+  } finally {
+    fs.renameSync = rename;
+  }
+  assert.equal(fs.existsSync(lock), false);
   rmSync(dir, { recursive: true });
 });
 

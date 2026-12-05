@@ -38,6 +38,37 @@ async function privateBehaviours(): Promise<readonly Behaviour[]> {
 /** Every behaviour this build has: the shared list, then the private one where the file is present. */
 export const ALL_BEHAVIOURS: readonly Behaviour[] = [...BEHAVIOURS, ...(await privateBehaviours())];
 
+/** The store's generic refusal, for a value with no knob of the row's own to name. */
+export const REFUSED = "invalid behaviour value";
+
+// zod's own English ("Expected array, received null", "Invalid input", "Required"…): a machine's words, never the owner's.
+const ZOD_WORDS = /^(?:Expected|Invalid|Required|Array must|String must|Number must)\b/;
+
+/**
+ * Why the store refuses `value`, in words for the owner where the rule is a knob the tab edits and the row's schema
+ * words it ("Look back: a whole number of hours from 1 to 72"); otherwise REFUSED, which the app reads as a machine's
+ * and never shows.
+ */
+export function refusal(behaviour: Behaviour, value: unknown): string {
+  const parsed = behaviour.knobs.safeParse(value);
+  const issue = parsed.success ? undefined : parsed.error.issues[0];
+  const knob = issue?.path[0];
+  const label = behaviour.edits?.find((edit) => edit.knob === knob)?.label;
+  return issue && label && !ZOD_WORDS.test(issue.message) ? `${label}: ${issue.message}` : REFUSED;
+}
+
+/**
+ * An editor's save (PUT …?edit=1): the knobs it edits laid over the value as stored, so the row's switch and every
+ * other knob stay as the store has them, whatever the tab last read. Null when the body is not an object of the row's
+ * edited knobs alone (its switch, for one).
+ */
+export function editOver(behaviour: Behaviour, stored: BehaviourValue, body: unknown): BehaviourValue | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const knobs = new Set((behaviour.edits ?? []).map((edit) => edit.knob));
+  if (!Object.keys(body).every((key) => knobs.has(key))) return null;
+  return { ...stored, ...(body as BehaviourValue) };
+}
+
 export interface StoredBehaviour {
   value: BehaviourValue;
   /** Null while the default stands. */

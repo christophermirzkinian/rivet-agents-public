@@ -129,6 +129,37 @@ export function armHardStop(child, timeout, graceMs, onStop) {
 }
 
 /**
+ * execFile, callback and all, with its `timeout` made a hard stop: `graceMs` after it the command gets SIGKILL and the
+ * callback a timed-out error (`killed`, signal SIGKILL) with empty output, whether or not its pipes ever close. The
+ * callback runs once. For the callback wrappers that do not go through `makeExec`.
+ * @param {string} file
+ * @param {readonly string[]} args
+ * @param {import("node:child_process").ExecFileOptions & { encoding?: string | null }} options
+ * @param {(err: any, stdout: any, stderr: any) => void} callback
+ * @param {number} [graceMs]
+ * @returns {import("node:child_process").ChildProcess}
+ */
+export function execFileHard(file, args, options, callback, graceMs = KILL_GRACE_MS) {
+  let settled = false;
+  /** @type {NodeJS.Timeout | undefined} */
+  let hardStop;
+  /** @type {(err: any, stdout: any, stderr: any) => void} */
+  const settle = (err, stdout, stderr) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(hardStop);
+    callback(err, stdout, stderr);
+  };
+  const child = execFile(file, [...args], /** @type {any} */ (options), settle);
+  if (settled) return child;
+  const empty = options.encoding === "buffer" ? Buffer.alloc(0) : "";
+  hardStop = armHardStop(child, options.timeout, graceMs, () =>
+    settle(Object.assign(new Error(`${path.basename(file)} timed out`), { killed: true, signal: "SIGKILL", code: null }), empty, empty),
+  );
+  return child;
+}
+
+/**
  * execFile with no shell, a timeout, and an environment without Rivet tokens; a script runs through its interpreter.
  * The timeout is a hard stop. execFile's own sends one SIGTERM and then waits for the command to exit, so a command
  * that ignores it holds the caller for good: a `flyctl logs` call did, and the fly-errors reader sat on it for days

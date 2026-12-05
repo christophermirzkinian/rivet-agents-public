@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFileHard } from "./config.mjs";
 
 // Playwright's recordVideo pads the page with a flat grey when its size is bigger than
 // the viewport, so the page plays in the top-left corner of the clip. On a card the
@@ -61,7 +61,7 @@ export async function videoFrame(file, ffmpeg = "ffmpeg") {
   for (const seek of [["-ss", "0.5"], []]) {
     const args = ["-v", "error", "-nostdin", ...seek, "-i", file, "-frames:v", "1", "-vf", `scale=${SIDE}:${SIDE}:flags=area`, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"];
     const out = await new Promise((resolve) => {
-      execFile(ffmpeg, args, { encoding: "buffer", timeout: 30_000, maxBuffer: 1024 * 1024 }, (err, stdout) => resolve(err ? null : stdout));
+      execFileHard(ffmpeg,args, { encoding: "buffer", timeout: 30_000, maxBuffer: 1024 * 1024 }, (err, stdout) => resolve(err ? null : stdout));
     });
     if (out instanceof Buffer && out.length === SIDE * SIDE * 3) return out;
   }

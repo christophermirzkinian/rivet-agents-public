@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { ExecError, fingerprint, formatLog, makeExec, readToken, resolveBin, scriptCommand, serverOrigin, withoutRivetTokens } from "../lib/config.mjs";
+import { ExecError, execFileHard, fingerprint, formatLog, makeExec, readToken, resolveBin, scriptCommand, serverOrigin, withoutRivetTokens } from "../lib/config.mjs";
 
 const TOKEN = "ab".repeat(32);
 
@@ -181,6 +182,61 @@ test("makeExec's timeout is a hard stop for a command that ignores SIGTERM", asy
 test("makeExec's hard stop leaves a command that ends in time alone", async () => {
   const out = await makeExec({ killGraceMs: 0 })("/bin/sh", ["-c", "printf ok"], { timeout: 10_000 });
   assert.equal(out.stdout, "ok");
+});
+
+test("execFileHard's timeout is a hard stop for a command that ignores SIGTERM, and its callback runs once", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rivet-exec-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pidFile = path.join(dir, "pid");
+  const script = path.join(dir, "deaf");
+  fs.writeFileSync(script, `trap '' TERM\necho $$ > "${pidFile}"\nwhile :; do /bin/sleep 2 & wait $!; done\n`);
+  const started = Date.now();
+  const calls = [];
+  const first = await new Promise((resolve) =>
+    execFileHard("/bin/sh", [script], { timeout: 1_500, encoding: "utf8" }, (err, stdout, stderr) => {
+      calls.push(err);
+      resolve({ err, stdout, stderr });
+    }, 300),
+  );
+  assert.ok(Date.now() - started < 10_000, "called back at the hard stop, not at the script's end");
+  assert.equal(first.err.killed, true);
+  assert.equal(first.err.signal, "SIGKILL");
+  assert.equal(first.stdout, "");
+  const pid = Number(fs.readFileSync(pidFile, "utf8"));
+  assert.ok(pid > 0);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  assert.equal(calls.length, 1, "execFile's own late callback is dropped");
+});
+
+test("execFileHard's hard stop lets the process exit while a child the command left behind holds its pipes", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rivet-exec-"));
+  const orphanFile = path.join(dir, "orphan");
+  t.after(() => {
+    try {
+      process.kill(Number(fs.readFileSync(orphanFile, "utf8")), "SIGKILL");
+    } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const script = path.join(dir, "deaf");
+  // The background sleep inherits stdout and stderr and outlives the SIGKILLed shell, as git's ssh helper can. execFile's
+  // own timeout closes our ends of those pipes, so the hard stop's SIGKILL is all the process needs to end.
+  fs.writeFileSync(script, `trap '' TERM\n/bin/sleep 60 &\necho $! > "${orphanFile}"\nwhile :; do /bin/sleep 2 & wait $!; done\n`);
+  const config = new URL("../lib/config.mjs", import.meta.url).href;
+  const code = `const { execFileHard } = await import(${JSON.stringify(config)}); execFileHard("/bin/sh", [${JSON.stringify(script)}], { timeout: 500, encoding: "utf8" }, (err) => { process.exitCode = err?.signal === "SIGKILL" ? 7 : 1; }, 200);`;
+  const started = Date.now();
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { timeout: 20_000, killSignal: "SIGKILL", stdio: "ignore" });
+  assert.equal(r.status, 7, "the process ended by exitCode, after the hard stop's timed-out callback");
+  assert.ok(Date.now() - started < 15_000);
+});
+
+test("execFileHard leaves a command that ends in time alone", async () => {
+  const out = await new Promise((resolve) =>
+    execFileHard("/bin/sh", ["-c", "printf ok"], { timeout: 10_000, encoding: "buffer" }, (err, stdout) => resolve({ err, stdout }), 0),
+  );
+  assert.equal(out.err, null);
+  assert.ok(Buffer.isBuffer(out.stdout));
+  assert.equal(out.stdout.toString(), "ok");
 });
 
 test("makeExec hands `input` to the command's stdin", async () => {

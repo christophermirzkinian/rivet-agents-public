@@ -27,6 +27,7 @@ import {
   type PostedCard,
   type ChatPage,
   type ChatSendDelay,
+  type ChatSendDelayState,
   type MediaType,
   type SavedLine,
 } from "../shared/command.js";
@@ -397,6 +398,8 @@ function windowDeadline(first: number, last: number, quiet: unknown): number {
 
 /** Where the Send delay is kept, in the meta table. */
 const SEND_DELAY_KEY = "chat.sendDelay";
+/** Its version, one more with each save. */
+const SEND_DELAY_VERSION_KEY = "chat.sendDelay.version";
 
 function toEntry(row: Row): AuditEntry {
   // The Fix it mark is the store's own: no answer carries it.
@@ -1648,9 +1651,33 @@ export class CommandStore {
     }
   }
 
-  setChatSendDelay(delay: ChatSendDelay): ChatSendDelay {
-    this.setMeta(SEND_DELAY_KEY, JSON.stringify(delay));
-    return this.chatSendDelay();
+  /** The Send delay with its version: 0 until the first save. */
+  chatSendDelayState(): ChatSendDelayState {
+    const version = Number(this.getMeta(SEND_DELAY_VERSION_KEY) ?? 0);
+    return { ...this.chatSendDelay(), version: Number.isSafeInteger(version) && version >= 0 ? version : 0 };
+  }
+
+  /**
+   * Saves the Send delay and moves its version on, unless `base` is given and is no longer the version held: then
+   * nothing is written and `stale` comes back with what is held. The read, the check and both writes run in one
+   * transaction, so no other save lands between them.
+   */
+  setChatSendDelay(delay: ChatSendDelay, base?: number): { stale: boolean; state: ChatSendDelayState } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const held = this.chatSendDelayState();
+      if (base !== undefined && base !== held.version) {
+        this.db.exec("COMMIT");
+        return { stale: true, state: held };
+      }
+      this.setMeta(SEND_DELAY_KEY, JSON.stringify({ on: delay.on, seconds: delay.seconds }));
+      this.setMeta(SEND_DELAY_VERSION_KEY, String(held.version + 1));
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return { stale: false, state: this.chatSendDelayState() };
   }
 
   getMeta(key: string): string | null {

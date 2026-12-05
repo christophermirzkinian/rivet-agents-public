@@ -16,6 +16,9 @@ const SETTINGS_IDS: UsageId[] = (
   ] as const
 ).map(([id, label]) => ({ id, kind: "control", label, where: "Settings", added: ADDED }));
 
+// The knob editor's buttons: Edit, Add, remove, Save and Cancel.
+SETTINGS_IDS.push({ id: "settings.behaviours.edit", kind: "control", label: "Edit a behaviour's settings", where: "Settings", added: "2026-12-06" });
+
 // The behaviours' own controls elsewhere in the app: the Promise keeper's list under Chat's options.
 const FEATURE_IDS: UsageId[] = [{ id: "chat.not-done", kind: "control", label: "Anything I asked not done?", where: "Chat", added: ADDED }];
 

@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { ALL_BEHAVIOURS, BehavioursStore, OWNER, type StoredBehaviour } from "../behaviours.js";
+import { ALL_BEHAVIOURS, BehavioursStore, editOver, OWNER, REFUSED, refusal, type StoredBehaviour } from "../behaviours.js";
 import { registerChats } from "../chats-report.js";
 import { onHostedMachine } from "../hosted-name.js";
 import { hasBearer, HttpError, json, readJson, requireBearer, requireSameOrigin } from "../httputil.js";
@@ -99,8 +99,16 @@ export function register(router: Router): void {
       return;
     }
     if (behaviour.control !== "live") throw new HttpError(409, "this behaviour is not set here");
-    const saved = store.put(OWNER, behaviour, value, now());
-    if (!saved) throw new HttpError(400, "invalid behaviour value");
+    // The knob editor sends only what it edits, laid over the stored value here in the same step as the write: its
+    // save never carries the row's switch, so a tab that read the row before it was switched off cannot switch it on.
+    let next: unknown = value;
+    if (url.searchParams.get("edit") === "1") {
+      if (!behaviour.edits?.length) throw new HttpError(409, "this behaviour has no settings to edit");
+      next = editOver(behaviour, store.get(OWNER, behaviour).value, value);
+      if (!next) throw new HttpError(400, REFUSED);
+    }
+    const saved = store.put(OWNER, behaviour, next, now());
+    if (!saved) throw new HttpError(400, refusal(behaviour, next));
     // No log line: the server's logger is error-only and the error readers would count every tap. The row's
     // updatedAt is the write's record, as for the other /api/settings/* saves.
     json(response, 200, liveRow(behaviour, saved));

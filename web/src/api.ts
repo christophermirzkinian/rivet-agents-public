@@ -16,7 +16,7 @@ import type { MindNodeResponse, MindResponse, MindSearchResponse } from "../../s
 import type { SearchItem } from "../../src/shared/search.js";
 import type { Summary } from "../../src/shared/summary.js";
 import type { CardThreadsResponse } from "../../src/shared/threads.js";
-import type { AuditEntry, ChatMessage, ChatSendDelay } from "../../src/shared/command.js";
+import type { AuditEntry, ChatMessage, ChatSendDelayPut } from "../../src/shared/command.js";
 import type { ModelPicks, ModelSettingsResponse } from "../../src/shared/models.js";
 import type { UsageAsk, UsageDevice, UsageReport } from "../../src/shared/usage-ids.js";
 import type { WorkersResponse } from "../../src/shared/workers.js";
@@ -352,7 +352,7 @@ export const getBehaviours = () => call<BehavioursResponse>("GET", "/api/behavio
 export const putBehaviour = (id: string, value: BehaviourValue) => call<BehaviourRow>("PUT", `/api/behaviours/${encodeURIComponent(id)}`, value);
 /** Read as unknown: the route belongs to the send delay, and Behaviours checks the answer against its own copy of the schema. */
 export const getChatSendDelay = () => call<unknown>("GET", CHAT_SEND_DELAY_PATH);
-export const putChatSendDelay = (value: ChatSendDelay) => call<unknown>("PUT", CHAT_SEND_DELAY_PATH, value);
+export const putChatSendDelay = (value: ChatSendDelayPut) => call<unknown>("PUT", CHAT_SEND_DELAY_PATH, value);
 /** Every job's pick, whole, over the save `base` the screen saw; the action's ack says whether the Mac wrote it. */
 export const postModels = (clientId: string, jobs: ModelPicks, base: string | null) => call<AuditEntry>("POST", "/api/actions/models", { clientId, jobs, base });
 

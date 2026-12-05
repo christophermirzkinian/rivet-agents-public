@@ -39,11 +39,67 @@ export type BehaviourSection = "models" | "quiet" | "push" | "voice";
 
 export type BehaviourValue = Record<string, unknown>;
 
-/** A knob the tab sets with a select, under its row. */
+/** A knob the tab sets with a select, under its row; each choice saves its own value, a number or a boolean kept so. */
 export interface BehaviourSelect {
   knob: string;
   label: string;
-  choices: readonly { value: string | number; label: string }[];
+  choices: readonly { value: string | number | boolean; label: string }[];
+}
+
+/** A clock time, 24 h ("08:00"): a list of strings with this rule is edited as times. */
+export const CLOCK_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+/**
+ * A knob the tab edits by hand under its row, read off the row's schema by `editsOf`: a list of clock times, a
+ * whole number, or a list of words. The editor saves its knobs together over the row's value as it stands.
+ */
+export type BehaviourEdit = { knob: string; label: string } & (
+  | { kind: "times"; min: number; max: number }
+  | { kind: "number"; min: number; max: number; unit?: string }
+  | { kind: "list"; max: number; maxLength: number; placeholder?: string; lowercase?: true }
+);
+
+/** What a row names for each knob it edits; the rest comes from its schema. */
+export interface EditSpec {
+  knob: string;
+  label: string;
+  /** A number's unit, after its box. */
+  unit?: string;
+  /** A list's empty box. */
+  placeholder?: string;
+  /** A list whose words the store keeps lowercased. */
+  lowercase?: true;
+}
+
+/** The schema under its defaults, optionals and refinements. */
+function bare(schema: z.ZodTypeAny): z.ZodTypeAny {
+  if (schema instanceof z.ZodDefault) return bare(schema._def.innerType as z.ZodTypeAny);
+  if (schema instanceof z.ZodOptional) return bare(schema.unwrap() as z.ZodTypeAny);
+  if (schema instanceof z.ZodEffects) return bare(schema.innerType() as z.ZodTypeAny);
+  return schema;
+}
+
+/** Each named knob's editor, built from the row's schema; a knob it cannot edit is a mistake in the list, thrown at once. */
+export function editsOf(schema: z.ZodTypeAny, specs: readonly EditSpec[]): BehaviourEdit[] {
+  const object = bare(schema);
+  if (!(object instanceof z.ZodObject)) throw new Error("editsOf: the knobs are not an object");
+  return specs.map((spec) => {
+    const knob = bare((object.shape as Record<string, z.ZodTypeAny>)[spec.knob] ?? z.never());
+    const named = { knob: spec.knob, label: spec.label };
+    if (knob instanceof z.ZodNumber && knob.isInt && knob.minValue !== null && knob.maxValue !== null)
+      return { ...named, kind: "number", min: knob.minValue, max: knob.maxValue, ...(spec.unit ? { unit: spec.unit } : {}) };
+    if (knob instanceof z.ZodArray) {
+      const element = bare(knob.element as z.ZodTypeAny);
+      const max = (knob._def as { maxLength: { value: number } | null }).maxLength?.value;
+      if (element instanceof z.ZodString && max !== undefined) {
+        const min = (knob._def as { minLength: { value: number } | null }).minLength?.value ?? 0;
+        if (element._def.checks.some((check) => check.kind === "regex" && check.regex.source === CLOCK_TIME.source)) return { ...named, kind: "times", min, max };
+        if (element.maxLength !== null)
+          return { ...named, kind: "list", max, maxLength: element.maxLength, ...(spec.placeholder ? { placeholder: spec.placeholder } : {}), ...(spec.lowercase ? { lowercase: true as const } : {}) };
+      }
+    }
+    throw new Error(`editsOf: ${spec.knob} is not a bounded whole number, time list or word list`);
+  });
 }
 
 export interface Behaviour {
@@ -63,7 +119,12 @@ export interface Behaviour {
   /** Shown in place of the switch, for a row set somewhere else in the app. */
   note?: string;
   selects?: readonly BehaviourSelect[];
-  /** The boolean knob a `live` row's switch sets, when it is not `on`; its selects stay settable while it is off. */
+  /** Knobs edited by hand under the row, behind its Edit button (`editsOf`). */
+  edits?: readonly BehaviourEdit[];
+  /**
+   * The boolean knob a `live` row's switch sets. Naming it, even as `on`, keeps the row's selects settable while it is
+   * off; a row without it has its selects disabled until it is on.
+   */
   switchKey?: string;
   /** A `live` row whose value under `key` is one pick of a few, shown as a select. */
   choices?: BehaviourChoices;

@@ -12,7 +12,7 @@ import {
   chatCancelSchema,
   chatCreateSchema,
   chatImages,
-  chatSendDelaySchema,
+  chatSendDelayPutSchema,
   chatWindowText,
   FIX_IT_BY,
   FIX_IT_NOTE,
@@ -443,18 +443,22 @@ export function register(router: Router): void {
   );
 
   // Chat's Send delay: On/Off and 3, 5, 7 or 10 s, kept on the server so every device has the same. A change counts
-  // from the next window; one already counting down keeps its own.
+  // from the next window; one already counting down keeps its own. Chat and Settings › Behaviours both write it, so
+  // each answer carries its version and a PUT names the one it was picked from: a stale one is a 409 with what is
+  // held, and nothing changes.
   router.on("GET", "/api/settings/chat-send-delay", ({ request, response }) => {
     requireSession(request);
-    json(response, 200, commands.chatSendDelay());
+    json(response, 200, commands.chatSendDelayState());
   });
 
   router.on("PUT", "/api/settings/chat-send-delay", async ({ request, response }) => {
     requireSameOrigin(request, config.origin);
     requireSession(request);
-    const parsed = chatSendDelaySchema.safeParse(await readJson(request, SETTING_BODY_MAX));
+    const parsed = chatSendDelayPutSchema.safeParse(await readJson(request, SETTING_BODY_MAX));
     if (!parsed.success) throw new HttpError(400, "invalid send delay");
-    json(response, 200, commands.setChatSendDelay(parsed.data));
+    const { version, ...delay } = parsed.data;
+    const saved = commands.setChatSendDelay(delay, version);
+    json(response, saved.stale ? 409 : 200, saved.state);
   });
 
   // Cancel while a chat window collects: its lines never reach the bridge and leave the chat; the answer holds what they

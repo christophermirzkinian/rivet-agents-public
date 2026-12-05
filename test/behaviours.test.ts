@@ -7,11 +7,11 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { ALL_BEHAVIOURS, BehavioursStore, OWNER } from "../src/server/behaviours.js";
+import { ALL_BEHAVIOURS, BehavioursStore, OWNER, REFUSED, refusal } from "../src/server/behaviours.js";
 import { followHostedName } from "../src/server/hosted-name.js";
 import { ALL_READERS } from "../src/server/ops/readers.js";
 import { readerBehaviourId, READERS_FIX_ID } from "../src/shared/readers.js";
-import { BEHAVIOUR_GROUPS, BEHAVIOURS, behaviour, CHAT_SEND_DELAY_PATH, type BehavioursResponse } from "../src/shared/behaviours.js";
+import { BEHAVIOUR_GROUPS, BEHAVIOURS, behaviour, CHAT_SEND_DELAY_PATH, CLOCK_TIME, editsOf, type BehavioursResponse } from "../src/shared/behaviours.js";
 import { DEFAULT_CHAT_SEND_DELAY } from "../src/shared/command.js";
 import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, ORIGIN, startServer, type TestServer } from "./helpers.js";
 
@@ -62,6 +62,56 @@ describe("the behaviours list", () => {
     expect(fix.chip?.(fix.default)).toBe("card after 3");
     expect(fix.knobs.safeParse({ on: true, cap: 4 }).success).toBe(false);
     expect(ALL_BEHAVIOURS.some((one) => one.id === "ops.readers")).toBe(false);
+  });
+
+  it("gives every select choice a value its row's knobs accept, typed as they store it", () => {
+    for (const entry of ALL_BEHAVIOURS)
+      for (const select of entry.selects ?? []) {
+        expect(select.knob in entry.default, `${entry.id} ${select.knob}`).toBe(true);
+        expect(select.choices.length, `${entry.id} ${select.knob}`).toBeGreaterThan(0);
+        for (const choice of select.choices)
+          expect(entry.knobs.safeParse({ ...entry.default, [select.knob]: choice.value }).success, `${entry.id} ${select.knob} ${choice.value}`).toBe(true);
+      }
+  });
+
+  it("builds each row's knob editor from its schema: every bound accepted, one past it refused, and never the switch", () => {
+    for (const entry of ALL_BEHAVIOURS)
+      for (const edit of entry.edits ?? []) {
+        const at = (knob: unknown) => entry.knobs.safeParse({ ...entry.default, [edit.knob]: knob }).success;
+        expect(edit.knob in entry.default, `${entry.id} ${edit.knob}`).toBe(true);
+        expect(edit.knob, entry.id).not.toBe(entry.switchKey ?? "on");
+        expect(entry.control, entry.id).toBe("live");
+        if (edit.kind === "number") expect([at(edit.min), at(edit.max), at(edit.min - 1), at(edit.max + 1)], `${entry.id} ${edit.knob}`).toEqual([true, true, false, false]);
+        if (edit.kind === "times") {
+          const times = (count: number) => Array.from({ length: count }, (_, index) => `${String(index).padStart(2, "0")}:15`);
+          expect([at(times(Math.max(edit.min, 1))), at(times(edit.max)), at(times(edit.max + 1)), at(["24:00"])], `${entry.id} ${edit.knob}`).toEqual([true, true, false, false]);
+        }
+        if (edit.kind === "list") expect(at(Array.from({ length: edit.max + 1 }, () => "")), `${entry.id} ${edit.knob}`).toBe(false);
+      }
+  });
+
+  it("refuses to build an editor for a knob its schema does not bound", () => {
+    const schema = z.object({ on: z.boolean(), free: z.number(), times: z.array(z.string().regex(CLOCK_TIME)).min(1).max(3), words: z.array(z.string().max(9)).max(2) }).strict();
+    expect(editsOf(schema, [{ knob: "times", label: "Times" }, { knob: "words", label: "Words", lowercase: true }])).toEqual([
+      { knob: "times", label: "Times", kind: "times", min: 1, max: 3 },
+      { knob: "words", label: "Words", kind: "list", max: 2, maxLength: 9, lowercase: true },
+    ]);
+    expect(() => editsOf(schema, [{ knob: "free", label: "Free" }])).toThrow(/free/);
+    expect(() => editsOf(schema, [{ knob: "on", label: "On" }])).toThrow(/on/);
+    expect(() => editsOf(schema, [{ knob: "missing", label: "Missing" }])).toThrow(/missing/);
+  });
+
+  it("refuses in machine words a row with no edits, or a schema's own zod English", () => {
+    const reader = ALL_BEHAVIOURS.find((entry) => entry.id === "reader.github")!;
+    expect(refusal(reader, { on: true, fresh: 45 })).toBe(REFUSED);
+    expect(refusal(reader, null)).toBe(REFUSED);
+  });
+
+  it("names the switch of every row that ships off with selects, so they are set before it is turned on", () => {
+    for (const entry of ALL_BEHAVIOURS) {
+      if (entry.switchKey) expect(typeof entry.default[entry.switchKey], entry.id).toBe("boolean");
+      if (entry.selects?.length && entry.default[entry.switchKey ?? "on"] !== true) expect(entry.switchKey, entry.id).toBeDefined();
+    }
   });
 
   it("links each linked row to a section and gives the endpoint row its route", () => {
@@ -190,6 +240,13 @@ describe("the behaviours routes", () => {
     expect((await fetch(url, { method: "PUT", headers: browser(server.cookie()), body: JSON.stringify({ on: true, fresh: 45 }) })).status).toBe(400);
     const cap = await fetch(`${server.base}/api/behaviours/${READERS_FIX_ID}`, { method: "PUT", headers: browser(server.cookie()), body: JSON.stringify({ on: true, cap: 5 }) });
     expect(await cap.json()).toMatchObject({ value: { on: true, cap: 5 }, chip: "card after 5" });
+  });
+
+  it("answers 409 to an editor's save on a row with nothing to edit, and writes nothing", async () => {
+    const url = `${server.base}/api/behaviours/reader.github`;
+    const edit = await fetch(`${url}?edit=1`, { method: "PUT", headers: browser(server.cookie()), body: JSON.stringify({ fresh: 30 }) });
+    expect(edit.status).toBe(409);
+    expect((await list()).behaviours.find((row) => row.id === "reader.github")).toMatchObject({ updatedAt: null });
   });
 
   const LIVE = ALL_BEHAVIOURS.filter((entry) => entry.control === "live");

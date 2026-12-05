@@ -113,6 +113,16 @@ export const chatSendDelaySchema = z
 export type ChatSendDelay = z.infer<typeof chatSendDelaySchema>;
 /** On at 10 s, the window Chat had before the setting. */
 export const DEFAULT_CHAT_SEND_DELAY: ChatSendDelay = { on: true, seconds: (CHAT_WINDOW_QUIET_MS / 1000) as 10 };
+/**
+ * The Send delay as its route answers it: the value and its `version`, 0 until the first save and one more with
+ * each. Chat and Settings › Behaviours both write it, so a PUT names the version it was picked from and a stale one
+ * is a 409 that leaves the newer save alone; the writer then reads it again. A PUT without one (a tab from before
+ * versions, until it reloads) still saves over whatever is there.
+ */
+export const chatSendDelayStateSchema = chatSendDelaySchema.extend({ version: z.number().int().min(0) }).strict();
+export type ChatSendDelayState = z.infer<typeof chatSendDelayStateSchema>;
+export const chatSendDelayPutSchema = chatSendDelaySchema.extend({ version: z.number().int().min(0).optional() }).strict();
+export type ChatSendDelayPut = z.infer<typeof chatSendDelayPutSchema>;
 
 /** Cancel on a collecting chat window: any of its messages names it. */
 export const chatCancelSchema = z.object({ id: z.string().regex(ID_PATTERN) }).strict();

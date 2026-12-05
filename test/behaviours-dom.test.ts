@@ -3,11 +3,11 @@ import fs from "node:fs";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { type BehaviourRow, cardCheckerBehaviour } from "../src/shared/behaviours.js";
+import { type BehaviourEdit, type BehaviourRow, cardCheckerBehaviour } from "../src/shared/behaviours.js";
 import { CARD_CHECKER_ID, DEFAULT_CARD_CHECKER } from "../src/shared/card-check.js";
 import { setSignedInByCode, signedInByCode } from "../web/src/session.js";
 import { changed, resetSession } from "../web/src/state.js";
-import { behavioursPanel, LATE_READ_MS, loadBehaviours, REREAD_MS } from "../web/src/views/behaviours.js";
+import { behavioursPanel, LATE_READ_MS, loadBehaviours, REREAD_MS, SEND_DELAY_CHANGED } from "../web/src/views/behaviours.js";
 import { loadChatPrefs } from "../web/src/views/chat-prefs.js";
 import { mount, openTab, unmount } from "../web/src/views/settings.js";
 import { chatReplyStylePicker, readChatReplyStyle } from "../web/src/views/chat-reply-style.js";
@@ -56,6 +56,8 @@ let listed: BehaviourRow[];
 let lists: number;
 let putAnswer: ((row: BehaviourRow, body: Record<string, unknown>) => Response | Promise<Response>) | null;
 let delayStatus: number;
+/** The send delay the mock server holds, with its version. */
+let delayHeld: { on: boolean; seconds: number; version: number };
 let listStatus: number;
 let listGate: Promise<void> | null;
 let puts: { url: string; body: unknown }[];
@@ -71,6 +73,7 @@ beforeEach(() => {
   lists = 0;
   putAnswer = null;
   delayStatus = 200;
+  delayHeld = { on: true, seconds: 10, version: 4 };
   listStatus = 200;
   listGate = null;
   puts = [];
@@ -79,7 +82,13 @@ beforeEach(() => {
     if (init.method === "PUT") {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       puts.push({ url, body });
-      if (url === "/api/settings/chat-send-delay") return delayStatus === 200 ? json(body) : json({ error: "busy" }, delayStatus);
+      if (url === "/api/settings/chat-send-delay") {
+        if (delayStatus !== 200) return json({ error: "busy" }, delayStatus);
+        const { version, ...value } = body;
+        if (version !== undefined && version !== delayHeld.version) return json(delayHeld, 409);
+        delayHeld = { ...(value as { on: boolean; seconds: number }), version: delayHeld.version + 1 };
+        return json(delayHeld);
+      }
       const row = listed.find((each) => url === `/api/behaviours/${each.id}`)!;
       if (putAnswer) return putAnswer(row, body);
       return json({ ...row, value: body, updatedAt: "2026-11-22T00:00:00.000Z" });
@@ -92,7 +101,7 @@ beforeEach(() => {
       await gate;
       return status === 200 ? json({ behaviours }) : json({ error: "busy" }, status);
     }
-    if (url === "/api/settings/chat-send-delay") return delayStatus === 200 ? json({ on: true, seconds: 10 }) : json({ error: "not found" }, delayStatus);
+    if (url === "/api/settings/chat-send-delay") return delayStatus === 200 ? json(delayHeld) : json({ error: "not found" }, delayStatus);
     return json({ error: "not found" }, 404);
   });
 });
@@ -162,6 +171,56 @@ describe("Settings › Behaviours", () => {
     seconds.dispatchEvent(new Event("change"));
     const toggle = delay.querySelector<HTMLInputElement>(".bhv-switch")!;
     expect(toggle.checked).toBe(true);
+    // It names the version it was read at.
+    await vi.waitFor(() => expect(puts).toEqual([{ url: "/api/settings/chat-send-delay", body: { on: true, seconds: 5, version: 4 } }]));
+    await vi.waitFor(() => expect(flash).toHaveBeenCalledWith("Saved."));
+    // The next save names the version that save answered with.
+    document.body.replaceChildren(behavioursPanel(() => {}));
+    row(document.body, "chat.send-delay")!.querySelector<HTMLInputElement>(".bhv-switch")!.click();
+    await vi.waitFor(() => expect(puts[1]).toEqual({ url: "/api/settings/chat-send-delay", body: { on: false, seconds: 5, version: 5 } }));
+  });
+
+  it("never saves the send delay over a newer one from Chat: a stale save is refused, and the row shows what Chat saved", async () => {
+    const panel = await shown();
+    // Chat saves Off at 3 s after this row was read.
+    delayHeld = { on: false, seconds: 3, version: 5 };
+    const seconds = row(panel, "chat.send-delay")!.querySelector<HTMLSelectElement>("select.bhv-chip")!;
+    seconds.value = "7";
+    seconds.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(flash).toHaveBeenCalledWith(SEND_DELAY_CHANGED, "error"));
+    expect(puts).toEqual([{ url: "/api/settings/chat-send-delay", body: { on: true, seconds: 7, version: 4 } }]);
+    expect(delayHeld).toEqual({ on: false, seconds: 3, version: 5 });
+    expect(flash).not.toHaveBeenCalledWith("Saved.");
+    await vi.waitFor(() => {
+      document.body.replaceChildren(behavioursPanel(() => {}));
+      const delay = row(document.body, "chat.send-delay")!;
+      expect(delay.querySelector<HTMLSelectElement>("select.bhv-chip")!.value).toBe("3");
+      expect(delay.querySelector<HTMLInputElement>(".bhv-switch")!.checked).toBe(false);
+    });
+  });
+
+  it("a pick from the row on screen names the version it was drawn from, even after a timed read it held back", async () => {
+    const panel = await shown();
+    const seconds = row(panel, "chat.send-delay")!.querySelector<HTMLSelectElement>("select.bhv-chip")!;
+    // Chat saves Off at 3 s; the timed read takes it while focus holds the redraw back, so the row still shows On 10 s.
+    delayHeld = { on: false, seconds: 3, version: 5 };
+    seconds.focus();
+    await loadBehaviours(true);
+    seconds.value = "7";
+    seconds.dispatchEvent(new Event("change"));
+    // The pick was made from version 4's value, so it names 4 and is refused: Chat's Off stands.
+    await vi.waitFor(() => expect(flash).toHaveBeenCalledWith(SEND_DELAY_CHANGED, "error"));
+    expect(puts).toEqual([{ url: "/api/settings/chat-send-delay", body: { on: true, seconds: 7, version: 4 } }]);
+    expect(delayHeld).toEqual({ on: false, seconds: 3, version: 5 });
+  });
+
+  it("reads a send delay with no version, and then saves without one", async () => {
+    delayHeld = { on: true, seconds: 10 } as typeof delayHeld;
+    const panel = await shown();
+    const seconds = row(panel, "chat.send-delay")!.querySelector<HTMLSelectElement>("select.bhv-chip")!;
+    expect(seconds.value).toBe("10");
+    seconds.value = "5";
+    seconds.dispatchEvent(new Event("change"));
     await vi.waitFor(() => expect(puts).toEqual([{ url: "/api/settings/chat-send-delay", body: { on: true, seconds: 5 } }]));
   });
 
@@ -208,6 +267,37 @@ describe("Settings › Behaviours", () => {
     options.value = "warn";
     options.dispatchEvent(new Event("change"));
     await vi.waitFor(() => expect(puts).toEqual([{ url: `/api/behaviours/${CARD_CHECKER_ID}`, body: { ...DEFAULT_CARD_CHECKER, options: "warn" } }]));
+  });
+
+  it("saves a select's number as a number and its boolean as a boolean, and keeps a value off the list listed", async () => {
+    // Off, with its switch named: its selects stay settable, so it is tuned before it is turned on.
+    const value = { on: false, switchAt: 70, nearestReset: true, wait: 7, accounts: [] };
+    const selects = [
+      { knob: "switchAt", label: "Switch at", choices: [75, 85].map((percent) => ({ value: percent, label: `${percent}%` })) },
+      // Labels with no one shared suffix: a value off the list reads bare.
+      { knob: "wait", label: "Wait", choices: [{ value: 5, label: "5 min" }, { value: 60, label: "1 hour" }] },
+      { knob: "nearestReset", label: "Pick first", choices: [{ value: true, label: "Nearest reset" }, { value: false, label: "Most room" }] },
+    ];
+    listed = [...ROWS, { ...base, id: "limits.test", group: "Limits", name: "Autopilot", line: "Moves chats", scope: "private", control: "live", value, selects, switchKey: "on" }];
+    const panel = await shown();
+    const limit = row(panel, "limits.test")!;
+    expect([...limit.querySelectorAll<HTMLSelectElement>(".bhv-knob select")].map((select) => select.disabled)).toEqual([false, false, false]);
+    const wait = limit.querySelector<HTMLSelectElement>('[data-knob="wait"] select')!;
+    expect([...wait.options].map((option) => option.textContent)).toEqual(["5 min", "7", "1 hour"]);
+    expect(wait.value).toBe("7");
+    const at = limit.querySelector<HTMLSelectElement>('[data-knob="switchAt"] select')!;
+    expect([...at.options].map((option) => option.textContent)).toEqual(["70%", "75%", "85%"]);
+    expect(at.value).toBe("70");
+    const order = limit.querySelector<HTMLSelectElement>('[data-knob="nearestReset"] select')!;
+    expect(order.value).toBe("true");
+    order.value = "false";
+    order.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(puts).toEqual([{ url: "/api/behaviours/limits.test", body: { ...value, nearestReset: false } }]));
+    await vi.waitFor(() => expect(flash).toHaveBeenCalledWith("Saved."));
+    const after = row(behavioursPanel(() => {}), "limits.test")!.querySelector<HTMLSelectElement>('[data-knob="switchAt"] select')!;
+    after.value = "85";
+    after.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(puts.at(-1)).toEqual({ url: "/api/behaviours/limits.test", body: { ...value, nearestReset: false, switchAt: 85 } }));
   });
 
   it("disables the card checker's rules while it is off", async () => {
@@ -579,6 +669,162 @@ describe("Settings › Behaviours file switches", () => {
     toggle.dispatchEvent(new Event("change"));
     await vi.waitFor(() => expect(flash).toHaveBeenCalledWith("Stopped by the alarm. Nothing changed.", "error"));
     await vi.waitFor(() => expect(lists).toBe(2));
+  });
+});
+
+describe("Settings › Behaviours knob editor", () => {
+  // A row that is off, with a knob of each kind and one the editor leaves alone: the editor must never switch it on.
+  const sweepValue = { on: false, times: ["07:00", "18:00"], hours: 14, words: ["example.com"], extra: 3 };
+  const edits: BehaviourEdit[] = [
+    { knob: "times", label: "Report times", kind: "times", min: 1, max: 4 },
+    { knob: "hours", label: "Window", kind: "number", min: 1, max: 72, unit: "hours" },
+    { knob: "words", label: "Always include", kind: "list", max: 20, maxLength: 100, placeholder: "name@example.com", lowercase: true },
+  ];
+  const edited = (value: Record<string, unknown>) => ({ times: value.times, hours: value.hours, words: value.words });
+  const SAVE_URL = "/api/behaviours/digest.test?edit=1";
+  const sweep = (value: Record<string, unknown> = sweepValue): BehaviourRow => ({
+    ...base,
+    id: "digest.test",
+    group: "Yours only",
+    name: "Daily digest",
+    line: "A report",
+    scope: "private",
+    control: "live",
+    value,
+    chip: "7am, 6pm · 14 h",
+    switchKey: "on",
+    edits,
+  });
+  const redraw = () => {
+    const panel = behavioursPanel(() => {});
+    document.body.replaceChildren(panel);
+    return row(panel, "digest.test")!;
+  };
+  const tap = (scope: HTMLElement, text: string) => [...scope.querySelectorAll<HTMLButtonElement>("button")].find((each) => each.textContent === text)!.click();
+  const type = (input: HTMLInputElement, value: string) => {
+    input.value = value;
+    input.dispatchEvent(new Event("input"));
+  };
+
+  beforeEach(() => {
+    listed = [...ROWS, sweep()];
+  });
+
+  it("opens from Edit while the row is off, each knob drawn from its kind", async () => {
+    const panel = await shown();
+    const item = row(panel, "digest.test")!;
+    expect(item.querySelector<HTMLInputElement>(".bhv-switch")!.checked).toBe(false);
+    const edit = [...item.querySelectorAll<HTMLButtonElement>(".bhv-edits button")];
+    expect(edit.map((each) => [each.textContent, each.disabled])).toEqual([["Edit", false]]);
+    tap(item, "Edit");
+    const open = redraw();
+    expect([...open.querySelectorAll(".bhv-edit .bhv-knob-label")].map((label) => label.textContent)).toEqual(["Report times", "Window", "Always include"]);
+    expect([...open.querySelectorAll<HTMLInputElement>('[data-knob="times"] input[type="time"]')].map((input) => input.value)).toEqual(["07:00", "18:00"]);
+    expect(open.querySelector<HTMLInputElement>('[data-knob="hours"] input[type="number"]')!.value).toBe("14");
+    expect(open.querySelector('[data-knob="hours"]')!.textContent).toContain("hours");
+    expect(open.querySelector('[data-knob="words"] .bhv-word-text')!.textContent).toBe("example.com");
+  });
+
+  it("sends every edited knob and nothing else, its switch left to the server, and closes", async () => {
+    const panel = await shown();
+    tap(row(panel, "digest.test")!, "Edit");
+    let open = redraw();
+    type(open.querySelectorAll<HTMLInputElement>('[data-knob="times"] input')[1]!, "18:30");
+    tap(open.querySelector('[data-knob="times"]')!, "Add time");
+    open = redraw();
+    expect([...open.querySelectorAll<HTMLInputElement>('[data-knob="times"] input')].map((input) => input.value)).toEqual(["07:00", "18:30", "06:00"]);
+    open.querySelector<HTMLButtonElement>('[aria-label="Remove 07:00"]')!.click();
+    open = redraw();
+    type(open.querySelector<HTMLInputElement>('[data-knob="hours"] input')!, "24");
+    type(open.querySelector<HTMLInputElement>('[data-knob="words"] input')!, "  Boss@Example.COM ");
+    tap(open.querySelector('[data-knob="words"]')!, "Add");
+    open = redraw();
+    open.querySelector<HTMLButtonElement>('[aria-label="Remove example.com"]')!.click();
+    open = redraw();
+    tap(open, "Save");
+    const body = { times: ["18:30", "06:00"], hours: 24, words: ["boss@example.com"] };
+    await vi.waitFor(() => expect(puts).toEqual([{ url: SAVE_URL, body }]));
+    expect(puts[0]!.body).not.toHaveProperty("on");
+    await vi.waitFor(() => expect(flash).toHaveBeenCalledWith("Saved."));
+    const closed = redraw();
+    expect(closed.querySelector("[data-editing]")).toBeNull();
+    expect(closed.querySelector<HTMLInputElement>(".bhv-switch")!.checked).toBe(false);
+  });
+
+  it("adds a word typed but not yet added when saved", async () => {
+    const panel = await shown();
+    tap(row(panel, "digest.test")!, "Edit");
+    const open = redraw();
+    type(open.querySelector<HTMLInputElement>('[data-knob="words"] input')!, "news.example.org");
+    tap(open, "Save");
+    await vi.waitFor(() => expect(puts).toEqual([{ url: SAVE_URL, body: { ...edited(sweepValue), words: ["example.com", "news.example.org"] } }]));
+  });
+
+  it("never sends the switch, even when the row read on when the editor opened", async () => {
+    listed = [...ROWS, sweep({ ...sweepValue, on: true })];
+    const panel = await shown();
+    tap(row(panel, "digest.test")!, "Edit");
+    const open = redraw();
+    // Another device switches it off with the editor open; the panel isn't drawn again yet.
+    listed = [...ROWS, sweep()];
+    await loadBehaviours();
+    tap(open, "Save");
+    await vi.waitFor(() => expect(puts).toEqual([{ url: SAVE_URL, body: edited(sweepValue) }]));
+  });
+
+  it("names a time's remove button by the time it reads now", async () => {
+    const panel = await shown();
+    tap(row(panel, "digest.test")!, "Edit");
+    const open = redraw();
+    const first = open.querySelector<HTMLInputElement>('[data-knob="times"] input')!;
+    type(first, "09:30");
+    expect(first.parentElement!.querySelector(".bhv-remove")!.getAttribute("aria-label")).toBe("Remove 09:30");
+  });
+
+  it("shows the store's refusal under the knobs, keeping what was typed, and no toast", async () => {
+    putAnswer = () => json({ error: "Window: a whole number of hours from 1 to 72" }, 400);
+    const panel = await shown();
+    tap(row(panel, "digest.test")!, "Edit");
+    let open = redraw();
+    type(open.querySelector<HTMLInputElement>('[data-knob="hours"] input')!, "99");
+    tap(open, "Save");
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    await vi.waitFor(() => expect(redraw().querySelector('[role="alert"]')?.textContent).toBe("Window: a whole number of hours from 1 to 72."));
+    open = redraw();
+    expect(open.querySelector<HTMLInputElement>('[data-knob="hours"] input')!.value).toBe("99");
+    expect(flash).not.toHaveBeenCalled();
+    expect(open.querySelector<HTMLInputElement>(".bhv-switch")!.checked).toBe(false);
+  });
+
+  it("keeps a time list at its least and most: no remove at one, no add at four", async () => {
+    listed = [...ROWS, sweep({ ...sweepValue, times: ["07:00"] })];
+    const panel = await shown();
+    tap(row(panel, "digest.test")!, "Edit");
+    expect(redraw().querySelector('[data-knob="times"] .bhv-remove')).toBeNull();
+    listed = [...ROWS, sweep({ ...sweepValue, times: ["01:00", "02:00", "03:00", "04:00"] })];
+    resetSession();
+    const full = await shown();
+    tap(row(full, "digest.test")!, "Edit");
+    expect([...redraw().querySelectorAll('[data-knob="times"] button')].map((each) => each.textContent)).toEqual(["×", "×", "×", "×"]);
+  });
+
+  it("drops the edits on Cancel", async () => {
+    const panel = await shown();
+    tap(row(panel, "digest.test")!, "Edit");
+    const open = redraw();
+    type(open.querySelector<HTMLInputElement>('[data-knob="hours"] input')!, "30");
+    tap(open, "Cancel");
+    const closed = redraw();
+    expect(closed.querySelector("[data-editing]")).toBeNull();
+    tap(closed, "Edit");
+    expect(redraw().querySelector<HTMLInputElement>('[data-knob="hours"] input')!.value).toBe("14");
+    expect(puts).toEqual([]);
+  });
+
+  it("disables Edit in a window a device code alone signed in", async () => {
+    setSignedInByCode(true);
+    const panel = await shown();
+    expect(row(panel, "digest.test")!.querySelector<HTMLButtonElement>(".bhv-edits button")!.disabled).toBe(true);
   });
 });
 

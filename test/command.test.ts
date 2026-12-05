@@ -181,17 +181,31 @@ describe("chat", () => {
       fetch(`${server.base}/api/settings/chat-send-delay`, { method: "PUT", headers, body: JSON.stringify(body) });
     const read = async () => (await (await fetch(`${server.base}/api/settings/chat-send-delay`, { headers: { cookie } })).json()) as unknown;
     try {
-      expect(await read()).toEqual({ on: true, seconds: 10 });
+      const first = (await read()) as { version: number };
+      expect(first).toEqual({ on: true, seconds: 10, version: expect.any(Number) });
       expect((await fetch(`${server.base}/api/settings/chat-send-delay`)).status).toBe(401);
-      for (const bad of [{ on: true, seconds: 4 }, { on: true }, { on: "yes", seconds: 3 }, { on: true, seconds: 3, extra: 1 }]) expect((await put(bad)).status).toBe(400);
+      for (const bad of [
+        { on: true, seconds: 4 },
+        { on: true },
+        { on: "yes", seconds: 3 },
+        { on: true, seconds: 3, extra: 1 },
+        { on: true, seconds: 3, version: -1 },
+        { on: true, seconds: 3, version: 1.5 },
+        { on: true, seconds: 3, version: "1" },
+      ])
+        expect((await put(bad)).status).toBe(400);
       expect((await put({ on: true, seconds: 3 }, { ...browser(cookie), origin: "https://evil.example" })).status).toBe(403);
       const { cookie: _, ...noCookie } = browser(cookie);
       expect((await put({ on: true, seconds: 3 }, noCookie)).status).toBe(401);
-      expect(await read()).toEqual({ on: true, seconds: 10 });
+      expect(await read()).toEqual(first);
 
       const stream = await connectBridge();
-      const put3 = await put({ on: true, seconds: 3 });
-      expect([put3.status, await put3.json()]).toEqual([200, { on: true, seconds: 3 }]);
+      const put3 = await put({ on: true, seconds: 3, version: first.version });
+      expect([put3.status, await put3.json()]).toEqual([200, { on: true, seconds: 3, version: first.version + 1 }]);
+      // A save picked from the version before is refused with what is held, and changes nothing.
+      const stale = await put({ on: false, seconds: 5, version: first.version });
+      expect([stale.status, await stale.json()]).toEqual([409, { on: true, seconds: 3, version: first.version + 1 }]);
+      expect(await read()).toEqual({ on: true, seconds: 3, version: first.version + 1 });
       const lead = (await (await post("/api/chat", { clientId: clientId(), text: "three seconds" })).json()) as AuditEntry;
       const page = async () => ((await (await fetch(`${server.base}/api/chat`, { headers: { cookie } })).json()) as ChatPage).messages;
       expect((await page()).find((message) => message.id === lead.id)).toMatchObject({ status: "collecting", sendsAt: new Date(Date.parse(lead.at) + 3_000).toISOString(), windowMs: 3_000 });
@@ -522,6 +536,21 @@ describe("chat windows", () => {
     const alone = add(3_002_000, { text: "alone" });
     expect([alone.closed, alone.sent?.id, alone.entry.status]).toEqual([null, alone.entry.id, "queued"]);
     expect(store.cancelChat(alone.entry.id, new Date(T0 + 3_002_000).toISOString())).toEqual({ outcome: "sent" });
+  });
+
+  it("Send delay versions: each save moves its version on; a save from a stale version writes nothing", () => {
+    expect(store.chatSendDelayState()).toEqual({ on: true, seconds: 10, version: 0 });
+    expect(store.setChatSendDelay({ on: true, seconds: 3 }, 0)).toEqual({ stale: false, state: { on: true, seconds: 3, version: 1 } });
+    // Settings › Behaviours saves On at 7 s from version 1; Chat's queued Off, also picked at version 1, is refused.
+    expect(store.setChatSendDelay({ on: true, seconds: 7 }, 1)).toEqual({ stale: false, state: { on: true, seconds: 7, version: 2 } });
+    expect(store.setChatSendDelay({ on: false, seconds: 3 }, 1)).toEqual({ stale: true, state: { on: true, seconds: 7, version: 2 } });
+    expect(store.chatSendDelay()).toEqual({ on: true, seconds: 7 });
+    // A base from the future is stale too, and a save with no base goes over what is held.
+    expect(store.setChatSendDelay({ on: false, seconds: 3 }, 9).stale).toBe(true);
+    expect(store.setChatSendDelay({ on: false, seconds: 5 })).toEqual({ stale: false, state: { on: false, seconds: 5, version: 3 } });
+    // A version that no longer reads counts as 0.
+    store.setMeta("chat.sendDelay.version", "junk");
+    expect(store.chatSendDelayState().version).toBe(0);
   });
 
   it("Send delay: unsaved or unreadable, it is On at 10 s; a window from before the setting waits 10 s", () => {

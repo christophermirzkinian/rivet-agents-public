@@ -62,9 +62,10 @@ function holderPid(lock, name) {
 
 /**
  * Removes one stale holder file. A token name is only ever written by its own holder, so it is unlinked by name. A
- * legacy name ("owner", "pid") is reused by every old holder, so the file is first moved aside inside the lock and
- * unlinked only if it is the very file judged (same inode and mtime); another holder's is put back. False when
- * another reclaimer took it first.
+ * legacy name ("owner", "pid") is reused by every old holder, so it is unlinked only while the file at the name is still
+ * the very file judged (same inode, size and mtime). It is never moved aside first: that left the name empty, and
+ * putting it back replaced any holder's file written meanwhile. False when another reclaimer took it first or
+ * another file now holds the name.
  */
 function removeHolder(lock, name, judged) {
   const file = path.join(lock, name);
@@ -77,20 +78,15 @@ function removeHolder(lock, name, judged) {
       throw error;
     }
   }
-  const aside = path.join(lock, `.reclaim-${process.pid}-${randomUUID()}`);
   try {
-    fs.renameSync(file, aside);
+    const now = fs.lstatSync(file);
+    if (now.ino !== judged.ino || now.size !== judged.size || now.mtimeMs !== judged.mtimeMs) return false;
+    fs.unlinkSync(file);
+    return true;
   } catch (error) {
     if (error?.code === "ENOENT") return false;
     throw error;
   }
-  const moved = fs.lstatSync(aside);
-  if (moved.ino === judged.ino && moved.mtimeMs === judged.mtimeMs) {
-    fs.unlinkSync(aside);
-    return true;
-  }
-  fs.renameSync(aside, file);
-  return false;
 }
 
 /**

@@ -155,6 +155,87 @@ select.bhv-chip {
   font-size: var(--fs-m);
 }
 
+/* The knob editor: each knob's label above its controls, which wrap at 320 px. */
+.bhv-edits {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+}
+
+.bhv-edits:not([data-editing]) {
+  align-items: flex-start;
+}
+
+.bhv-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bhv-edit-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.bhv-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.bhv-item.bhv-chip {
+  padding: 0 0 0 8px;
+}
+
+/* A word's × sits inside its chip, so the chip's edge is its only border. */
+.bhv-item.bhv-chip .bhv-remove.btn {
+  border-color: transparent;
+}
+
+.bhv-word-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.bhv-input {
+  min-height: var(--tap);
+  min-width: 0;
+}
+
+.bhv-number {
+  width: 6em;
+}
+
+.bhv-word {
+  width: 16em;
+  max-width: calc(100vw - 140px);
+}
+
+.bhv-remove.btn {
+  min-width: var(--tap);
+  min-height: var(--tap);
+  padding: 0;
+  font-size: var(--fs-l);
+}
+
+.bhv-edit-error {
+  margin: 0;
+  color: var(--no);
+  font-size: var(--fs-m);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.bhv-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .bhv-open.btn {
   min-height: var(--tap);
   padding: 4px 12px;

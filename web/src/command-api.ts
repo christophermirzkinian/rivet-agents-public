@@ -1,5 +1,5 @@
 import type { FileRef } from "../../src/shared/board.js";
-import type { AuditEntry, ChatCancelled, ChatMessage, ChatPage, ChatSendDelay, LogsResponse, SavedLine } from "../../src/shared/command.js";
+import type { AuditEntry, ChatCancelled, ChatMessage, ChatPage, ChatSendDelayPut, ChatSendDelayState, LogsResponse, SavedLine } from "../../src/shared/command.js";
 import { FINAL_STATUSES, imageFields } from "../../src/shared/command.js";
 import type { SearchItem } from "../../src/shared/search.js";
 import type { Worker } from "../../src/shared/workers.js";
@@ -131,8 +131,9 @@ export const sendChat = (text: string, images: readonly string[], files: readonl
 export const cancelChat = (id: string) => call<ChatCancelled>("POST", "/api/chat/cancel", { id });
 
 /** Chat's Send delay, kept on the server so every device has the same. */
-export const getChatSendDelay = () => call<ChatSendDelay>("GET", "/api/settings/chat-send-delay");
-export const putChatSendDelay = (delay: ChatSendDelay) => call<ChatSendDelay>("PUT", "/api/settings/chat-send-delay", delay);
+// A PUT names the version its pick was made from; a stale one is a 409.
+export const getChatSendDelay = () => call<ChatSendDelayState>("GET", "/api/settings/chat-send-delay");
+export const putChatSendDelay = (delay: ChatSendDelayPut) => call<ChatSendDelayState>("PUT", "/api/settings/chat-send-delay", delay);
 
 /**
  * The note `key` goes as: the one still out from an unanswered try, so a retry is that

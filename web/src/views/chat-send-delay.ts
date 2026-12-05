@@ -1,7 +1,8 @@
 // Chat's Send delay: On/Off and 3, 5, 7 or 10 s, with an (i) saying what it is for. The last row of Chat's options menu. On, a message waits that long after his last line, its
 // countdown and Cancel showing, so he can take it back and edit it; Off, each line goes at once. Kept on the server
 // (/api/settings/chat-send-delay) so his phone and laptop have the same; read again each time the menu opens.
-import { CHAT_SEND_DELAY_SECONDS, DEFAULT_CHAT_SEND_DELAY, type ChatSendDelay } from "../../../src/shared/command.js";
+import { CHAT_SEND_DELAY_SECONDS, DEFAULT_CHAT_SEND_DELAY, type ChatSendDelay, type ChatSendDelayState } from "../../../src/shared/command.js";
+import { ApiError } from "../api.js";
 import { agentName } from "../cloud-agent.js";
 import * as cmd from "../command-api.js";
 import { h } from "../dom.js";
@@ -17,6 +18,9 @@ const TIMER =
 let saveQueue: Promise<unknown> = Promise.resolve();
 let newestSave = 0;
 
+// The newer save may be Settings' or Chat's on another device, so the words name no source.
+export const SEND_DELAY_CHANGED_ELSEWHERE = "Send delay was changed elsewhere. Showing the saved one.";
+
 /** The (i)'s words: what the delay is for, or what Off means. */
 export function sendDelayNote(delay: ChatSendDelay, agent = agentName()): string {
   return delay.on
@@ -30,6 +34,9 @@ export function chatSendDelayRow(opts: { authFail?: (error: unknown) => boolean 
   // What the row shows, and the last value the server answered with (a failed save goes back to it).
   let delay: ChatSendDelay = { ...DEFAULT_CHAT_SEND_DELAY };
   let confirmed: ChatSendDelay = { ...DEFAULT_CHAT_SEND_DELAY };
+  // The version `confirmed` came at: a save names it, so one Settings › Behaviours has saved over since is a
+  // 409 and the newer value stands. Undefined until an answer carries one.
+  let version: number | undefined;
   // Saves go one after another (saveQueue); each is numbered, and only the newest repaints.
   let picks = 0;
   let pending = 0;
@@ -84,10 +91,13 @@ export function chatSendDelayRow(opts: { authFail?: (error: unknown) => boolean 
       tip.replaceChildren(infoTip("Send delay", says ? [says] : []) ?? "");
     }
   };
-  const confirm = (saved: ChatSendDelay) => {
-    confirmed = saved;
+  // Takes the server's answer: the value it holds (returned, without its version) and the version it is at.
+  const confirm = (saved: ChatSendDelayState): ChatSendDelay => {
+    confirmed = { on: saved.on, seconds: saved.seconds };
+    version = typeof saved.version === "number" ? saved.version : undefined;
     known = true;
     unread = false;
+    return confirmed;
   };
   // A 401 has signed out, or the session changed under a call: saves still queued don't go, until a read answers again.
   let signedOut = false;
@@ -113,11 +123,19 @@ export function chatSendDelayRow(opts: { authFail?: (error: unknown) => boolean 
       delay = confirmed;
       flash("Send delay didn't save. Try again.", "error");
     };
-    const landed = (saved: ChatSendDelay) => {
-      confirm(saved);
+    const landed = (saved: ChatSendDelayState) => {
+      const value = confirm(saved);
       if (mine !== picks) return;
-      delay = saved;
-      if (!same(saved)) flash("Send delay didn't save. Try again.", "error");
+      delay = value;
+      if (!same(value)) flash("Send delay didn't save. Try again.", "error");
+    };
+    // A 409: a newer value was saved elsewhere after this row last heard from the server. It stands, and the row
+    // shows it.
+    const overtaken = (saved: ChatSendDelayState) => {
+      const value = confirm(saved);
+      if (mine !== picks) return;
+      delay = value;
+      flash(SEND_DELAY_CHANGED_ELSEWHERE, "error");
     };
     const revert = () => {
       if (mine === picks) delay = confirmed;
@@ -131,12 +149,39 @@ export function chatSendDelayRow(opts: { authFail?: (error: unknown) => boolean 
       }
       // A save whose answer was lost (no answer, a timeout, a rate limit or a 5xx) may still have landed, so the server is
       // asked what it holds. It is never sent again: Settings › Behaviours may have saved a newer value since. A refusal
-      // is final. Once a newer pick is waiting, a lost save is left as it is: the newer one goes next and its answer counts.
-      return cmd.putChatSendDelay(next).then(landed, (error: unknown) => {
+      // is final. Once a newer pick is waiting, a lost save is not repainted: the newer one goes next and its answer counts.
+      // Each save names the version of the last answer when it goes (not when it was picked), so this row's own saves
+      // follow one another and only a save from elsewhere makes one stale.
+      const put = { ...next, ...(version === undefined ? {} : { version }) };
+      // A read's answer, once a newer pick is waiting (queued before or during the read), is not shown: the newer pick
+      // stands and its own answer counts. Its version is taken only when the read shows this very save landed (its
+      // value, one past the version it named), so the newer pick is never refused by this row's own save. Anything
+      // else is another writer's save, never shown here: the version stays, so the newer pick is refused and shows it,
+      // never saving over it unseen. After a 409 this save never landed, so nothing is taken.
+      const read =
+        (show: (saved: ChatSendDelayState) => void, mayHaveLanded: boolean) =>
+        (saved: ChatSendDelayState): void => {
+          if (mine === picks && !replaced()) return show(saved);
+          if (mayHaveLanded && same(saved) && (put.version === undefined || saved.version === put.version + 1)) confirm(saved);
+          revert();
+        };
+      return cmd.putChatSendDelay(put).then(landed, (error: unknown) => {
         if (handled(error)) return revert();
-        if (replaced()) return revert();
+        if (replaced()) {
+          if (!cmd.lostAnswer(error)) return revert();
+          // A lost save may have landed and moved the version on.
+          return cmd.getChatSendDelay().then(read(landed, true), (readError: unknown) => {
+            handled(readError);
+            revert();
+          });
+        }
+        // Stale: read what the newer save left, and show it.
+        if (error instanceof ApiError && error.status === 409)
+          return cmd
+            .getChatSendDelay()
+            .then(read(overtaken, false), (readError: unknown) => (handled(readError) ? revert() : failed()));
         if (!cmd.lostAnswer(error)) return failed();
-        return cmd.getChatSendDelay().then(landed, (readError: unknown) => (handled(readError) ? revert() : failed()));
+        return cmd.getChatSendDelay().then(read(landed, true), (readError: unknown) => (handled(readError) ? revert() : failed()));
       });
     };
     saveQueue = saveQueue
@@ -163,8 +208,7 @@ export function chatSendDelayRow(opts: { authFail?: (error: unknown) => boolean 
         // Only the newest read counts, except that any answer beats none.
         if ((mine !== reads && known) || picks !== before || pending) return;
         signedOut = false;
-        confirm(saved);
-        delay = saved;
+        delay = confirm(saved);
         paint();
       },
       (error: unknown) => {
