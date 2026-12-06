@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -8,6 +8,8 @@ import { conditionalGet } from "../conditional-gh.mjs";
 import { JOB_LABEL_RE } from "../jobs.mjs";
 import { shapeText } from "../redact-cut.mjs";
 import { clip, iso, parseJson } from "../ops/common.mjs";
+import { writeFileAtomic } from "../write-file-atomic.mjs";
+import { READERS_DIR } from "../scheduled-run.mjs";
 import { LAUNCHCTL_BIN } from "../ops/mac.mjs";
 import { cronWords, launchdWords, nextCalendar, nextCron, wordsFor } from "./words.mjs";
 
@@ -58,7 +60,8 @@ export const CANNOT = Object.freeze({
  * @typedef {{ can: true } | { can: false, why: string }} Toggle
  * @typedef {"mac" | "github"} Source
  * @typedef {{ id: string, source: Source, name: string, what: string, when: string, group: Group, on: boolean,
- *   lastRun: LastRun | null, runs?: RecentRun[], nextRun: string | null, toggle: Toggle }} Schedule
+ *   lastRun: LastRun | null, runs?: RecentRun[], nextRun: string | null, toggle: Toggle, work?: Work }} Schedule
+ * @typedef {{ up: string, seen: string, at?: string, slot?: string }} Work a reader job's passes and last real work (readerWork)
  * @typedef {{ source: Source, ok: boolean, at: string | null, error?: string }} SourceState
  * @typedef {import("../config.mjs").Exec} Exec
  */
@@ -118,6 +121,58 @@ function logWritten(plist) {
   return newest || null;
 }
 
+const READER_LABEL_RE = /^com\.rivet\.reader-(.+)$/;
+const WORK_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const WORK_SLOT_RE = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d$/;
+/** A work file is a few hundred bytes: anything bigger, or no plain file (a FIFO would block the read), is none. */
+const WORK_MAX_BYTES = 4096;
+/** A calendar day that exists: `2026-12-32` would roll over to the next month. @param {string} day */
+const realDay = (day) => {
+  const ms = Date.parse(`${day}T00:00:00Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+};
+
+/**
+ * A reader job's passes and last real work, from the `<job>.work.json` it may write: since when its passes have run
+ * unbroken (`up`), its latest pass (`seen`), and its last sweep and that sweep's time (`at`, `slot`, together or not at
+ * all). A job that returns early between its times still runs ok, so its runs alone say nothing of that. Null with no
+ * file, one that is no small plain file, or passes malformed; a malformed sweep is sent as none, so its reader goes
+ * stale rather than blind.
+ * @param {string} label @param {string} readersDir @param {Map<string, { mtime: number, work: Work | null }>} works
+ * @returns {Work | null}
+ */
+function readerWork(label, readersDir, works) {
+  const job = READER_LABEL_RE.exec(label)?.[1];
+  if (!job) return null;
+  const file = path.join(readersDir, `${job}.work.json`);
+  let mtime;
+  try {
+    const stat = statSync(file);
+    if (!stat.isFile() || stat.size > WORK_MAX_BYTES) throw new Error("not a work file");
+    mtime = stat.mtimeMs;
+  } catch {
+    works.delete(label);
+    return null;
+  }
+  const cached = works.get(label);
+  if (cached && cached.mtime === mtime) return cached.work;
+  /** @type {Work | null} */
+  let work = null;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    const stamp = (/** @type {unknown} */ value) => (typeof value === "string" && WORK_AT_RE.test(value) ? iso(value) : null);
+    const up = stamp(raw?.up);
+    const seen = stamp(raw?.seen);
+    const at = stamp(raw?.at);
+    const slot = typeof raw?.slot === "string" && WORK_SLOT_RE.test(raw.slot) && realDay(raw.slot.slice(0, 10)) ? raw.slot : null;
+    if (up && seen) work = { up, seen, ...(at && slot ? { at, slot } : {}) };
+  } catch {
+    // Unreadable or not JSON: no work.
+  }
+  works.set(label, { mtime, work });
+  return work;
+}
+
 /**
  * launchd keeps a job's run count since it was loaded and its last exit status. A count that moved since the last one
  * seen is a finished run, timed when it was seen: a log's write time can't stand in, as some jobs never write theirs.
@@ -158,10 +213,11 @@ export function parseDisabled(stdout) {
 /**
  * `history` is each timed job's finished runs as this bridge saw them, newest first: launchd keeps only the last.
  * @param {{ exec: Exec, now: number, agentsDir?: string, uid?: number, macZone?: string,
- *   plists: Map<string, { mtime: number, plist: any }>, history?: Map<string, MacHistory> }} deps
+ *   plists: Map<string, { mtime: number, plist: any }>, history?: Map<string, MacHistory>, readersDir?: string,
+ *   works?: Map<string, { mtime: number, work: Work | null }> }} deps
  * @returns {Promise<Schedule[]>}
  */
-export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = process.getuid?.() ?? 501, macZone, plists, history = new Map() }) {
+export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = process.getuid?.() ?? 501, macZone, plists, history = new Map(), readersDir = READERS_DIR, works = new Map() }) {
   const zone = macZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   // A label is the item's id, which toggles key on: one that redaction would change is not sent at all.
   // The owner's own jobs are on Ops › Scheduled, which the server keeps.
@@ -209,6 +265,7 @@ export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = proc
     let nextRun = null;
     if (on && sched.calendar) nextRun = iso(nextCalendar(sched.calendar, now));
     else if (on && sched.interval && written && written + sched.interval * 1000 > now) nextRun = iso(written + sched.interval * 1000);
+    const work = readerWork(label, readersDir, works);
     out.push({
       id: `mac:${label}`,
       source: "mac",
@@ -219,6 +276,7 @@ export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = proc
       on,
       lastRun,
       ...(runs ? { runs } : {}),
+      ...(work ? { work } : {}),
       nextRun,
       toggle: LOCKED_LABELS.has(label) ? { can: false, why: CANNOT.bridge } : { can: true },
     });
@@ -428,9 +486,7 @@ export function readMacRuns(file) {
 /** @param {string} file @param {Map<string, MacHistory>} history */
 function writeMacRuns(file, history) {
   mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(Object.fromEntries(history))}\n`, { mode: 0o600 });
-  renameSync(tmp, file);
+  writeFileAtomic(file, `${JSON.stringify(Object.fromEntries(history))}\n`, { mode: 0o600 });
 }
 
 // The loop
@@ -447,11 +503,12 @@ export function wakeSchedules() {
  * `runsFile` keeps the Mac jobs' run history across restarts; without one it lasts as long as the collector.
  * @param {{ exec: Exec, ghBin: string, now?: () => Date,
  *   log?: (event: string, fields?: Record<string, unknown>) => void, agentsDir?: string, repos?: readonly string[], runsFile?: string,
- *   falseAlarm?: FalseAlarm | null }} deps
+ *   falseAlarm?: FalseAlarm | null, readersDir?: string }} deps
  */
 export function createCollector(deps) {
   const nowMs = () => (deps.now ?? (() => new Date()))().getTime();
   const plists = new Map();
+  const works = new Map();
   const macHistory = readMacRuns(deps.runsFile);
   const files = new Map();
   /** @type {import("../conditional-gh.mjs").EtagStore} */
@@ -474,7 +531,7 @@ export function createCollector(deps) {
   const readers = {
     mac: async () => {
       const before = JSON.stringify([...macHistory]);
-      const items = await collectMac({ exec: deps.exec, now: nowMs(), agentsDir: deps.agentsDir, plists, history: macHistory });
+      const items = await collectMac({ exec: deps.exec, now: nowMs(), agentsDir: deps.agentsDir, readersDir: deps.readersDir, plists, history: macHistory, works });
       if (deps.runsFile && JSON.stringify([...macHistory]) !== before) {
         try {
           writeMacRuns(deps.runsFile, macHistory);
@@ -537,13 +594,22 @@ export async function runSchedulesLoop(deps) {
     let delay = SCHEDULES_INTERVAL_MS;
     try {
       const snapshot = await collector.collect();
-      const res = await deps.fetch(`${deps.origin}/api/bridge/schedules`, {
-        method: "PUT",
-        headers,
-        body: JSON.stringify(snapshot),
-        redirect: "error",
-        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-      });
+      const put = (/** @type {unknown} */ body) =>
+        deps.fetch(`${deps.origin}/api/bridge/schedules`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify(body),
+          redirect: "error",
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        });
+      let res = await put(snapshot);
+      // A server from before reader work (a rollback, or the bridge updated first) refuses the whole snapshot for it:
+      // sent again without it, so every other schedule still lands.
+      if (res.status === 400 && snapshot.items.some((item) => item.work)) {
+        await res.body?.cancel().catch(() => {});
+        deps.log("schedules-retry", { reason: "http 400: sent again without reader work" });
+        res = await put({ ...snapshot, items: snapshot.items.map(({ work: _work, ...item }) => item) });
+      }
       // A 400 names the fields it refused: one bad item drops the whole snapshot.
       if (!res.ok && res.status !== 401 && res.status !== 403) throw new Error(`/api/bridge/schedules ${await serverError(res, { issues: true })}`);
       await res.body?.cancel().catch(() => {});

@@ -2592,23 +2592,27 @@ describe("voice typing", () => {
     expect(posts.map((post) => post.body)).toMatchObject([{ itemId: "c", decision: "comment", text: "Looks great" }]);
   });
 
-  it("the Message box a card opens has a mic too, and sends nothing by itself", async () => {
+  it("the Message box a card opens has no mic of its own, and sends what was typed on Send", async () => {
     needs = [{ ...need("a", "a1"), chat: "chat-a" }];
     await signIn();
     root.querySelector<HTMLButtonElement>(".card.top .card-message")!.click();
     const sheet = document.querySelector<HTMLElement>(".cmd-worker-sheet")!;
     const text = sheet.querySelector<HTMLTextAreaElement>(".cmd-send .cmd-text")!;
-    sheet.querySelector<HTMLButtonElement>(".cmd-send .dictate-mic")!.click();
-    hear("Try the bluer ice");
-    expect(text.value).toBe("Try the bluer ice");
-    await settle(10_000);
-    const urls = vi.mocked(fetch).mock.calls.map(([url]) => String(url));
-    expect(urls.filter((url) => url === "/api/actions/send" || url === "/api/chat")).toEqual([]);
-
+    expect(sheet.querySelector(".dictate-mic")).toBeNull();
+    text.value = "Try the bluer ice";
+    text.dispatchEvent(new Event("input"));
     sheet.querySelector<HTMLButtonElement>(".cmd-send-row .btn.primary")!.click();
-    expect(FakeRecognition.made.at(-1)!.listening).toBe(false);
     const send = vi.mocked(fetch).mock.calls.find(([url]) => url === "/api/chat");
     expect(JSON.parse(String(send?.[1]?.body))).toMatchObject({ text: expect.stringMatching(/\(worker, chat chat-a\): Try the bluer ice$/) });
+  });
+
+  it("the Why reject? box has no mic of its own and no longer offers one", async () => {
+    needs = [need("a", "a1")];
+    await signIn();
+    root.querySelector<HTMLButtonElement>(".card.top .x-btn")!.click();
+    const area = document.querySelector<HTMLTextAreaElement>(".reject-sheet .sheet-text")!;
+    expect(area.placeholder).toBe("Say why…");
+    expect(document.querySelector(".reject-sheet .dictate-mic")).toBeNull();
   });
 
   it("has no mic where the browser has no speech recognition", async () => {

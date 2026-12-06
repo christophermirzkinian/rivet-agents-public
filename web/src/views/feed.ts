@@ -462,7 +462,7 @@ function openRejectSheet(need: ServedNeed): void {
   const card = cardState(need.id);
   const area = h("textarea", {
     class: "sheet-text",
-    attrs: { rows: "4", maxlength: "4000", placeholder: "Say why, or tap the mic…", "aria-label": "Why you are rejecting" },
+    attrs: { rows: "4", maxlength: "4000", placeholder: "Say why…", "aria-label": "Why you are rejecting" },
   });
   area.value = card.text;
   const send = () =>
@@ -484,10 +484,10 @@ function openRejectSheet(need: ServedNeed): void {
     useTap("cards.reject.send");
     send();
   });
-  const field = withMic(area);
+  // No mic of its own: the phone keyboard's does.
   const fields = [
     h("p", { class: "sheet-where" }, need.title),
-    field,
+    area,
     planLocks(area, null, reject),
     h("p", { class: "sheet-hint" }, "Goes to the card's chat as your words, with the reject."),
     isDesk() ? h("p", { class: "sheet-keys" }, h("span", {}, kbd("⌘↵"), "reject"), h("span", {}, kbd("Esc"), "cancel")) : null,

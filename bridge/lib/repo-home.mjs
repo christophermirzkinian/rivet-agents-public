@@ -48,7 +48,12 @@ export function ensureRepoHome({ root, folder, files, message, register = () => 
   if (!hasCommit(dir, run)) {
     if (!fs.existsSync(path.join(dir, ".git"))) run("git", ["init", "-q", "-b", "main"], { cwd: dir });
     for (const [name, text] of Object.entries(files)) {
-      if (!fs.existsSync(path.join(dir, name))) fs.writeFileSync(path.join(dir, name), text);
+      // "wx", not an existsSync check: a dangling link at the name fails rather than creating the file it points to.
+      try {
+        fs.writeFileSync(path.join(dir, name), text, { flag: "wx" });
+      } catch (error) {
+        if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EEXIST") throw error;
+      }
     }
     run("git", ["add", ...Object.keys(files)], { cwd: dir });
     run("git", [...commitArgs(dir, run), "-q", "-m", message], { cwd: dir });

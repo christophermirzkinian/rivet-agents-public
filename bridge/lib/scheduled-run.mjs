@@ -95,3 +95,6 @@ export async function scheduledRun(job, run, deps = {}) {
   }
   return code ?? 0;
 }
+
+/** Where reader jobs keep their state: the schedules read a reader's work file there (schedules/index.mjs). */
+export { STREAK_DIR as READERS_DIR };

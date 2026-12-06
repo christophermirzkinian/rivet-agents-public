@@ -940,11 +940,10 @@ describe("the monitor's name everywhere it is read (RIVET_NAME)", () => {
     shown();
     const text = document.querySelector<HTMLTextAreaElement>(".cmd-send .cmd-text")!;
     const send = document.querySelector<HTMLButtonElement>('.cmd-send [data-use="worker.send"]')!;
-    const mic = document.querySelector<HTMLButtonElement>(".cmd-send .dictate-mic")!;
     const line = document.querySelector<HTMLAnchorElement>(".cmd-send .sheet-where .noplan-line")!;
-    expect([text.disabled, send.disabled, mic.disabled]).toEqual([true, true, true]);
-    expect(mic.getAttribute("aria-label")).toBe(`Dictate ${text.getAttribute("aria-label")}`);
-    expect(mic.getAttribute("aria-label")).not.toBe("Dictate text");
+    expect([text.disabled, send.disabled]).toEqual([true, true]);
+    // The box has no mic of its own, even where the browser can recognise speech.
+    expect(document.querySelector(".cmd-send .dictate-mic")).toBeNull();
     expect(document.querySelectorAll(".cmd-send .noplan-line")).toHaveLength(1);
     expect(line.textContent).toBe("Sending is off until Claude, ChatGPT or GitHub Copilot is connected.");
     expect(line.textContent).toBe(LOCKED_LINE);
@@ -953,7 +952,7 @@ describe("the monitor's name everywhere it is read (RIVET_NAME)", () => {
 
     answers["/cloud/connect/status"] = () => json({ claude: true, chatgpt: false });
     await readCloud(changed);
-    expect([text.disabled, send.disabled, mic.disabled]).toEqual([false, false, false]);
+    expect([text.disabled, send.disabled]).toEqual([false, false]);
     expect(document.querySelector(".cmd-send .sheet-where")!.textContent).toBe(said("Pip").where);
   });
 

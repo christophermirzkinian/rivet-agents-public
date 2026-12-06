@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeFileAtomic } from "./write-file-atomic.mjs";
 
 export const AUTOPILOT_FILE = process.env.RIVET_LIMIT_AUTOPILOT_FILE || path.join(os.homedir(), ".rivet", "limit-autopilot", "settings.json");
 export const AUTOPILOT_FRESH_MS = 10 * 60_000;
@@ -39,7 +40,7 @@ const NOT_SIGNED_IN = "not signed in";
 export function readAutopilot({ file = AUTOPILOT_FILE, now = Date.now() } = {}) {
   let doc;
   try {
-    doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    doc = JSON.parse(readPlainFile(file));
   } catch {
     return { on: false };
   }
@@ -54,15 +55,31 @@ export function readAutopilot({ file = AUTOPILOT_FILE, now = Date.now() } = {}) 
 }
 
 /**
- * Writes the settings file whole (beside it, then renamed over it), stamped with `now`.
+ * A file's text, read only when it is a plain file: a link (dangling or not), a FIFO, a folder or a socket throws
+ * without being read, so a FIFO with no writer cannot hang the wake job or the bridge.
+ * @param {string} file
+ */
+function readPlainFile(file) {
+  // O_NOFOLLOW refuses a link; O_NONBLOCK opens a FIFO at once, where a blocking open or read would hang.
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error(`${file} is not a plain file`);
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Writes the settings file whole (a new uniquely named file beside it, then renamed over it), stamped with `now`.
  * @param {{ on: boolean, switchAt?: number, nearestReset?: boolean, accounts?: string[], wake?: boolean }} value
  * @param {{ file?: string, now?: number }} [opts]
  */
 export function writeAutopilot(value, { file = AUTOPILOT_FILE, now = Date.now() } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ ...value, at: new Date(now).toISOString() })}\n`, { mode: 0o644 });
-  fs.renameSync(tmp, file);
+  // The rename replaces a link planted at the settings file. The credit jobs' runtime copies write-file-atomic.mjs
+  // beside this file.
+  writeFileAtomic(file, `${JSON.stringify({ ...value, at: new Date(now).toISOString() })}\n`, { mode: 0o644 });
 }
 
 /** An empty list means every account takes part. @param {string} name @param {readonly string[]} accounts */

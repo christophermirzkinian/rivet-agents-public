@@ -93,7 +93,11 @@ const chips = () =>
   [...document.querySelectorAll<HTMLElement>(".mind-chip")].map((chip) => ({
     text: chip.textContent,
     pressed: chip.getAttribute("aria-pressed"),
-    dot: chip.querySelector(".mind-dot")?.className ?? null,
+  }));
+const key = () =>
+  [...document.querySelectorAll<HTMLElement>(".mind-key .mind-key-item")].map((item) => ({
+    text: item.textContent,
+    dot: item.querySelector(".mind-dot")?.className ?? null,
   }));
 const chip = (text: string) => [...document.querySelectorAll<HTMLElement>(".mind-chip")].find((one) => one.textContent?.startsWith(text))!;
 const graph = () => drawn.graphs.at(-1)!;
@@ -176,9 +180,6 @@ describe("the Rivet's mind page", () => {
     expect(rows()).toEqual(["Water before noon", "Seed order"]);
     chip("Today").click();
     expect(rows()).toEqual([]);
-    chip("Feedback").click();
-    expect(sections()).toEqual(["Always loaded 1", "Plants 0", "Notes 1"]);
-    chip("Feedback").click();
     const input = document.querySelector<HTMLInputElement>(".mind-q")!;
     input.value = "label";
     input.dispatchEvent(new Event("input"));
@@ -290,20 +291,24 @@ describe("the Rivet's mind page", () => {
     await open();
     expect(document.querySelector(".mind-sub")?.textContent).toBe("5 things · 4 links");
     expect(chips()).toEqual([
-      { text: "Today2", pressed: "false", dot: null },
-      { text: "Loaded now2", pressed: "false", dot: null },
-      { text: "Feedback2", pressed: "true", dot: "mind-dot t-feedback" },
-      { text: "Project1", pressed: "true", dot: "mind-dot t-project" },
-      { text: "Reference0", pressed: "true", dot: "mind-dot t-reference" },
-      { text: "User0", pressed: "true", dot: "mind-dot t-user" },
-      { text: "Notes1", pressed: "true", dot: "mind-dot t-note" },
-      { text: "Decisions0", pressed: "true", dot: "mind-dot t-decision" },
+      { text: "Today2", pressed: "false" },
+      { text: "Loaded now2", pressed: "false" },
     ]);
+    // The types are a colour key with their counts: words, nothing to tap and no usage id.
+    expect(key()).toEqual([
+      { text: "Feedback2", dot: "mind-dot t-feedback" },
+      { text: "Project1", dot: "mind-dot t-project" },
+      { text: "Reference0", dot: "mind-dot t-reference" },
+      { text: "User0", dot: "mind-dot t-user" },
+      { text: "Notes1", dot: "mind-dot t-note" },
+      { text: "Decisions0", dot: "mind-dot t-decision" },
+    ]);
+    expect(document.querySelectorAll(".mind-key button, .mind-key [data-use]")).toHaveLength(0);
     expect(drawn.graphs).toHaveLength(1);
     expect(graph().graphData).toBeDefined();
   });
 
-  it("says what Today and Loaded now pick out, and a type chip turns its dots off", async () => {
+  it("says what Today and Loaded now pick out, and has no type chip to turn dots off", async () => {
     answer(GRAPH);
     await open();
     chip("Today").click();
@@ -314,11 +319,8 @@ describe("the Rivet's mind page", () => {
     expect(document.querySelector(".mind-banner.is-shown")?.textContent).toBe("In Rivet's window now: 2 of 5: your memory index and what it lists");
     chip("Loaded now").click();
     expect(document.querySelector(".mind-banner.is-shown")).toBeNull();
-    chip("Feedback").click();
-    expect(chip("Feedback").classList.contains("is-off")).toBe(true);
-    const visible = graph().nodeVisibility as (n: unknown) => boolean;
-    expect(visible({ type: "feedback" })).toBe(false);
-    expect(visible({ type: "project" })).toBe(true);
+    expect(chip("Feedback")).toBeUndefined();
+    expect(document.querySelector('[data-use^="mind.type."]')).toBeNull();
   });
 
   it("finds a name at once and a body's words from the server", async () => {

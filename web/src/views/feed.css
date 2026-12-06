@@ -275,7 +275,7 @@
 }
 
 /* The lists and option details in the Feed read at 14px at least (no small text). */
-.feed.v4 :is(.choice-detail, .cfilter-n, .qc-stage, .qc-what, .fsec-n, .card-link) {
+.feed.v4 :is(.choice-detail, .qc-stage, .qc-what, .fsec-n, .card-link) {
   font-size: max(calc(14px * var(--text-scale)), 1em);
 }
 
@@ -497,7 +497,6 @@
   field-sizing: content;
 }
 
-.reject-sheet .dictate.listening > textarea,
 .reject-sheet .sheet-text:focus {
   border-color: var(--no);
   outline: none;

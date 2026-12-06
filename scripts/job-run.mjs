@@ -427,7 +427,7 @@ export async function chat(d, id, run, spec) {
       }
     }
   }
-  const look = lookLimit ? `The check didn't run: ${why}.` : `The look into it: ${why}.`;
+  const look = lookLimit ? `The look into it didn't start: ${why}.` : `The look into it: ${why}.`;
   const line = clip(verdict ? verdict.line : task ? (limit ? why : `${why[0].toUpperCase()}${why.slice(1)}.`) : `${spec.line ?? "Red."} ${look}`);
   const state = verdict?.state ?? "red";
   const res = await send(d, id, { run, state, line, ...(limit ? { limit } : lookLimit ? { limit: lookLimit } : {}) }, "report");

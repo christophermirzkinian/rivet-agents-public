@@ -897,12 +897,12 @@ function lookCard(job: Stored, streak: readonly JobRun[], id: string, look: Plan
     id,
     kind: "decision",
     title: `${job.spec.name} is red`,
-    ask: `${runLine(failed).replace(/\.$/, "")} (${dayTimeWords(failed.at)}).${streak.length > 1 ? ` Red ${streak.length} runs in a row.` : ""} The check didn't run: ${limitWords(look)}${look.connected ? ` Use ${other} for this job?` : ""}`,
+    ask: `${runLine(failed).replace(/\.$/, "")} (${dayTimeWords(failed.at)}).${streak.length > 1 ? ` Red ${streak.length} runs in a row.` : ""} The look into it didn't start: ${limitWords(look)}${look.connected ? ` Use ${other} for this job?` : ""}`,
     since: first.finishedAt ?? first.at,
     schedule: jobScheduleKey(job.id),
     options: look.connected
       ? [
-          { label: planSwitchLabel(look.plan, limitOther(look)), detail: `It runs once now on ${other}: the check, and the look into it if it is still red.` },
+          { label: planSwitchLabel(look.plan, limitOther(look)), detail: `The check runs again now, and ${other} looks into it if it is still red.` },
           fix,
           { label: waitLabel(look.plan), detail: WAIT_DETAIL },
         ]
@@ -926,7 +926,7 @@ function streakDetail(job: Stored, streak: readonly JobRun[]): string {
   const failed = streak.find((run) => !run.limit);
   const look = lookLimit(streak);
   const on = look && fixOn(look);
-  if (look) return `${redDetail(job, newest)} The check didn't run: ${limitWords(look)}${on ? ` Start its fix chat on ${PLAN_NAMES[on]}.` : ""}`.slice(0, 2000);
+  if (look) return `${redDetail(job, newest)} The look into it didn't start: ${limitWords(look)}${on ? ` Start its fix chat on ${PLAN_NAMES[on]}.` : ""}`.slice(0, 2000);
   if (!failed || !newest.limit) return redDetail(job, failed ?? newest);
   return `${redDetail(job, failed)} Its newest run did not run: ${limitWords(newest.limit)}`.slice(0, 2000);
 }

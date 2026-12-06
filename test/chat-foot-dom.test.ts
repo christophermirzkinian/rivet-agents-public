@@ -530,6 +530,133 @@ describe("the chat opens on its newest message when the thread grows after it sc
     expect(root.textContent).not.toContain("Couldn't load earlier messages.");
   });
 
+  it("a short Chat is pulled by a drag up or down, not by a tap's jitter, a sideways swipe or a second finger (a-12)", async () => {
+    perMessage = 1;
+    const lines = Array.from({ length: 150 }, (_, i) => message(`a${i}`, "a", i));
+    const server = fakeServer(lines);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        server.failWith = String(input).includes("before=") ? 500 : null;
+        return server.fetch(input, init);
+      }),
+    );
+    chat.mount(root);
+    await settle();
+    await settle();
+    // Every page before fails, so each ask leaves Chat stopped until the next gesture.
+    const before = () => server.requests.filter((one) => one.includes("before=")).length;
+    expect(before()).toBe(1);
+    // A tap that moves a few px either way, then a swipe sideways (a line's swipe to reply): nothing.
+    touch("touchstart", 100);
+    touch("touchmove", 104);
+    touch("touchmove", 96);
+    await settle();
+    touch("touchstart", 100, 50);
+    touch("touchmove", 110, 150);
+    touch("touchmove", 115, 250);
+    await settle();
+    expect(before()).toBe(1);
+    // A drag down asks once; a second finger landing on it is the same gesture, and asks nothing more.
+    touch("touchstart", 100);
+    touch("touchmove", 120);
+    await settle();
+    expect(before()).toBe(2);
+    touch("touchstart", 120, 100, [{ identifier: 2, clientX: 200, clientY: 400 }]);
+    touch("touchmove", 160, 100, [{ identifier: 2, clientX: 200, clientY: 440 }]);
+    await settle();
+    expect(before()).toBe(2);
+    // A drag up asks too: on a phone the sheet takes a drag down as its own.
+    touch("touchstart", 300);
+    touch("touchmove", 260);
+    await settle();
+    expect(before()).toBe(3);
+    // A tap lifts; then two fingers land at once, the browser reusing the tap's identifier. The new touch is never
+    // measured from the tap's start point, so it asks nothing.
+    touch("touchstart", 300);
+    touch("touchmove", 302);
+    const lift = new Event("touchend");
+    Object.defineProperty(lift, "touches", { value: [] });
+    scroller().dispatchEvent(lift);
+    touch("touchstart", 500, 100, [{ identifier: 2, clientX: 200, clientY: 500 }]);
+    touch("touchmove", 510, 100, [{ identifier: 2, clientX: 200, clientY: 510 }]);
+    await settle();
+    expect(before()).toBe(3);
+  });
+
+  it("a drag begun while a page before is loading is spent: once that page fails, the same drag asks nothing (a-12)", async () => {
+    // Every page before fails, so each one leaves Chat stopped at the top until a new gesture.
+    perMessage = 1;
+    const lines = Array.from({ length: 150 }, (_, i) => message(`a${i}`, "a", i));
+    const server = fakeServer(lines);
+    let hold: Promise<void> | null = null;
+    let release = () => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes("before=")) {
+          if (hold) await hold;
+          server.failWith = 500;
+        } else server.failWith = null;
+        return server.fetch(input, init);
+      }),
+    );
+    chat.mount(root);
+    await settle();
+    await settle();
+    const before = () => server.requests.filter((one) => one.includes("before=")).length;
+    expect(before()).toBe(1);
+    // A wheel up asks again, and that page is held; a drag begins while it loads.
+    hold = new Promise<void>((resolve) => (release = resolve));
+    scroller().dispatchEvent(new WheelEvent("wheel", { deltaY: -30 }));
+    await settle();
+    touch("touchstart", 100);
+    touch("touchmove", 140);
+    release();
+    hold = null;
+    await settle();
+    await settle();
+    expect(before()).toBe(2);
+    expect(root.textContent).toContain("Couldn't load earlier messages.");
+    // The same drag goes on down: no third ask.
+    touch("touchmove", 180);
+    touch("touchmove", 220);
+    await settle();
+    await settle();
+    expect(before()).toBe(2);
+    // A new drag down asks once more.
+    touch("touchstart", 100);
+    touch("touchmove", 140);
+    await settle();
+    await settle();
+    expect(before()).toBe(3);
+  });
+
+  it("a hit's earlier pages loaded while Chat is hidden leave it asking at the top once it shows again (a-12)", async () => {
+    // 400 lines of 20 px: Chat's first page (the newest 50) scrolls, and a300 is in the page before it.
+    perMessage = 20;
+    const lines = Array.from({ length: 400 }, (_, i) => message(`a${i}`, "a", i));
+    const server = fakeServer(lines);
+    vi.stubGlobal("fetch", vi.fn(server.fetch));
+    chat.mount(root);
+    await settle();
+    await settle();
+    const before = () => server.requests.filter((one) => one.includes("before=")).length;
+    expect(before()).toBe(0);
+    hidden = true;
+    openTarget({ type: "message", id: "a300" });
+    await settle();
+    await settle();
+    expect(line("a300")).not.toBeNull();
+    const reached = before();
+    expect(reached).toBeGreaterThan(0);
+    hidden = false;
+    scrollTo(scroller(), 0);
+    await settle();
+    await settle();
+    expect(before()).toBeGreaterThan(reached);
+  });
+
   it("a page before that leaves him in the top band of a Chat he can scroll is the last one asked until he scrolls away and back", async () => {
     // z's 30 lines stand 20 px each, a's 1 px: Chat's first page (z and a's newest 20) scrolls, and a's 300 lines go
     // back six pages of 50 px, too little to take him past the top band.

@@ -28,13 +28,13 @@ type Mode = "" | "today" | "loaded";
 type View = "map" | "list";
 type Section = { key: string; label: string; type: MindType; about: Dot | null; rows: Dot[] };
 
-const TYPES: { key: MindType; label: string; tap: string }[] = [
-  { key: "feedback", label: "Feedback", tap: "mind.type.feedback" },
-  { key: "project", label: "Project", tap: "mind.type.project" },
-  { key: "reference", label: "Reference", tap: "mind.type.reference" },
-  { key: "user", label: "User", tap: "mind.type.user" },
-  { key: "note", label: "Notes", tap: "mind.type.note" },
-  { key: "decision", label: "Decisions", tap: "mind.type.decision" },
+const TYPES: { key: MindType; label: string }[] = [
+  { key: "feedback", label: "Feedback" },
+  { key: "project", label: "Project" },
+  { key: "reference", label: "Reference" },
+  { key: "user", label: "User" },
+  { key: "note", label: "Notes" },
+  { key: "decision", label: "Decisions" },
 ];
 const DAY_MS = 864e5;
 const WIDE = 760;
@@ -176,7 +176,6 @@ class Page {
   private readonly byId: Map<string, Dot>;
   private readonly nbr = new Map<string, Set<string>>();
   private readonly loaded: Set<string>;
-  private readonly off = new Set<MindType>();
   private q = "";
   private mode: Mode = "";
   private sel: string | null = null;
@@ -198,6 +197,7 @@ class Page {
   private readonly parts: {
     hits: HTMLElement;
     chips: HTMLElement;
+    key: HTMLElement;
     stage: HTMLElement;
     canvas: HTMLElement;
     list: HTMLElement;
@@ -242,6 +242,7 @@ class Page {
     this.parts = {
       hits: h("span", { class: "mind-hits", attrs: { role: "status" } }),
       chips: h("div", { class: "mind-chips", attrs: { role: "group", "aria-label": "Show" } }),
+      key: h("ul", { class: "mind-key", attrs: { "aria-label": "What the colours mean" } }),
       stage: h("div", { class: "mind-stage" }),
       canvas: h("div", { class: "mind-graph" }),
       list: h("div", { class: "mind-list" }),
@@ -250,7 +251,7 @@ class Page {
       zoom: h("div", { class: "mind-zoom" }),
       reading: h("div", { class: "mind-reading" }),
     };
-    const { hits, chips, stage, canvas, list, banner, sheet, zoom } = this.parts;
+    const { hits, chips, key, stage, canvas, list, banner, sheet, zoom } = this.parts;
     this.input = input;
     const viewButton = (view: View, label: string, use: string) => h("button", { class: "mind-view", attrs: { type: "button", "data-use": use }, on: { click: () => this.setView(view) } }, label);
     this.viewButtons = { map: viewButton("map", "Map", "mind.view.map"), list: viewButton("list", "List", "mind.view.list") };
@@ -272,6 +273,7 @@ class Page {
       this.parts.reading,
       h("div", { class: "mind-search" }, input, hits),
       chips,
+      key,
       stage,
     );
     host.replaceChildren(this.el);
@@ -387,8 +389,6 @@ class Page {
       .nodeId("id")
       .nodeVal((n) => n.r * n.r)
       .nodeRelSize(1)
-      .nodeVisibility((n) => !this.off.has(n.type as MindType))
-      .linkVisibility((l) => !this.off.has(end(l.source).type as MindType) && !this.off.has(end(l.target).type as MindType))
       .linkColor((l) => (lit(end(l.source)) && lit(end(l.target)) && (this.sel || this.q || this.mode) ? "rgba(255,194,61,0.55)" : "rgba(214,205,255,0.10)"))
       .linkWidth((l) => (this.sel && (end(l.source).id === this.sel || end(l.target).id === this.sel) ? 2 : 0.6))
       .warmupTicks(0)
@@ -422,9 +422,9 @@ class Page {
     if (this.view === "list") fg.pauseAnimation();
   }
 
-  /** What the search, the mode and the type chips leave showing. */
+  /** What the search and the mode leave showing. */
   private picked(n: Dot): boolean {
-    return !this.off.has(n.type as MindType) && (this.q ? this.matches.has(n.id) : this.mode === "today" ? n.today : this.mode === "loaded" ? this.loaded.has(n.id) : true);
+    return this.q ? this.matches.has(n.id) : this.mode === "today" ? n.today : this.mode === "loaded" ? this.loaded.has(n.id) : true;
   }
 
   private lit(n: Dot): boolean {
@@ -576,7 +576,7 @@ class Page {
         .searchMind(q)
         .then(({ ids }) => {
           if (this.dead || this.q !== q) return;
-          for (const id of ids) if (this.byId.has(id) && !this.off.has(this.byId.get(id)!.type as MindType)) this.matches.add(id);
+          for (const id of ids) if (this.byId.has(id)) this.matches.add(id);
           this.update(true);
         })
         .catch(() => {});
@@ -587,17 +587,16 @@ class Page {
     const found = new Set<string>();
     if (!this.q) return found;
     const q = this.q.toLowerCase();
-    for (const n of this.byId.values()) if (!this.off.has(n.type as MindType) && n.hay.includes(q)) found.add(n.id);
+    for (const n of this.byId.values()) if (n.hay.includes(q)) found.add(n.id);
     return found;
   }
 
   private renderChips(): void {
     const all = [...this.byId.values()];
-    const chip = (cls: string, use: string, label: string, n: number, onClick: () => void, dot?: string) =>
+    const chip = (cls: string, use: string, label: string, n: number, onClick: () => void) =>
       h(
         "button",
-        { class: cls, attrs: { type: "button", "data-use": use, "aria-pressed": String(/\bis-on\b/.test(cls) || (!!dot && !/\bis-off\b/.test(cls))) }, on: { click: onClick } },
-        dot ? h("span", { class: `mind-dot t-${dot}` }) : null,
+        { class: cls, attrs: { type: "button", "data-use": use, "aria-pressed": String(/\bis-on\b/.test(cls)) }, on: { click: onClick } },
         label,
         h("span", { class: "mind-n" }, fmt(n)),
       );
@@ -612,19 +611,10 @@ class Page {
           this.update(true);
         }),
       ),
+    );
+    this.parts.key.replaceChildren(
       ...TYPES.map((t) =>
-        chip(
-          `mind-chip${this.off.has(t.key) ? " is-off" : ""}`,
-          t.tap,
-          t.label,
-          all.filter((n) => n.type === t.key).length,
-          () => {
-            if (this.off.has(t.key)) this.off.delete(t.key);
-            else this.off.add(t.key);
-            this.search(this.q);
-          },
-          t.key,
-        ),
+        h("li", { class: "mind-key-item" }, h("span", { class: `mind-dot t-${t.key}` }), t.label, h("span", { class: "mind-n" }, fmt(all.filter((n) => n.type === t.key).length))),
       ),
     );
   }
@@ -670,7 +660,7 @@ class Page {
     const { banner } = this.parts;
     const all = [...this.byId.values()];
     if (this.mode === "today") {
-      const touched = all.filter((n) => n.today && !this.off.has(n.type as MindType));
+      const touched = all.filter((n) => n.today);
       banner.replaceChildren(h("b", {}, "Last 24 hours:"), ` ${fmt(touched.length)} written or changed`);
     } else if (this.mode === "loaded") {
       banner.replaceChildren(h("b", {}, `In ${agentName()}'s window now:`), ` ${fmt(this.loaded.size)} of ${fmt(all.length)}: your memory index and what it lists`);

@@ -132,10 +132,6 @@
   cursor: pointer;
 }
 
-.mind-chip.is-off {
-  opacity: 0.45;
-}
-
 .mind-chip.is-mode.is-on {
   border-color: var(--apricot);
   background: var(--apricot);
@@ -150,6 +146,24 @@
 .mind-chip.is-on .mind-n {
   color: inherit;
   opacity: 0.75;
+}
+
+/* The colour key: what each dot's colour means, with how many there are. Words, never buttons. */
+.mind-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mind-key-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font: 600 calc(14px * var(--text-scale)) var(--font);
 }
 
 .mind-dot {

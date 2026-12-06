@@ -255,6 +255,47 @@ test("job drivers: a Codex task whose words need what it can't see from its chec
     ["see #123 and tell me if it is done", "GitHub"],
     ["did the build fail?", "CI"],
     ["are there errors in production", "the deploy"],
+    // An address in backticks is still an address; words joined with a slash are words, not a path.
+    ["Check `https://api.acme.com/health` returns 200", "a website"],
+    ["Is `status.acme.io` up?", "a website"],
+    ["mail `ops@example.com` the summary", "email"],
+    ["Is CI/CD green on main?", "CI"],
+    ["check the prod/staging logs for errors", "the logs"],
+    ["any PRs/issues stale?", "pull requests"],
+    ["is staging/prod healthy?", "the deploy"],
+    ["is the CI workflow green?", "CI"],
+    ["Why are the CI jobs slow?", "CI"],
+    ["Review the PR files for leaked secrets", "pull requests"],
+    ["Check acme.fr shows the new pricing", "a website"],
+    ["Check accounts.google.com sign-in loads", "a website"],
+    ["are prod/staging/dev healthy?", "the deploy"],
+    ["Check dev.acme.com returns 200", "a website"],
+    ["Check acme.io loads", "a website"],
+    ["Check accounts.acme.io sign-in loads", "a website"],
+    ["Did lint/tests pass on main?", "CI"],
+    ["Is the app/api up?", "a website"],
+    ["Why does the CI workflow for releases keep timing out?", "CI"],
+    ["Why does the CI cache keep missing?", "CI"],
+    ["Did the build/lint pass on main?", "CI"],
+    ["Check the server/error logs from last night", "the logs"],
+    ["Make sure acme.de loads after the DNS change", "a website"],
+    ["Did tests/CI pass on main?", "CI"],
+    ["Is services/staging healthy?", "the deploy"],
+    ["Did tests/api pass on main?", "CI"],
+    ["Why does the CI config keep erroring?", "CI"],
+    ["What caused the CI config failure last night?", "CI"],
+    ["Did the build config/dev pass?", "CI"],
+    ["Did the tests in e2e/api/checkout pass on main?", "CI"],
+    ["Check the CI config/staging run from last night", "CI"],
+    ["Did __tests__/ci pass on main?", "CI"],
+    ["Has the CI workflow for nightly finished yet?", "CI"],
+    ["Why did the CI config job time out last night?", "CI"],
+    ["Why did the CI config job get killed last night?", "CI"],
+    ["Do the smoke tests pass on services/staging?", "the deploy"],
+    ["Any errors on services/prod since the release?", "the deploy"],
+    ["Is services/prod spec/unit/api green?", "the deploy"],
+    // A known false red: e2e/ci reads as a run, the cost of tests/CI doing so; it only offers the other plan.
+    ["Check every test in e2e/ci passes locally", "CI"],
   ];
   for (const [words, what] of cases) {
     assert.equal(outsideNeed(words), what, words);
@@ -291,6 +332,21 @@ test("job drivers: a Codex task whose words need what it can't see from its chec
     "Use #333 in the stylesheet for muted text",
     "Check `npm ci` works with the lockfile in the Dockerfile",
     "```\nfetch('https://example.com/health')\n```\nCheck this snippet has a timeout",
+    // Code words that look like CI, a pull request or a website.
+    "Check the CI config pins node 22",
+    "review the CI workflow for a missing cache step",
+    "Check the PR template has a checklist",
+    "Check the ASP.NET app has auth on every controller",
+    "Make sure strings.fr and strings.es have every key",
+    "Check user.online is reset on logout",
+    "Check every route in src/ci/run.ts and lib/github has tests",
+    "Is `CHANGELOG.md` up to date?",
+    "Check services/sentry wraps every handler",
+    "Check `com.acme.app` is the applicationId in build.gradle",
+    "Make sure `git@github.com:acme/app.git` is the remote in package.json",
+    "Check navigator.onLine is checked before sync",
+    "Check config/ci sets node 22",
+    "Make sure libvips.so loads on Alpine",
   ]) {
     assert.equal(outsideNeed(words), null, words);
     assert.deepEqual(codexVerdict("GREEN", true, words), { state: "green", line: "Green." }, words);
@@ -328,7 +384,83 @@ test("job drivers: a GREEN after a command failed to reach outside the checkout 
   }
   for (const command of ["bash -lc 'cat notes.md'", "bash -lc 'grep -rn getaddrinfo src | head'", "bash -lc 'node scripts/check.mjs 2>&1 | tail -3'"])
     assert.equal(codexUnreached([worked(command, "getaddrinfo EAI_AGAIN registry.npmjs.org\nerror connecting to api.github.com")]), null, `${command}: no network tool, so no red`);
+  // A search for a network tool is not that tool, failed or not, whatever its matched lines say.
+  for (const [command, output, exit] of [
+    [`bash -lc 'grep -rn "git push --force" scripts'`, "", 1],
+    [`bash -lc 'grep -rn "curl " scripts/'`, "scripts/retry.sh:4: curl -s $URL || echo ECONNREFUSED", 0],
+    [`bash -lc "rg 'curl ' scripts"`, "scripts/a.sh: echo 'Could not resolve host'", 0],
+    [`bash -lc 'git log -S "git fetch" --oneline'`, "abc123 handle getaddrinfo ENOTFOUND", 0],
+    [`bash -lc 'git ls-files -z | xargs -0 grep -l curl'`, "scripts/a.sh", 0],
+    [`bash -lc "rg -t sh -c 'curl ' scripts"`, "scripts/a.sh:2", 0],
+  ]) {
+    const event = JSON.stringify({ type: "item.completed", item: { type: "command_execution", command, aggregated_output: output, exit_code: exit, status: exit ? "failed" : "completed" } });
+    assert.equal(codexUnreached([event]), null, command);
+  }
+  for (const [command, what] of [
+    ["bash -lc 'cd repo && gh pr list'", "GitHub"],
+    ["bash -lc 'timeout 10 npm view react version'", "the npm registry"],
+    ["bash -lc 'if curl -sf https://example.com/health; then echo up; fi'", "example.com"],
+    [`bash -lc 'echo "status: $(curl -sS https://example.com/health 2>&1)"'`, "example.com"],
+    [`bash -lc 'cd app && bash -c "npm view react version" || true'`, "the npm registry"],
+    ["bash -lc 'echo a b | xargs -n 1 curl -s'", "example.com"],
+    [`bash -lc 'code="$(curl -s -w "%{http_code}" "https://example.com/health")"; echo $code'`, "example.com"],
+    ["bash -lc 'cat urls | xargs -I{} curl -sS {}'", "example.com"],
+    [`bash -lc 'find . -name "*.url" -exec sh -c '"'"'curl -sS "$(cat "$1")"'"'"' _ {} \\;'`, "example.com"],
+    ["bash -lc '# don'\"'\"'t cache\ncurl -sS https://example.com'", "example.com"],
+    ["bash -lc $'# don\\'t retry\\ncurl -sS https://example.com || echo \\'unreachable\\''", "example.com"],
+    ["bash -lc 'code=\"`curl -sS -o /dev/null \"https://example.com\"`\"; echo $code'", "example.com"],
+    [`bash -lc 'find . -name "*.url" -exec curl -sS -K {} \\;'`, "example.com"],
+    ["bash -lc 'v=${line%% #*}; curl -sS https://example.com || true'", "example.com"],
+    ["bash -lc 'watch -n 0.5 curl -sS https://example.com'", "example.com"],
+    // A tool by path, with its alias skipped or under a wrapper, a quoted command parallel or watch runs, and a `#`
+    // that is no comment before a quote that closes on a later line.
+    ["bash -lc '/usr/bin/parallel -j4 curl -sS {} ::: $(cat urls) 2>&1 | tail -5'", "example.com"],
+    ["bash -lc '/usr/bin/curl -sS https://example.com/health 2>&1 | head -3'", "example.com"],
+    ["bash -lc '\\curl -sS https://example.com || true'", "example.com"],
+    ["bash -lc 'nice -n 10 curl -sS https://example.com || true'", "example.com"],
+    ["bash -lc 'timeout -s KILL 5 curl -sS https://example.com || true'", "example.com"],
+    ["bash -lc 'env -i PATH=/usr/bin curl -sS https://example.com || true'", "example.com"],
+    ["bash -lc 'parallel --halt now,fail=1 curl -sS {} ::: x || true'", "example.com"],
+    [`bash -lc "parallel 'curl -sS {}' ::: https://example.com || true"`, "example.com"],
+    [`bash -lc "watch -g 'curl -sS https://example.com'"`, "example.com"],
+    ["bash -lc 'v=${line%% #*}; msg=\"\n\"; curl -sS https://example.com -o \"$out\" || true'", "example.com"],
+    [`bash -lc 'rg -n "watch '"'"'" src; echo '"'"'checking'"'"'; curl -sS https://example.com || true; echo '"'"'done'"'"''`, "example.com"],
+    ["bash -lc '/usr/bin/env curl -sS https://example.com || true'", "example.com"],
+    ["bash -lc 'timeout --kill-after 5 10 curl -sS https://example.com || true'", "example.com"],
+    ["bash -lc './node_modules/.bin/npm view left-pad || true'", "the npm registry"],
+    [`bash -lc 'rg -n "| bash -c '"'"'" scripts; echo '"'"'a'"'"'; curl -sS https://example.com || true; echo '"'"'b'"'"''`, "example.com"],
+    [`bash -lc "parallel 'bash -c \\"curl -sS {}\\"' ::: https://example.com || true"`, "example.com"],
+    ["bash -lc \"cat <<'EOF'\nIt's down\nEOF\ncurl -sS https://example.com || true; echo 'done'\"", "example.com"],
+    ["bash -lc \"cat <<EOF\nIt's down: \\$(curl -sS https://example.com/health)\nEOF\necho 'done'\"", "example.com"],
+    ["bash -lc \"cat <<\\\\EOF\nIt's down\nEOF\ncurl -sS https://example.com || true; echo 'done'\"", "example.com"],
+    ["bash -lc \"bash <<'SH'\necho it's\ncurl -sS https://example.com || true\nSH\necho 'done'\"", "example.com"],
+    [`bash -lc 'rg -n '"'"'| watch "'"'"' src; echo \\"hi; bash -c '"'"'curl -sS https://example.com'"'"' || true; echo "done"'`, "example.com"],
+    [`bash -lc 'rg -n "(parallel|watch) '"'"'" scripts; sed -n '"'"'1,3p'"'"' a.sh; bash -c "curl -sS https://example.com || true"; echo '"'"'done'"'"''`, "example.com"],
+    [`bash -lc 'rg -n "| bash -c '"'"'" scripts; echo '"'"'a'"'"'; bash -c "curl -sS https://example.com || true"; echo '"'"'b'"'"''`, "example.com"],
+    ["bash -lc 'GIT_TERMINAL_PROMPT=0 timeout 20 git fetch origin 2>&1 | tail -5'", "the git remote"],
+    [`bash -lc 'T=20; timeout "$T" curl -sS https://example.com | head -5'`, "example.com"],
+    ["bash -lc 'timeout ${T:-10}s curl -sS https://example.com || true'", "example.com"],
+    ["bash -lc 'cat urls.txt | xargs --max-lines curl -sS || true'", "example.com"],
+    [`bash -lc 'rg -n '"'"'| sh -c '"'"' scripts; sh -c '"'"'curl -sS https://example.com || true'"'"''`, "example.com"],
+    [`bash -lc 'rg -n "| bash -c '"'"'" scripts; echo '"'"'a'"'"'; t=\${s%% #*}; bash -c "curl -sS https://example.com || true"; echo '"'"'b'"'"''`, "example.com"],
+    ["bash -lc 'cat urls | xargs -i{} curl -sS {} || true'", "example.com"],
+    ["bash -lc 'timeout -- 10 curl -sS https://example.com || true'", "example.com"],
+    [`bash -lc 'timeout "$T"s curl -sS https://example.com || true'`, "example.com"],
+    ["bash -lc 'timeout $(( T * 2 )) curl -sS https://example.com || true'", "example.com"],
+    [`bash -lc 'timeout "$(cat .t)" curl -sS https://example.com || true'`, "example.com"],
+  ]) {
+    assert.equal(codexUnreached([ran(command, "Could not resolve host: example.com")]), what, command);
+    // With exit 0 only the tool's own match can turn it red, never the failed-command fallback.
+    assert.equal(codexUnreached([worked(command, "Could not resolve host: example.com")]), what, `${command} (exit 0)`);
+  }
   assert.equal(codexUnreached([worked("bash -lc 'gh --version'", "gh version 2.60.0")]), null, "a network tool with no network error is no red");
+  // Long commands built to make the prefix, path and option patterns backtrack still read in bounded time.
+  const long = ["env -a ", "env --a ", "stdbuf --x ", "timeout --x ", "timeout --a b ", "xargs --max-procs ", "timeout -s ", "timeout --x 1 ", "nice --x -1 ", "env --a X=1 ", "A=1 env --a ", "xargs -i ", "xargs -0 -i ", "timeout -- 1 ", "timeout $(x) s ", "timeout --a $(x) $(x) ", 'timeout --kill-after "x" s ', "nice -- ","/a/b/c/","; /usr/bin/nice -n 1 ", "watch -a b ", 'parallel "x', '$("', "# x' ", "cat <<E\n"];
+  const started = performance.now();
+  for (const part of long) codexUnreached([worked(`bash -lc '${part.repeat(2000)}'`, "Could not resolve host: example.com")]);
+  codexUnreached([worked(`bash -lc '${Array.from({ length: 20000 }, (_, i) => `cat <<E${i}`).join("\n")}'`, "Could not resolve host: example.com")]);
+  outsideNeed(`${"services/staging config/prod ".repeat(2000)}?`);
+  assert.ok(performance.now() - started < 5000, `long commands took ${Math.round(performance.now() - started)} ms`);
 });
 
 test("job drivers: a Codex run's evidence is read from its whole lines before the 500-character log cut", async () => {
@@ -956,11 +1088,11 @@ test("job-run: at a plan's limit the run asks to use the other plan, only when i
 
   const lookSpec = { kind: "check", name: "Tests", check: { script: "test" }, line: "Red: 2 tests failed." };
   const look = await chat({ plan: "claude", spec: lookSpec, results: { claude: CLAUDE_LIMIT, "codex status": { code: 0, lines: ["Logged in using ChatGPT"] } } });
-  assert.deepEqual(look.report.body, { run: RUN, state: "red", line: "Red: 2 tests failed. The check didn't run: Claude is at its limit until 3 pm.", limit: { plan: "claude", until: "3 pm", connected: true, first: "claude" } }, "the check stays red; the card may offer ChatGPT and says which plan a fix chat opens on");
+  assert.deepEqual(look.report.body, { run: RUN, state: "red", line: "Red: 2 tests failed. The look into it didn't start: Claude is at its limit until 3 pm.", limit: { plan: "claude", until: "3 pm", connected: true, first: "claude" } }, "the check stays red; the card may offer ChatGPT and says which plan a fix chat opens on");
   const lookAlone = await chat({ plan: "claude", spec: lookSpec, results: { claude: CLAUDE_LIMIT, "codex status": { code: 1, lines: ["Not logged in"] } } });
-  assert.deepEqual(lookAlone.report.body, { run: RUN, state: "red", line: "Red: 2 tests failed. The check didn't run: Claude is at its limit until 3 pm.", limit: { plan: "claude", until: "3 pm", connected: false, first: "claude" } });
+  assert.deepEqual(lookAlone.report.body, { run: RUN, state: "red", line: "Red: 2 tests failed. The look into it didn't start: Claude is at its limit until 3 pm.", limit: { plan: "claude", until: "3 pm", connected: false, first: "claude" } });
   const lookUnknown = await chat({ plan: "claude", spec: lookSpec, results: { claude: CLAUDE_LIMIT, "codex status": { code: null, lines: [] } } });
-  assert.deepEqual(lookUnknown.report.body, { run: RUN, state: "red", line: "Red: 2 tests failed. The check didn't run: Claude is at its limit until 3 pm. Couldn't check ChatGPT just now.", limit: { plan: "claude", until: "3 pm", connected: false, first: "claude" } });
+  assert.deepEqual(lookUnknown.report.body, { run: RUN, state: "red", line: "Red: 2 tests failed. The look into it didn't start: Claude is at its limit until 3 pm. Couldn't check ChatGPT just now.", limit: { plan: "claude", until: "3 pm", connected: false, first: "claude" } });
 });
 
 test("job-run: a first plan whose CLI is missing, or an agent file it cannot read, is a red that says so, never a run", async () => {
@@ -1307,7 +1439,7 @@ test("job-run: at Claude's or ChatGPT's limit the card offers the first connecte
 
   const lookSpec = { kind: "check", name: "Tests", check: { script: "test" }, line: "Red: 2 tests failed." };
   const look = await chat({ plan: "claude", spec: lookSpec, results: { claude: CLAUDE_LIMIT, "codex status": OTHERS_OUT["codex status"], "copilot-status": COPILOT_ON } });
-  assert.deepEqual(look.report.body, { run: RUN, state: "red", line: "Red: 2 tests failed. The check didn't run: Claude is at its limit until 3 pm.", limit: { plan: "claude", until: "3 pm", other: "copilot", connected: true, first: "claude" } });
+  assert.deepEqual(look.report.body, { run: RUN, state: "red", line: "Red: 2 tests failed. The look into it didn't start: Claude is at its limit until 3 pm.", limit: { plan: "claude", until: "3 pm", other: "copilot", connected: true, first: "claude" } });
   const lookBoth = await chat({ plan: "claude", spec: lookSpec, results: { claude: CLAUDE_LIMIT, "codex status": codexOn, "copilot-status": COPILOT_ON } });
   assert.deepEqual(lookBoth.report.body.limit, { plan: "claude", until: "3 pm", connected: true, first: "claude" });
 

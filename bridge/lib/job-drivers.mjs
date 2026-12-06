@@ -199,40 +199,57 @@ export function codexVerdict(message, task, words = "", events = [], name = "Cha
 
 // Top-level domains, less those that are also file extensions (.md, .rs, .sh, .py, .cc). A bare name on one of the
 // first is a website; on one of the second, which are also common code words (`logger.info`, `req.app`, `socket.io`),
-// only with a third label (status.acme.io) or a path after it (notion.so/roadmap).
+// only with a third label (status.acme.io), a path after it (notion.so/roadmap) or a website's verb ("acme.io loads").
 const TLDS = "com|net|org|au|nz|uk|ca|fr|eu|nl|es|jp|biz|xyz|cloud|site|online|tech|gg|tv|fm|ly|shop|store|gov|edu|land|blog";
 const CODE_TLDS = "io|dev|app|ai|co|us|de|me|info|page|link|to|in|it|so";
-// A name before the dot that is code's (`this.app`, `process.env.me`), never a website's.
-const RECEIVER = "this|self|window|document|process|globalThis|module|exports|req|res|ctx|props|state|console|logger";
+// The code TLDs a website's verb makes a site (acme.io loads, acme.de is down); never a library's (`libvips.so` loads).
+const VERB_TLDS = "io|dev|app|ai|co|us|de|me|info|page|link|to|in|it";
+// A name before the dot that is code's (`this.app`, `process.env.me`, ASP.NET), never a website's.
+const RECEIVER = "this|self|window|document|process|globalThis|module|exports|req|res|ctx|props|state|console|logger|asp|ado|vb";
+// A name that, with one label after it, is a code object's (`strings.fr`, `user.online`, `navigator.onLine`), not a site's.
+const CODE_OWNER = "strings|locales?|messages|translations?|i18n|lang|languages?|labels|users?|players?|accounts?|members?|session|settings|config|redux|profile|navigator|app|tls|ssl";
+// Where a domain may start: no identifier, dot, slash or @ before it, no code receiver or object, and no reverse-domain
+// package id (`com.acme.app`, `org.springframework.cloud`); a host such as dev.acme.com still starts one.
+const NAME_START = `(?<![\\w./@-])(?!(?:${RECEIVER})\\.)(?!(?:${CODE_OWNER})\\.[a-z0-9-]+(?![\\w-]|\\.\\w))(?!(?:com|org|net)\\.[a-z0-9-]+\\.)`;
+// On a code word's TLD, also no object path (`user.profile.info`); a host such as accounts.acme.io still starts one.
+const CODE_NAME_START = `${NAME_START}(?!(?:${CODE_OWNER})\\.(?:${CODE_OWNER})\\.)`;
 // A domain is a whole word: no identifier, dot, slash or @ before it, and no call or member access after it.
 const DOMAIN_END = "(?![\\w(-])(?!\\.\\w)";
 // A status a build, deploy or service is asked about; "up to date", "sets up" and "out of date" are not one.
 const STATUS = "pass(?:es|ed|ing)?|fail(?:s|ed|ing)?|green|red|broken|healthy|(?<!\\bset(?:s|ting)?\\s)up(?![\\s-]+to[\\s-]+date)|down|live|status|succeed(?:s|ed)?";
 // A build, deploy or release word that names code in the checkout, not a run of it.
 const CODE_NOUN = "\\s+(?:scripts?|config(?:uration)?|steps?|tools?|tooling|system|files?|commands?|targets?|flags?|options?|settings?|process|output|dir(?:ectory)?|notes|checklist|template)\\b";
-// What a task's words can name that a Codex job chat cannot see from its checkout, read-only and with no network,
-// read with code (backtick spans, fenced blocks) taken out: first an address, then, with paths and dotted names taken
-// out too, the words, so `console.log`, logger.info or "every endpoint in src/routes" stays a code task.
+// CI words that name its files in the checkout ("the CI config", "the CI workflow for a missing cache step"), not its
+// runs ("the CI jobs", "the CI matrix results", "is the CI workflow slow"); a run's state after one still counts. A word
+// that could be either (matrix, cache, steps) is a run: a red where only a file was meant offers the other plan.
+const CI_FILE = "\\s+(?:config(?:uration)?|ya?ml|scripts?|templates?|settings|files?|definitions?|workflows?(?=\\s+(?:for|has|have|pins?|sets?|uses?|files?|definitions?|config)\\b))\\b";
+const CI_STATE = `${STATUS}|slow\\w*|flak\\w*|stuck|hang(?:s|ing)?|took|tak(?:e|es|ing)|results?|error\\w*|break\\w*|broke|crash\\w*|failures?|queued|cancel+ed|skipped|pending|run(?:s|ning)?|ran|rerun\\w*|finish\\w*|complet\\w*|done|hung|abort\\w*|kill\\w*|exit\\w*|logs?|output|timeouts?|tim(?:e|es|ed|ing)\\s+out`;
+// A pull request word that names a file in the checkout (the PR template), not a pull request.
+const PR_FILE = "\\s+(?:description\\s+)?templates?\\b";
+// What a task's words can name that a Codex job chat cannot see from its checkout, read-only and with no network:
+// first an address, read from the words with only whole fenced blocks taken out, so an address in backticks
+// ("Check `https://api.acme.com/health` returns 200") still counts; then, with backtick spans, paths and dotted names
+// taken out too, the words, so `console.log`, logger.info or "every endpoint in src/routes" stays a code task.
 const OUTSIDE_ADDRESS = [
-  [/(?<![\w.+-])[\w.+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}(?![\w.-])/i, "email"],
+  [/(?<![\w.+-])[\w.+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}(?![\w.-])(?!:\S)/i, "email"],
   [
     new RegExp(
-      `https?://|\\bwww\\.\\S|(?<![\\w./@-])(?!(?:${RECEIVER})\\.)(?:[a-z0-9-]+\\.)+(?:${TLDS})${DOMAIN_END}|(?<![\\w./@-])(?!(?:${RECEIVER})\\.)(?:(?:[a-z0-9-]+\\.){2,}(?:${CODE_TLDS})${DOMAIN_END}|[a-z0-9-]+\\.(?:${CODE_TLDS})(?=/\\w))|\\bis\\s+(?:the\\s+)?[a-z0-9-]+(?:\\.[a-z0-9-]+)+\\s+(?:up|down|live|reachable|online)\\b`,
+      `https?://|\\bwww\\.\\S|${NAME_START}(?:[a-z0-9-]+\\.)+(?:${TLDS})${DOMAIN_END}|${CODE_NAME_START}(?:(?:[a-z0-9-]+\\.){2,}(?:${CODE_TLDS})${DOMAIN_END}|[a-z0-9-]+\\.(?:${CODE_TLDS})(?=/\\w))|\\bis\\s+(?:the\\s+)?\`?[a-z0-9-]+(?:\\.[a-z0-9-]+)+\`?\\s+(?:up(?![\\s-]+to[\\s-]+date)|down|live|reachable|online)\\b|${CODE_NAME_START}(?:[a-z0-9-]+\\.)+(?:${VERB_TLDS})\`?\\s+(?:is\\s+)?(?:up(?![\\s-]+to[\\s-]+date)|down|live|reachable|online|loads|responds|resolves)\\b`,
       "i",
     ),
     "a website",
   ],
 ];
 const OUTSIDE = [
-  [/(?<!\b(?:npm|pnpm|yarn)\s)\bci\b/i, "CI"],
+  [new RegExp(`(?<!\\b(?:npm|pnpm|yarn)\\s)\\bci\\b(?:(?!${CI_FILE})|${CI_FILE}(?:\\W+\\w+){0,20}?\\W+(?:${CI_STATE})\\b)`, "i"), "CI"],
   [new RegExp(`\\bcontinuous integration\\b|\\bgithub actions\\b|\\b(?:workflow|actions?|check) runs?\\b|\\bthe\\s+checks\\b(?:\\W+\\w+){0,4}?\\W+(?:pass(?:es|ed|ing)?|fail(?:s|ed|ing)?|green|red)\\b|\\b(?:builds?|pipelines?)\\b(?!${CODE_NOUN})(?:\\W+\\w+){0,4}?\\W+(?:${STATUS})\\b|\\btests?\\b(?:\\W+\\w+){0,3}?\\W+(?:pass(?:es|ing)?|fail(?:s|ing)?|green|red)\\b(?:\\W+\\w+){0,2}?\\W+(?:main|master)\\b`, "i"), "CI"],
-  [/\bpull requests?\b/i, "pull requests"],
-  [/\bprs?\b/i, "pull requests"],
+  [new RegExp(`\\bpull requests?\\b(?!${PR_FILE})`, "i"), "pull requests"],
+  [new RegExp(`\\bprs?\\b(?!${PR_FILE})`, "i"), "pull requests"],
   [/\bgithub\b|\bdependabot\b|\b(?:issues?|prs?|pull requests?|tickets?|bugs?|fix(?:es|ed)?|close[sd]?|resolve[sd]?|see)\s+#\d+\b|\b(?:open|new|stale|closed|filed|labell?ed|assigned)\s+issues?\b|\bissues?\s+(?:filed|opened|labell?ed|assigned|tagged|closed)\b|\b(?:pending|requested|open)\s+reviews?\b|\breview requests?\b/i, "GitHub"],
   [/\b(?:sentry|bugsnag|rollbar|datadog|new relic|honeybadger|crashlytics|raygun|airbrake)\b/i, "the error tracker"],
-  [/\b(?:production|prod|server|staging|live|deploy|error|access|crash)\s+logs?\b|\blogs?\s+(?:on|from)\s+(?:the\s+)?(?:server|production|prod|staging)\b|\b(?:yesterday's|today's|tonight's|night's|this week's|recent|latest|overnight)\s+logs?\b|\b(?:errors?|crash(?:es)?|exceptions?)\s+in\s+the\s+logs?\b/i, "the logs"],
+  [/\b(?:production|prod|server|staging|live|deploy|error|access|crash)(?:\s+(?:production|prod|server|staging|dev|live))*\s+logs?\b|\blogs?\s+(?:on|from)\s+(?:the\s+)?(?:server|production|prod|staging)\b|\b(?:yesterday's|today's|tonight's|night's|this week's|recent|latest|overnight)\s+logs?\b|\b(?:errors?|crash(?:es)?|exceptions?)\s+in\s+the\s+logs?\b/i, "the logs"],
   [new RegExp(`\\b(?:deploy(?:s|ed|ment|ments)?|releases?)\\b(?!${CODE_NOUN})(?:\\W+\\w+){0,4}?\\W+(?:${STATUS}|out(?!\\s+of\\s+date)|done|finished|went)\\b|\\b(?:last|latest|recent|today's|yesterday's|night's)\\s+(?:deploy(?:s|ment)?|release)\\b|\\b(?:staging|production|prod)\\b(?!${CODE_NOUN}|\\s+(?:code|mode|builds?|bundles?))(?:\\W+\\w+){0,2}?\\W+(?:${STATUS}|errors?)\\b|\\b(?:${STATUS}|errors?|crash(?:es|ed|ing)?)\\b(?:\\W+\\w+){0,2}?\\W+(?:in|on)\\s+(?:staging|production|prod)\\b(?!\\s+(?:code|mode|builds?|bundles?))|\\blive site\\b`, "i"), "the deploy"],
-  [/\bstatus page\b|\buptime\b|\bis\s+(?:the\s+)?(?:app|site|website|api|server|service)\s+(?:up|down|live|reachable|online)\b|\b(?:the|our|my)\s+(?:site|website|homepage|landing page)\s+(?:loads|is up|is down|is reachable|responds)\b/i, "a website"],
+  [/\bstatus page\b|\buptime\b|\bis\s+(?:the\s+)?(?:app|site|website|api|server|service)(?:\s+(?:app|site|website|api|server|service))?\s+(?:up|down|live|reachable|online)\b|\b(?:the|our|my)\s+(?:site|website|homepage|landing page)\s+(?:loads|is up|is down|is reachable|responds)\b/i, "a website"],
   [/\binbox\b|\bgmail\b|\b(?:new|unread|any)\s+e-?mails?\b|\be-?mails?\s+(?:from|to me)\b/i, "email"],
   [/\bnpm\s+(?:audit|outdated|view|info|install)\b|\bnew vulnerabilit(?:y|ies)\b/i, "the npm registry"],
 ];
@@ -243,11 +260,46 @@ const OUTSIDE = [
  * @param {string} words @returns {string | null}
  */
 export function outsideNeed(words) {
-  const text = words.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ");
+  const text = words.replace(/```[\s\S]*?```/g, " ");
   const address = OUTSIDE_ADDRESS.find(([pattern]) => pattern.test(text));
   if (address) return address[1];
-  const prose = text.replace(/\S*[/\\]\S*|\S*\w\.\w\S*|\S*\w\(\S*/g, " ");
-  return OUTSIDE.find(([pattern]) => pattern.test(prose))?.[1] ?? null;
+  // A path goes; words an owner joins with a slash ("CI/CD", "PRs/issues", "prod/staging") stay, apart. A folder token
+  // that also names a run or a deployed place (tests/CI, services/staging) is read both ways: as words, and gone, as
+  // any path is, so its words never push a run's state out of reach ("Did the build config/dev pass?").
+  const bare = text.replace(/`[^`\n]*`/g, " ").replace(/\S+/g, (token) => (/\w\.\w|\w\(/.test(token) ? " " : token));
+  // Read as words, a token is also read without its code folder, so a place it names stands alone ("pass on
+  // services/staging" is "pass on staging").
+  const readings = [
+    [false, (token) => token.replace(/\//g, " ")],
+    [true, (token) => token.replace(/\//g, " ")],
+    [true, (token) => (FOLDER.test(token.replace(/^\W+/, "").split("/")[0]) ? token.replace(/^\W*[^/]*\//, "") : token).replace(/\//g, " ")],
+  ];
+  const proses = readings.map(([runs, words]) => bare.replace(/\S*[/\\]\S*/g, (token) => (isPath(token, runs) ? " " : words(token))));
+  return OUTSIDE.find(([pattern]) => proses.some((prose) => pattern.test(prose)))?.[1] ?? null;
+}
+// A code folder a path starts with. Words that name both a folder and a thing an owner asks about (build, server,
+// client, api, web, app) start no path: "server/api up" and "build/lint pass" are asked of a run, and server/github
+// read as words is only a red that offers the other plan.
+const FOLDER = /^(?:src|lib|libs|__tests__|spec|specs|docs?|scripts?|apps|packages?|bin|dist|config|public|assets|components|pages|routes|shared|rivet|platform|services|utils?|helpers?|handlers?|plugins?|integrations?|modules?|middlewares?|hooks?|models?|controllers?|views?|stores?|types?|fixtures?|internal|cmd|pkg|vendor|node_modules|bridge|tools?|\.github|workflows)$/i;
+// A test folder starts a path (tests/unit, spec/parser) unless a check's or run's name follows it ("tests/lint",
+// "tests/CI"; e2e/ci so reads as a run too, a red that only offers the other plan).
+const TEST_FOLDER = /^(?:tests?|e2e|specs?|__tests__)$/i;
+const CHECK_WORD = /^(?:lint|typecheck|types|tests?|e2e|build|unit|integration|smoke)$/i;
+// A deployed place (services/staging) or, after a test folder, a run's name (tests/CI, tests/api): words, not a path.
+const ENV_WORD = /^(?:prod|production|staging|stage|dev|preview|qa|uat|live)$/i;
+const RUN_WORD = /^(?:ci|cd|api|server|web|client|app|frontend|backend)$/i;
+/**
+ * Whether a slash token is a path: a backslash, a leading `.`, `/` or `~`, a trailing `/`, or a code folder first
+ * (src/routes, services/sentry, config/ci). The first part decides, so "lint/tests" and "prod/services" stay words,
+ * unless, with `runs`, a later one names a deployed place or, after a test folder, a check or run ("services/staging",
+ * "tests/CI"). Tokens with a dot extension are gone already. @param {string} token @param {boolean} runs
+ */
+function isPath(token, runs) {
+  if (/\\|^[.~/]|\/$/.test(token)) return true;
+  const parts = token.replace(/^\W+|\W+$/g, "").split("/");
+  const rest = runs ? parts.slice(1) : [];
+  if (TEST_FOLDER.test(parts[0])) return !rest.some((part) => CHECK_WORD.test(part) || ENV_WORD.test(part) || RUN_WORD.test(part));
+  return FOLDER.test(parts[0]) && !rest.some((part) => ENV_WORD.test(part));
 }
 
 /** A Codex `exec --json` event, or null for a line that is not one (the process's stderr). @param {string} raw */
@@ -260,15 +312,265 @@ function codexEvent(raw) {
   }
 }
 
-// Commands that reach outside the checkout, by what they name when they fail: the tool in the command itself, wherever
-// it sits in a pipe or after `&&`, `;` or `(`.
-const AT = String.raw`(?:^|[\s;&|('"])`;
+// Commands that reach outside the checkout, by what they name when they fail: the tool as a command word, wherever it
+// sits: in a pipe, after `&&`, `;`, `(`, `{`, `!`, `$(` or a backtick, after if, then, do, else or while, or after a
+// run-as-root prefix, env,
+// timeout, xargs or a VAR=value. It is read from the shell script inside `bash -lc '…'` with quoted words taken
+// out (shellScript), so a search for a tool (`grep -rn "git push --force" scripts`, `rg 'curl ' src`) is never that tool.
+// The run-as-root prefix is spelt su[d]o, as in auto-reinstall.mjs's own adminStep: this file only reads commands a
+// Codex job already ran, from its event log, and starts no process of its own, so the installers'
+// admin-step scan, which reaches this file, must not take that pattern for an admin step and skip the installers.
+// Each word before the tool has one reading, so a long run of them cannot backtrack exponentially: an option's
+// optional separate value is never a dash word, a VAR=value or a wrapper's name (`env --x env --x …`), timeout's
+// duration is never one either (`timeout "$T"`, `timeout ${T:-20}`, `timeout .5`), and an option that may take a
+// value is never also read as a bare one. xargs' --max-lines and --eof, and its -i, -l and -e, take a value only
+// when it is attached. A wrapper's options may end with `--`. A duration emptyQuotes splits (`"$T"s` reads as `"" s`,
+// `"$(cat t)"` as `"" $(cat t)`) or a substitution (`$(( T * 2 ))`) is still one duration.
+const WRAPPERS = "su[d]o|env|command|exec|time|nohup|nice|ionice|stdbuf|doas|timeout|xargs";
+const VALUE = String.raw`(?!-|\w+=|(?:\/(?:[\w.-]+\/)*)?(?:${WRAPPERS})(?:\s|$))[^\s;&|]+`;
+const END = String.raw`|\s+--(?=\s)`;
+const DURATION = String.raw`(?:\$\(\([^()]*\)\)|\$\([^()]*\)|(?!\$\()${VALUE})(?:\s+[smhd](?=\s)|\s+\$\([^()]*\))*`;
+// timeout's long options that take a value; the rest (--foreground, --preserve-status, --verbose) never take one, so
+// none can swallow the duration.
+const TIMEOUT_LONG = "kill-after|signal";
+const XARGS_LONG = "max-args|max-procs|max-chars|delimiter|arg-file|process-slot-var";
+const AT = String.raw`(?:^|[;&|({!\x60\n]|\$\(|\b(?:if|then|do|else|elif|while|until)\s)\s*(?:(?:\w+=\S*|(?:\/(?:[\w.-]+\/)*)?(?:su[d]o(?:\s+-[ugCDhpRrT]\s*(?!-)[^\s;&|]+|\s+-(?![ugCDhpRrT])\w+${END})*|env(?:\s+-[uCS]\s*(?!-)\S+|\s+--[\w-]+(?:=\S+|\s+${VALUE})?|\s+-(?![uCS-])\S+${END})*|command|exec|time|nohup|nice(?:\s+-n\s*-?\d+|\s+-\d+|\s+--adjustment(?:=\S+|\s+-?\d+)|\s+--(?!adjustment\b)[\w-]+(?:=\S+)?${END})*|ionice(?:\s+-[cnp]\s*\d+|\s+-t${END})*|stdbuf(?:\s+-[ioe]\s*\S+|\s+--[\w-]+(?:=\S+|\s+${VALUE})?${END})*|doas(?:\s+-[uC]\s*(?!-)\S+|\s+-(?![uC])\w+${END})*|timeout(?:\s+-[sk]\s*${VALUE}|\s+--(?:${TIMEOUT_LONG})(?:=\S+|\s+${VALUE})|\s+--(?!(?:${TIMEOUT_LONG})\b)[\w-]+(?:=\S+)?|\s+-(?![sk-])\S+${END})*\s+${DURATION}|xargs(?:\s+(?:-(?=[0rtpxoileIdEanLPsJR])[0rtpxo]*(?:[ile][^\s;&|]*|[IdEanLPsJR]\s*(?!-)[^\s;&|]+)?|--(?:${XARGS_LONG})(?:=\S+|\s+${VALUE})|--(?!(?:${XARGS_LONG})\b)[\w-]+(?:=\S+)?|--(?=\s)))*))\s+)*`;
+const SHELL_C = String.raw`(?:\/\S*\/)?(?:ba|z|da)?sh\s+(?:-\w+\s+)*-\w*c\w*\s+`;
+// parallel or watch, by name or path but never inside one (`scripts/watch`, `--watch`), and its options with any value.
+const RUNNER = String.raw`(?<![\w./-])(?:\/[\w./-]*\/)?(?:parallel|watch)(?:\s+-\S+(?:\s+(?!-)\S+)?)*\s+`;
+// Where a shell inside the script runs as a command: a command word, or after a tool that runs its arguments as one.
+const RUNS = String.raw`(?:${AT}|\s-exec(?:dir)?\s+|${RUNNER})`;
+// A tool at one of those, by name, path (/usr/bin/curl, ./node_modules/.bin/npm, ~/bin/gh, $HOME/bin/gh) or with its
+// alias skipped (\curl).
+const TOOL_AT = String.raw`${RUNS}(?:\\|(?:~|\$\{?\w+\}?|[\w.-]+)?\/(?:[\w.-]+\/)*)?`;
+/** A shell word's quoted text as the shell reads it. @param {string} quoted with its quotes */
+const unquote = (quoted) => (quoted[0] === "'" ? quoted.slice(1, -1).replace(/'(?:"'"|\\')'/g, "'") : quoted.slice(1, -1).replace(/\\(["\\$`])/g, "$1"));
+/**
+ * A command's shell script, unwrapped from the `sh -c '…'` around it.
+ * @param {string} command
+ */
+function shellScript(command) {
+  let script = command.trim();
+  for (let unwrapped = 0; unwrapped < 3; unwrapped++) {
+    const wrapped = new RegExp(`^${SHELL_C}(\\$?)('[\\s\\S]*'|"[\\s\\S]*")$`).exec(script);
+    if (!wrapped) break;
+    // A `$'…'` script reads its backslash escapes (`$'# don\'t\ncurl …'`).
+    const escapes = { n: "\n", t: "\t", "'": "'", "\\": "\\", '"': '"' };
+    script = (wrapped[1] ? wrapped[2].slice(1, -1).replace(/\\(.)/g, (all, c) => escapes[c] ?? all) : unquote(wrapped[2])).trim();
+  }
+  return script;
+}
+const QUOTED = String.raw`('[^']*'|"(?:[^"\\]|\\.)*")`;
+// A shell run as a command inside the script (`cd app && bash -c "npm view x"`, `find … -exec sh -c '…'`), never a
+// search's `-t sh -c 'curl '`.
+const INNER_SHELL = new RegExp(`(${RUNS})${SHELL_C}${QUOTED}`, "g");
+// A quoted command parallel or watch, at a command word, runs through a shell (`parallel 'curl -sS {}' ::: …`,
+// `watch -g "curl …"`).
+const RUNNER_QUOTED = new RegExp(`(${AT}${RUNNER})${QUOTED}`, "g");
+/**
+ * A script with each heredoc's body (`cat <<'EOF'` … It's down … `EOF`, `<<EOF`, `<<\EOF`, `<<-EOF`) left in place with
+ * its quotes taken out, so they pair no quote outside it, while a `$(…)` an unquoted one runs and a body a shell reads
+ * (`bash <<'SH'`) are still read. A heredoc with no end line is left as written.
+ * @param {string} script
+ */
+function heredocsUnquoted(script) {
+  const lines = script.split("\n");
+  // Each line's index by its trimmed text, so finding an end line never scans the script again.
+  /** @type {Map<string, number[]>} */
+  const ends = new Map();
+  lines.forEach((line, index) => {
+    const indexes = ends.get(line.trim());
+    if (indexes) indexes.push(index);
+    else ends.set(line.trim(), [index]);
+  });
+  /** @type {Map<string, number>} */
+  const next = new Map();
+  const endAfter = (/** @type {string} */ end, /** @type {number} */ i) => {
+    const indexes = ends.get(end) ?? [];
+    let k = next.get(end) ?? 0;
+    while (k < indexes.length && indexes[k] <= i) k++;
+    next.set(end, k);
+    return k < indexes.length ? indexes[k] : -1;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    for (const [, , end] of lines[i].matchAll(/(?<!<)<<-?[ \t]*\\?(["']?)([\w.-]+)\1/g)) {
+      const stop = endAfter(end, i);
+      if (stop < 0) break;
+      for (let at = i + 1; at < stop; at++) lines[at] = lines[at].replace(/['"]/g, " ");
+      i = stop;
+    }
+  }
+  return lines.join("\n");
+}
+/**
+ * Which of a script's characters sit outside its quoted words (and `#` comments, when they count), paired as
+ * emptyQuotes pairs them.
+ * @param {string} script @param {boolean} comments whether a `#` may start a comment
+ */
+function unquotedAt(script, comments) {
+  const outside = new Array(script.length).fill(true);
+  let unclosed = false;
+  for (let i = 0; i < script.length; i++) {
+    const c = script[i];
+    if (c === "\\") i++;
+    else if (comments && c === "#" && (i === 0 || /[\s;&|(]/.test(script[i - 1]))) {
+      const line = script.indexOf("\n", i);
+      const stop = line < 0 ? script.length : line;
+      outside.fill(false, i, stop);
+      i = stop - 1;
+    } else {
+      const end = c === "'" ? script.indexOf("'", i + 1) : c === '"' && !unclosed ? closeQuote(script, i + 1) : -1;
+      if (c === '"' && end < 0) unclosed = true;
+      if (end >= 0) {
+        outside.fill(false, i, end + 1);
+        i = end;
+      }
+    }
+  }
+  return outside;
+}
+/**
+ * One pass of an unwrap: each quoted command a shell inside the script, or parallel or watch, runs is put in its place
+ * as script. Anchored (with a `#` read as a comment or not), only one that starts outside every quoted word, so a
+ * `| bash -c '` in a search unwraps nothing, and the scan goes on from the next character after it, so its text can
+ * still hold the real one.
+ * @param {string} text @param {RegExp} pattern @param {boolean | null} anchored null, or whether a `#` may start a comment
+ */
+function unwrapOnce(text, pattern, anchored) {
+  const unwrap = (/** @type {string} */ at, /** @type {string} */ quoted) => `${at}; ${unquote(quoted)} ;`;
+  if (anchored === null) return text.replace(pattern, (_, at, quoted) => unwrap(at, quoted));
+  const outside = unquotedAt(text, anchored);
+  const scan = new RegExp(pattern.source, "g");
+  let out = "";
+  let from = 0;
+  for (let match = scan.exec(text); match; match = scan.exec(text)) {
+    if (!outside[match.index]) {
+      scan.lastIndex = match.index + 1;
+      continue;
+    }
+    out += text.slice(from, match.index) + unwrap(match[1], match[2]);
+    from = scan.lastIndex;
+  }
+  return out + text.slice(from);
+}
+/**
+ * A script after three passes of each unwrap in turn.
+ * @param {string} script @param {RegExp[]} patterns @param {boolean | null} anchored as unwrapOnce
+ */
+function unwrapped(script, patterns, anchored) {
+  let text = script;
+  for (let pass = 0; pass < 3; pass++) for (const pattern of patterns) text = unwrapOnce(text, pattern, anchored);
+  return text;
+}
+/**
+ * A command's shell script read several ways, with its quoted words emptied except the command substitutions a
+ * double-quoted word runs (`"$(curl …)"`): as written; with the shells inside it unwrapped; with those and then the
+ * quoted commands parallel or watch runs unwrapped; with both unwrapped in turn; and with both unwrapped in turn only
+ * where they start outside a quoted word, `#` read as a comment and as text. Each of those starts from the script as
+ * written and with its heredoc bodies unquoted, and is read as it is and with its heredoc bodies unquoted, each with
+ * what may be a `#` comment taken as one and as plain text. An unwrap, a heredoc or a `#` that is no comment
+ * (`${s%% #*}'…'`) can each pair quotes wrongly where it sits in a search or in text, so every reading is kept and a
+ * tool any reading runs counts: a reading only adds reds.
+ * @param {string} command
+ */
+function shellScripts(command) {
+  const script = shellScript(command);
+  const bases = new Set();
+  for (const start of new Set([script, heredocsUnquoted(script)])) {
+    const inner = unwrapped(start, [INNER_SHELL], null);
+    bases.add(start).add(inner).add(unwrapped(inner, [RUNNER_QUOTED], null)).add(unwrapped(start, [INNER_SHELL, RUNNER_QUOTED], null));
+    for (const comments of [true, false]) bases.add(unwrapped(start, [INNER_SHELL, RUNNER_QUOTED], comments));
+  }
+  const scripts = new Set([...bases].flatMap((each) => [each, heredocsUnquoted(each)]));
+  return [...scripts].flatMap((each) => [emptyQuotes(each, 0, true), emptyQuotes(each, 0, false)]);
+}
+/**
+ * A script with each quoted word emptied, keeping as `$(…)` the command substitutions a double-quoted word runs
+ * (`"$(curl -s "https://…")"`), each read the same way to four levels. What may be a `#` comment is kept as written
+ * to the line's end, its quotes unpaired, so an apostrophe in it empties nothing after it and a `#` that is no comment
+ * (`${line%% #*}`) hides nothing; a quote or substitution that never closes is left as written.
+ * @param {string} script @param {number} depth @param {boolean} comments whether a `#` may start a comment
+ */
+function emptyQuotes(script, depth, comments) {
+  let out = "";
+  // Once a double quote never closes, none after it is read as one either: each try would scan to the end again.
+  let unclosed = false;
+  for (let i = 0; i < script.length; i++) {
+    const c = script[i];
+    if (comments && c === "#" && (i === 0 || /[\s;&|(]/.test(script[i - 1]))) {
+      const line = script.indexOf("\n", i);
+      const stop = line < 0 ? script.length : line;
+      out += script.slice(i, stop);
+      i = stop - 1;
+      continue;
+    }
+    const end = c === "'" ? script.indexOf("'", i + 1) : c === '"' && !unclosed ? closeQuote(script, i + 1) : -1;
+    if (c === '"' && end < 0) unclosed = true;
+    if (c === "\\") {
+      out += script.slice(i, i + 2);
+      i++;
+    } else if (end < 0) out += c;
+    else if (c === "'") {
+      out += "''";
+      i = end;
+    } else {
+      const runs = [];
+      for (let at = i + 1; at < end; at++) {
+        const close = script[at] === "`" ? script.indexOf("`", at + 1) : script.startsWith("$(", at) ? closeParen(script, at + 2) : -1;
+        if (script[at] === "\\") at++;
+        else if (close >= 0 && close < end) {
+          const body = script.slice(at + (script[at] === "`" ? 1 : 2), close);
+          runs.push(depth < 4 ? emptyQuotes(body, depth + 1, comments) : body);
+          at = close;
+        }
+      }
+      out += `""${runs.map((run) => ` $(${run})`).join("")} `;
+      i = end;
+    }
+  }
+  return out;
+}
+/**
+ * One pass over shell text from `from`, inside a double quote (`"`) or a `$(` (`(`), to where it closes, or -1 when it
+ * never does: quotes, `$(…)` and backtick substitutions nest on a stack, so the scan is linear however deep they go.
+ * @param {string} text @param {number} from @param {string} open
+ */
+function closeOf(text, from, open) {
+  const stack = [open];
+  for (let i = from; i < text.length; i++) {
+    const c = text[i];
+    const top = stack[stack.length - 1];
+    if (c === "\\") i++;
+    else if (top === '"') {
+      if (c === '"') stack.pop();
+      else if (c === "`") stack.push("`");
+      else if (text.startsWith("$(", i)) {
+        stack.push("(");
+        i++;
+      }
+    } else if (top === "`" && c === "`") stack.pop();
+    else if (c === "'") {
+      const quote = text.indexOf("'", i + 1);
+      if (quote >= 0) i = quote;
+    } else if (c === '"') stack.push('"');
+    else if (c === "`") stack.push("`");
+    else if (c === "(") stack.push("(");
+    else if (c === ")" && top === "(") stack.pop();
+    if (!stack.length) return i;
+  }
+  return -1;
+}
+/** Where a double-quoted word that opened before `from` closes, or -1. @param {string} text @param {number} from */
+const closeQuote = (text, from) => closeOf(text, from, '"');
+/** Where a `$(` that opened before `from` closes, or -1. @param {string} text @param {number} from */
+const closeParen = (text, from) => closeOf(text, from, "(");
+// Each at a command word, or run by `find -exec`, parallel or watch (`find . -exec curl -K {} \;`).
 const NET_COMMANDS = [
-  [new RegExp(`${AT}gh\\s`), "GitHub"],
-  [new RegExp(`${AT}git(?:\\s+-C\\s+\\S+)?\\s+(?:fetch|pull|push|ls-remote|clone)\\b`), "the git remote"],
-  [new RegExp(`${AT}(?:npm|pnpm|yarn)\\s+(?:view|info|install|i|ci|add|audit|outdated)\\b`), "the npm registry"],
-  [new RegExp(`${AT}(?:pip3?|python3?\\s+-m\\s+pip)\\s+install\\b`), "the package index"],
-  [new RegExp(`${AT}(?:curl|wget|ssh|scp|nc|ping|dig|nslookup)\\s`), "the network"],
+  [new RegExp(`${TOOL_AT}gh\\s`), "GitHub"],
+  [new RegExp(`${TOOL_AT}git(?:\\s+-C\\s+\\S+)?\\s+(?:fetch|pull|push|ls-remote|clone)\\b`), "the git remote"],
+  [new RegExp(`${TOOL_AT}(?:npm|pnpm|yarn)\\s+(?:view|info|install|i|ci|add|audit|outdated)\\b`), "the npm registry"],
+  [new RegExp(`${TOOL_AT}(?:pip3?|python3?\\s+-m\\s+pip)\\s+install\\b`), "the package index"],
+  [new RegExp(`${TOOL_AT}(?:curl|wget|ssh|scp|nc|ping|dig|nslookup)\\s`), "the network"],
 ];
 const NET_ERROR = /Could not resolve host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|Connection refused|Network is unreachable|Failed to connect to|error connecting to/i;
 const hostOf = (/** @type {string} */ text) => /https?:\/\/([a-z0-9.-]+)/i.exec(text)?.[1] ?? /resolve host:?\s*'?([a-z0-9.-]+\.[a-z]+)/i.exec(text)?.[1] ?? null;
@@ -285,7 +587,8 @@ function unreachedBy(event) {
   const failed = (typeof item.exit_code === "number" && item.exit_code !== 0) || item.status === "failed" || item.status === "declined";
   const command = typeof item.command === "string" ? item.command : "";
   const output = typeof item.aggregated_output === "string" ? item.aggregated_output : "";
-  const named = NET_COMMANDS.find(([pattern]) => pattern.test(command))?.[1];
+  const scripts = shellScripts(command);
+  const named = NET_COMMANDS.find(([pattern]) => scripts.some((script) => pattern.test(script)))?.[1];
   const netError = NET_ERROR.test(output);
   if (named && (failed || netError)) return named === "the network" ? (hostOf(command) ?? hostOf(output) ?? named) : named;
   return failed && netError ? (hostOf(output) ?? "the network") : null;

@@ -31,6 +31,8 @@ export const MAX_RECENT_RUNS = 5;
 
 const iso = z.string().datetime();
 const line = (max: number) => z.string().min(1).max(max);
+/** A reader job's sweep time, local's wall clock to the minute: `2026-12-07T07:00`. */
+const WORK_SLOT_RE = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 const lastRunSchema = z
   .object({
@@ -67,6 +69,8 @@ export const scheduleSchema = z
     /** Finished runs, newest first. An always-on job has none: it never finishes as ok. */
     runs: z.array(recentRunSchema).max(MAX_RECENT_RUNS).optional(),
     nextRun: iso.nullable(),
+    /** A Mac reader job's passes and last real work, from the file it writes (bridge readerWork): its runs can't say. */
+    work: z.object({ up: iso, seen: iso, at: iso.optional(), slot: z.string().regex(WORK_SLOT_RE).optional() }).strict().optional(),
     toggle: z.union([z.object({ can: z.literal(true) }).strict(), z.object({ can: z.literal(false), why: line(200) }).strict()]),
   })
   .strict()

@@ -9,7 +9,7 @@ import type { Worker } from "../../../src/shared/workers.js";
 import * as api from "../api.js";
 import { needsPlan } from "../cloud-agent.js";
 import * as cmd from "../command-api.js";
-import { stopDictation, withMic } from "../dictation.js";
+import { stopDictation } from "../dictation.js";
 import { button, describe, h, inertBehind, keepFocus, ownerWords } from "../dom.js";
 import { enterScreen, leaveScreen } from "../usage.js";
 import { latestRead } from "../latest-read.js";
@@ -306,7 +306,6 @@ function sendBox(getWorker: () => Worker, onStop: (stop: () => void) => void, ab
     else if (!where.querySelector(".noplan-line")) where.replaceChildren(lockedLine(true));
     if (locked && !text.disabled) stopDictation();
     text.disabled = locked;
-    if (mic) mic.disabled = locked;
     text.maxLength = MAX_CHAT_TEXT - tagFor(worker, about).length;
     text.placeholder = worker.rivet ? `Ask ${RIVET_NAME} anything` : `What should ${worker.name} do?`;
     text.setAttribute("aria-label", label);
@@ -335,7 +334,7 @@ function sendBox(getWorker: () => Worker, onStop: (stop: () => void) => void, ab
       progressEl = progress.el;
       cmd.sendWorkerMessage(worker, body, said, about).then(
         (entry) => {
-          // Only the text that went: words dictated while it was out stay.
+          // Only the text that went: words typed while it was out stay.
           if (text.value.trim() === body) text.value = "";
           sending = false;
           paint();
@@ -378,11 +377,7 @@ function sendBox(getWorker: () => Worker, onStop: (stop: () => void) => void, ab
     false,
     "worker.send",
   );
-  // withMic names its mic from the field's label.
-  const first = getWorker();
-  text.setAttribute("aria-label", first.rivet ? `Message ${RIVET_NAME}` : `Message ${RIVET_NAME} about ${first.name}`);
-  const field = withMic(text);
-  const mic = field.querySelector<HTMLButtonElement>(".dictate-mic");
+  // No mic of its own, wherever this box opens: the phone keyboard's does.
   paint();
   text.addEventListener("input", paint);
   onStop(subscribe(paint));
@@ -391,7 +386,7 @@ function sendBox(getWorker: () => Worker, onStop: (stop: () => void) => void, ab
     { class: "cmd-send" },
     heading,
     where,
-    field,
+    text,
     h("div", { class: "cmd-send-row" }, progressEl, send),
     status,
   );

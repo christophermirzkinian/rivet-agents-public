@@ -1,8 +1,6 @@
 import type { ComingItem } from "../../../src/shared/board.js";
 import { NO_REPO } from "../../../src/shared/repos.js";
 import type { Worker } from "../../../src/shared/workers.js";
-import { NEEDS_YOU } from "../../../src/shared/words.js";
-import { h } from "../dom.js";
 import { atWork } from "../state.js";
 import { rowTitle } from "./desks.js";
 import { cleanComing, type Repo } from "./queue-cards.js";
@@ -13,13 +11,6 @@ import { cleanComing, type Repo } from "./queue-cards.js";
 export const COMING_FILTERS = ["all", "not-started", "in-progress", "owner-ok", "done"] as const;
 export type ComingFilter = (typeof COMING_FILTERS)[number];
 
-const LABELS: Record<ComingFilter, string> = {
-  all: "All",
-  "not-started": "Not at work",
-  "in-progress": "In hand",
-  "owner-ok": NEEDS_YOU,
-  done: "Done",
-};
 const KEY = "rivet.coming.filter";
 
 let current: ComingFilter | null = null;
@@ -116,32 +107,4 @@ export function comingGroup(item: ComingItem, held: ReadonlySet<ComingItem> = NO
 
 export function filterComing<T extends ComingItem>(items: readonly T[], filter: ComingFilter, held: ReadonlySet<ComingItem> = NONE): T[] {
   return filter === "all" ? [...items] : items.filter((item) => comingGroup(item, held) === filter);
-}
-
-/** The chips, each with its count; `onPick` runs after a new choice is kept. */
-export function comingFilterBar(items: readonly ComingItem[], onPick: () => void, held: ReadonlySet<ComingItem> = NONE): HTMLElement {
-  const now = comingFilter();
-  return h(
-    "div",
-    { class: "cfilter", attrs: { role: "group", "aria-label": "Show coming" } },
-    ...COMING_FILTERS.map((filter) => {
-      const count = filterComing(items, filter, held).length;
-      return h(
-        "button",
-        {
-          class: `cfilter-chip${filter === now ? " on" : ""}`,
-          attrs: { type: "button", "data-filter": filter, "aria-pressed": String(filter === now), "data-use": `coming.filter.${filter}` },
-          on: {
-            click: () => {
-              if (filter === comingFilter()) return;
-              setComingFilter(filter);
-              onPick();
-            },
-          },
-        },
-        h("span", { class: "cfilter-t" }, LABELS[filter]),
-        h("span", { class: "cfilter-n" }, String(count)),
-      );
-    }),
-  );
 }

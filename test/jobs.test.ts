@@ -435,7 +435,7 @@ describe("JobsStore", () => {
       if (!red?.go) throw new Error("did not start");
       finish(id, red.run, "red", SAT_7AM, "3 tests failed.");
       expect(store.look(id, { run: red.run, state: "look", usage: 10 }, SAT_7AM)?.go).toBe(true);
-      const line = "3 tests failed. The check didn't run: Claude is at its limit until 3 pm.";
+      const line = "3 tests failed. The look into it didn't start: Claude is at its limit until 3 pm.";
       expect(store.report(id, red.run, "red", line, undefined, SAT_7AM, taskReportSchema.parse({ run: red.run, state: "red", line, limit }).limit).status).toBe(200);
       const run = store.list(SAT_7AM).jobs.find((job) => job.id === id)!.lastRun!;
       // The check ran and failed: the limit is its look's, never the check run's own, and the line stays the check's.
@@ -448,19 +448,19 @@ describe("JobsStore", () => {
       title: "Lint j-kkkkkkkk is red",
       options: [{ label: "Use ChatGPT" }, { label: "Fix it", detail: "The fix chat starts on ChatGPT." }, { label: "Wait for Claude" }],
     });
-    expect(asks.need.ask).toBe(`3 tests failed (${dayTimeWords(SAT_7AM)}). The check didn't run: Claude is at its limit until 3 pm. Use ChatGPT for this job?`);
+    expect(asks.need.ask).toBe(`3 tests failed (${dayTimeWords(SAT_7AM)}). The look into it didn't start: Claude is at its limit until 3 pm. Use ChatGPT for this job?`);
     expect(asks.detail).toContain("To fix it: rivet fix schedule job-j-kkkkkkkk");
     expect(asks.detail, "the fix chat it starts is on the plan that is not at its limit").toContain("Start its fix chat on ChatGPT.");
     // ChatGPT goes first and Claude hit the limit: a fix chat starts on ChatGPT anyway, the plan that goes first.
     const second = looked("j-ffffffff", { plan: "claude", until: "3 pm", connected: true, first: "chatgpt" });
     expect(second.need.options?.find((option) => option.label === "Fix it")?.detail).toBe("The fix chat starts on ChatGPT, the plan that goes first.");
     expect(second.detail).not.toContain("Start its fix chat on");
-    expect(asks.detail).toContain("The check didn't run: Claude is at its limit until 3 pm.");
+    expect(asks.detail).toContain("The look into it didn't start: Claude is at its limit until 3 pm.");
     expect(store.planSwitch("job-j-kkkkkkkk", "Use ChatGPT")).toEqual({ id: "j-kkkkkkkk", plan: "chatgpt" });
 
     const waits = looked("j-wwwwwwww", { plan: "claude", until: "3 pm", connected: false });
     expect(waits.need).toMatchObject({ title: "Lint j-wwwwwwww is red", options: [{ label: "Fix it", recommended: true, detail: "The fix chat starts on the plan that goes first." }, { label: "Leave it" }] });
-    expect(waits.need.ask).toBe(`3 tests failed (${dayTimeWords(SAT_7AM)}). The check didn't run: Claude is at its limit until 3 pm.`);
+    expect(waits.need.ask).toBe(`3 tests failed (${dayTimeWords(SAT_7AM)}). The look into it didn't start: Claude is at its limit until 3 pm.`);
     expect(JSON.stringify(waits.need)).not.toMatch(/Use ChatGPT/);
     expect(store.planSwitch("job-j-wwwwwwww", "Use ChatGPT")).toBeNull();
   });
@@ -652,7 +652,7 @@ describe("JobsStore", () => {
     if (!red?.go) throw new Error("did not start");
     finish("j-kkkkkkkk", red.run, "red", SAT_7AM, "3 tests failed.");
     expect(store.look("j-kkkkkkkk", { run: red.run, state: "look", usage: 10 }, SAT_7AM)?.go).toBe(true);
-    const line = "3 tests failed. The check didn't run: Claude is at its limit until 3 pm.";
+    const line = "3 tests failed. The look into it didn't start: Claude is at its limit until 3 pm.";
     const limit = { plan: "claude", until: "3 pm", connected: true, first: "claude", other: "copilot" } as const;
     expect(store.report("j-kkkkkkkk", red.run, "red", line, undefined, SAT_7AM, taskReportSchema.parse({ run: red.run, state: "red", line, limit }).limit).status).toBe(200);
     expect(store.list(SAT_7AM).jobs[0]!.lastRun).toMatchObject({ result: "red", line: "3 tests failed.", lookLimit: limit });
@@ -660,12 +660,12 @@ describe("JobsStore", () => {
     expect(card.need).toMatchObject({
       title: "Lint is red",
       options: [
-        { label: "Use GitHub Copilot", detail: "It runs once now on GitHub Copilot: the check, and the look into it if it is still red." },
+        { label: "Use GitHub Copilot", detail: "The check runs again now, and GitHub Copilot looks into it if it is still red." },
         { label: "Fix it", detail: "The fix chat starts on GitHub Copilot." },
         { label: "Wait for Claude" },
       ],
     });
-    expect(card.need.ask).toBe(`3 tests failed (${dayTimeWords(SAT_7AM)}). The check didn't run: Claude is at its limit until 3 pm. Use GitHub Copilot for this job?`);
+    expect(card.need.ask).toBe(`3 tests failed (${dayTimeWords(SAT_7AM)}). The look into it didn't start: Claude is at its limit until 3 pm. Use GitHub Copilot for this job?`);
     expect(card.detail).toContain("Start its fix chat on GitHub Copilot.");
     expect(JSON.stringify(card)).not.toMatch(/ChatGPT/);
     expect(store.planSwitch("job-j-kkkkkkkk", "Use GitHub Copilot")).toEqual({ id: "j-kkkkkkkk", plan: "copilot" });
@@ -731,7 +731,7 @@ describe("JobsStore", () => {
         expect(jobs.look("j-kkkkkkkk", { run: red.run, state: "look", usage: 10 }, at)?.go).toBe(true);
         return jobs.report("j-kkkkkkkk", red.run, "red", line, undefined, at, limit).outcome!;
       };
-      look(SAT_7AM, "3 tests failed The check didn't run: Claude is at its limit until 3 pm.", { plan: "claude", until: "3 pm", connected: false });
+      look(SAT_7AM, "3 tests failed The look into it didn't start: Claude is at its limit until 3 pm.", { plan: "claude", until: "3 pm", connected: false });
       expect(schedules.failing(SAT_7AM)[0]!.need.links).toEqual([{ label: "Plans", url: `https://agent.example${PLANS_PATH}` }]);
       expect(schedules.failing(SAT_7AM)[0]!.need.options?.map((option) => option.label)).toEqual(["Fix it", "Leave it"]);
     } finally {
@@ -779,7 +779,7 @@ describe("JobsStore", () => {
       expect(store.look("j-kkkkkkkk", { run: red.run, state: "look", usage: 10 }, at(hours))?.go).toBe(true);
       return { finished: finished.outcome!.fresh, reported: store.report("j-kkkkkkkk", red.run, "red", line, undefined, at(hours), limit).outcome!.fresh };
     };
-    const LIMITED = "3 tests failed The check didn't run: Claude is at its limit until 3 pm.";
+    const LIMITED = "3 tests failed The look into it didn't start: Claude is at its limit until 3 pm.";
     const CONNECTED = { plan: "claude", until: "3 pm", connected: true } as const;
     expect(look(0, LIMITED, CONNECTED).finished).toHaveLength(1);
     expect(cardOf("j-kkkkkkkk").need.options?.map((option) => option.label)).toEqual(["Use ChatGPT", "Fix it", "Wait for Claude"]);

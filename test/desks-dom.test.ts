@@ -689,7 +689,7 @@ describe("the work counts", () => {
   it("Desks' N at work, the desks' N working and Coming's In progress all count the same live chats", async () => {
     const { workingCount } = await import("../web/src/state.js");
     const { shownComing } = await import("../web/src/views/board.js");
-    const { comingFilterBar, comingRows } = await import("../web/src/views/coming-filter.js");
+    const { comingRows, filterComing } = await import("../web/src/views/coming-filter.js");
     const at = new Date().toISOString();
     const coming = [
       { title: "Sidebar redesign", stage: "building", chat: "chat-a", updatedAt: at },
@@ -702,8 +702,7 @@ describe("the work counts", () => {
     const board = { coming, chats: [], shipped: [], needs: [] } as unknown as Parameters<typeof shownComing>[0];
     const inProgress = () => {
       const rows = shownComing(board);
-      const bar = comingFilterBar(rows, () => {}, comingRows(rows).held);
-      return Number(bar.querySelector('[data-filter="in-progress"] .cfilter-n')?.textContent);
+      return filterComing(rows, "in-progress", comingRows(rows).held).length;
     };
     const working = (el: HTMLElement) =>
       [...el.querySelectorAll(".desk-count:not(.is-asking)")].reduce((sum, pill) => sum + Number(/^(\d+) building$/.exec(pill.textContent ?? "")?.[1]), 0);

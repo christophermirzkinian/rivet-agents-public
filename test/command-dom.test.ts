@@ -1941,15 +1941,14 @@ describe("worker sheet", () => {
       app.workers = { at: new Date().toISOString(), workers: [] };
       openChatSheet("rivet-main", worker.repo, "card-chat", "feed");
       const text = document.querySelector<HTMLTextAreaElement>(".cmd-text")!;
-      const mic = document.querySelector(".dictate-mic");
-      expect(mic).not.toBeNull();
+      // No mic of its own, even where the browser can recognise speech.
+      expect(document.querySelector(".dictate-mic")).toBeNull();
       text.value = "keep my draft";
       text.focus();
       text.setSelectionRange(2, 6);
       app.workers = { ...app.workers, workers: [{ ...worker, name: "Rivet", chat: "rivet-main", rivet: true }] };
       changed();
       expect(document.querySelector(".cmd-text")).toBe(text);
-      expect(document.querySelector(".dictate-mic")).toBe(mic);
       expect(document.activeElement).toBe(text);
       expect(text.value).toBe("keep my draft");
       expect([text.selectionStart, text.selectionEnd]).toEqual([2, 6]);

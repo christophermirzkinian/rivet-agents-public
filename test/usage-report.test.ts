@@ -27,15 +27,15 @@ describe("the What you used report", () => {
     const events = [
       tap("2026-11-20T01:00:00.000Z", "cards.minimise", "cards", "desktop"),
       ...Array.from({ length: 5 }, (_, i) => tap(at("2026-11-21T01:00:00.000Z", i * DAY), "cards.answer.choice", "decide")),
-      tap("2026-11-25T01:00:00.000Z", "dictation.mic", "chat"),
+      tap("2026-11-25T01:00:00.000Z", "chat.compose.mic", "chat"),
     ];
     const read = report(events, "2026-11-28T00:00:00.000Z");
     expect(read).toMatchObject({ device: "phone", since: "2026-10-28", recorded: 31, days: 30, taps: 6, daysUsed: 5 });
     expect(read.often).toEqual([{ id: "cards.answer.choice", label: "Answer a card", where: "Cards", count: 5, last: "2026-11-25" }]);
-    expect(read.rarely).toEqual([{ id: "dictation.mic", label: "Dictation mic", where: "Anywhere", count: 1, last: "2026-11-25" }]);
+    expect(read.rarely).toEqual([{ id: "chat.compose.mic", label: "Speak a message", where: "Chat", count: 1, last: "2026-11-25" }]);
     const never = ids(read.never);
     // Used on the computer only still counts as used; a meta id, a card outcome and a signed-out id are never listed.
-    for (const used of ["cards.minimise", "cards.answer.choice", "dictation.mic", "unknown", "unnamed", "gate.signin", "card.decision.choice"]) expect(never).not.toContain(used);
+    for (const used of ["cards.minimise", "cards.answer.choice", "chat.compose.mic", "unknown", "unnamed", "gate.signin", "card.decision.choice"]) expect(never).not.toContain(used);
     expect(never).toContain("toast.undo");
     expect(never).toContain("worker");
     expect(read.never!.every((row) => row.count === 0 && LISTED_IDS.some((entry) => entry.id === row.id))).toBe(true);
@@ -323,9 +323,9 @@ describe("Retire? cards", () => {
     expect(asks.ask("toast.undo", "retire", "phone")).toMatchObject({ status: 409 });
     // Only a listed id, only one never used, and Rework only on its numbers.
     expect(asks.ask("unknown", "retire", "phone")).toMatchObject({ status: 400 });
-    store.addUsage({ device: "desktop", events: [[0, "tap", "dictation.mic", "chat", 0]] }, now);
-    expect(asks.ask("dictation.mic", "retire", "phone")).toMatchObject({ status: 409 });
-    expect(asks.ask("dictation.mic", "rework", "desktop")).toMatchObject({ status: 409 });
+    store.addUsage({ device: "desktop", events: [[0, "tap", "chat.compose.mic", "chat", 0]] }, now);
+    expect(asks.ask("chat.compose.mic", "retire", "phone")).toMatchObject({ status: 409 });
+    expect(asks.ask("chat.compose.mic", "rework", "desktop")).toMatchObject({ status: 409 });
     expect(cards).toHaveLength(2);
   });
 

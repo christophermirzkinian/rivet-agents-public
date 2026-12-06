@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -80,6 +81,35 @@ test("all full: it waits, saying when the first room comes back, or null when no
   assert.deepEqual(pickAccount(rows, { ...KNOBS, takePart: ["a", "b"] }), { wait: { until: iso(NOW + 30 * H) } });
   assert.deepEqual(pickAccount([row("a", 90, 50, { weekly: { percent: 90, resetsAt: null } })], KNOBS), { wait: { until: null } });
   assert.deepEqual(pickAccount([], KNOBS), { wait: { until: null } });
+});
+
+test("writeAutopilot replaces a link planted at the settings file, never writing through it", () => {
+  const good = { on: true, switchAt: 85, nearestReset: true, accounts: [] };
+  for (const kind of ["hard", "symbolic"]) {
+    const f = file();
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    const stop = path.join(path.dirname(f), "STOP");
+    fs.writeFileSync(stop, "alarm\n");
+    if (kind === "hard") fs.linkSync(stop, f);
+    else fs.symlinkSync(stop, f);
+    writeAutopilot(good, { file: f, now: NOW });
+    assert.equal(fs.readFileSync(stop, "utf8"), "alarm\n", `${kind} link: the linked file is untouched`);
+    assert.ok(fs.lstatSync(f).isFile(), `${kind} link: the settings file is a plain file of its own`);
+    assert.deepEqual(readAutopilot({ file: f, now: NOW }), { ...good, wake: false });
+  }
+});
+
+test("readAutopilot reads off, without blocking, for a link or a FIFO at the settings file", () => {
+  const good = { on: true, switchAt: 85, nearestReset: true, accounts: [] };
+  const real = file();
+  writeAutopilot(good, { file: real, now: NOW });
+  const link = path.join(path.dirname(real), "link.json");
+  fs.symlinkSync(real, link);
+  assert.deepEqual(readAutopilot({ file: link, now: NOW }), { on: false }, "a symlink, even to a good file");
+  const fifo = path.join(path.dirname(real), "fifo.json");
+  execFileSync("mkfifo", [fifo]);
+  assert.deepEqual(readAutopilot({ file: fifo, now: NOW }), { on: false }, "a FIFO with no writer");
+  assert.deepEqual(readAutopilot({ file: path.dirname(real), now: NOW }), { on: false }, "a folder");
 });
 
 test("readAutopilot is on only for a fresh, well-formed file that says on", () => {

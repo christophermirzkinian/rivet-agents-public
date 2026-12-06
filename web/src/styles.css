@@ -2187,9 +2187,7 @@ a {
   gap: 6px;
 }
 
-/* Every box withMic wraps keeps its text clear of the mic in its corner. */
-.dictate > textarea.sheet-text,
-.dictate > textarea.cmd-text,
+/* The desk note keeps its text clear of the mic in its corner (the card reply's box: feed.css). */
 .dictate > textarea.desk-note {
   padding-right: calc(var(--tap) + 14px);
 }
@@ -2672,6 +2670,7 @@ html:has(> #rivet-cap) :is(.sheet-backdrop, .scene-sheet-backdrop) {
 /* A box locked by planLocks (plan-lock.ts) or the worker sheet: each part as dim as the next. */
 .plan-locked:disabled,
 .dictate > :is(textarea, .dictate-mic):disabled,
+.cmd-send > .cmd-text:disabled,
 :is(.say-row, .desk-compose) > .attach-btn:disabled {
   opacity: 0.4;
 }

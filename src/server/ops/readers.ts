@@ -7,7 +7,7 @@ import { scheduleOwnedItem } from "../../shared/ops-owned.js";
 import { failedPassTimes, limitUnread, MAC_STALE_MS, type ClaudeUsageSnapshot, type FailedReads, type FlySnapshot, type GithubSnapshot, type GithubSource, type OpsResponse } from "../../shared/ops.js";
 import { AHEAD_MS, DEFAULT_READER_FIX_CAP, minutesWords, readerBehaviourId, readerKey, READERS, READERS_FIX_ID, type ReaderSpec } from "../../shared/readers.js";
 import type { Schedule, SchedulesResponse } from "../../shared/schedules.js";
-import { ALL_BEHAVIOURS, BehavioursStore, OWNER } from "../behaviours.js";
+import { ALL_BEHAVIOURS, BehavioursStore, OWNER, type StoredBehaviour } from "../behaviours.js";
 import { onHostedMachine } from "../hosted-name.js";
 import type { SchedulesStore } from "../schedules.js";
 import type { RedItem } from "./pickup.js";
@@ -204,10 +204,21 @@ export function readerSchedules(verdicts: readonly ReaderVerdict[], now: Date): 
   }));
 }
 
+/**
+ * What one tick has already read, for an owner's reader that judges its own job (one whose ok runs say nothing of
+ * whether it did its work). `macRead` is false while the Mac's schedules are stale or unread.
+ */
+export interface PrivateReadContext {
+  schedule(id: string): { item: Schedule | undefined; failing: boolean };
+  macRead: boolean;
+  /** The owner's stored row; null where this build has no such row. */
+  behaviour(id: string): StoredBehaviour | null;
+}
+
 /** What the owner's version adds: its own readers, and their readings from what only it keeps. */
 interface PrivateReaders {
   PRIVATE_READERS: readonly ReaderSpec[];
-  openPrivateReadings(dataDir: string): { read(opsStore: OpsStore, now: Date): Record<string, ReaderReading | null>; close(): void };
+  openPrivateReadings(dataDir: string): { read(opsStore: OpsStore, now: Date, context: PrivateReadContext): Record<string, ReaderReading | null>; close(): void };
 }
 
 // The public export leaves the owner's readers out, so the file is read only when present and never imported by name.
@@ -248,7 +259,15 @@ export function createReaders(deps: { dataDir: string; opsStore: OpsStore; sched
     const macRead = !schedules.stale && schedules.sources.some((source) => source.source === "mac" && source.ok);
     const failing = new Set(deps.schedules.failing(now).map((one) => one.scheduleId));
     const fresh = (spec: ReaderSpec) => settings.get(spec.id)!.fresh * 60_000;
-    const extra = hosted ? {} : (owners?.read(deps.opsStore, now) ?? {});
+    const context: PrivateReadContext = {
+      schedule: (id) => ({ item: schedules.items.find((one) => one.id === id), failing: failing.has(id) }),
+      macRead,
+      behaviour: (id) => {
+        const row = ALL_BEHAVIOURS.find((one) => one.id === id);
+        return row ? behaviours.get(OWNER, row) : null;
+      },
+    };
+    const extra = hosted ? {} : (owners?.read(deps.opsStore, now, context) ?? {});
     const reading = (spec: ReaderSpec): ReaderReading | null => {
       switch (spec.id) {
         case "github":
@@ -260,6 +279,7 @@ export function createReaders(deps: { dataDir: string; opsStore: OpsStore; sched
         case "usage":
           return usageReading(deps.opsStore.get("claude"), now);
       }
+      if (Object.hasOwn(extra, spec.id)) return extra[spec.id] ?? null;
       if (spec.kind === "haiku") {
         if (!macRead) return null;
         const id = spec.schedule!;

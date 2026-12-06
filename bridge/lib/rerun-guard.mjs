@@ -97,9 +97,16 @@ function readRecord(file) {
 /** Written only under the record's lock (underLock). @param {RerunRecord[]} jobs @param {string} file */
 function writeRecord(jobs, file) {
   mkdirSync(dirname(file), { recursive: true });
+  // A new temp ("wx": a file or link already at the name fails rather than being written through), then renamed over
+  // the record, so a link planted at the record is replaced.
   const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify({ jobs }, null, 2)}\n`);
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, `${JSON.stringify({ jobs }, null, 2)}\n`, { flag: "wx" });
+    renameSync(tmp, file);
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code !== "EEXIST") rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 const LOCK_WAIT_MS = 5_000;

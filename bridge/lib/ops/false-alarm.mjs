@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { defaultRepo } from "../../../src/shared/repos.ts";
@@ -17,6 +17,7 @@ import {
   stopSwitch,
   writeRerunRecord,
 } from "../rerun-guard.mjs";
+import { writeFileAtomic } from "../write-file-atomic.mjs";
 
 export { jobVerdict, NEVER_RETRY_RE, neverRetry };
 
@@ -129,8 +130,7 @@ export function createFalseAlarmRetry(deps) {
       .sort(([, a], [, b]) => a.at.localeCompare(b.at))
       .slice(-KEEP_MAX);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(`${file}.tmp`, `${JSON.stringify({ runs: Object.fromEntries(kept) }, null, 2)}\n`);
-    renameSync(`${file}.tmp`, file);
+    writeFileAtomic(file, `${JSON.stringify({ runs: Object.fromEntries(kept) }, null, 2)}\n`);
   }
 
   /** @param {Record<string, unknown> & { decision: string, reason: string }} entry @param {number} now */

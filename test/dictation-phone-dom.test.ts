@@ -46,7 +46,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0)).then(() =>
 function mount(): { area: HTMLTextAreaElement; mic: HTMLButtonElement } {
   const area = document.createElement("textarea");
   area.setAttribute("aria-label", "Say");
-  document.body.append(dictation.withMic(area));
+  document.body.append(dictation.withMic(area, "cards.say.mic"));
   return { area, mic: area.parentElement!.querySelector<HTMLButtonElement>(".dictate-mic")! };
 }
 

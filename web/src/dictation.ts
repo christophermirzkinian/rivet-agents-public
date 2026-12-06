@@ -299,8 +299,8 @@ function phoneFailed(): void {
  * The field with a mic button beside it, or the field alone where the browser cannot
  * recognise speech (the keyboard's own dictation still works there). Nothing is sent.
  */
-/** `use` is the mic's What you used id. */
-export function withMic(field: Field, use = "dictation.mic"): HTMLElement {
+/** `use` is the mic's What you used id, always the box's own: there is no shared mic id. */
+export function withMic(field: Field, use: string): HTMLElement {
   const label = field.getAttribute("aria-label") ?? "text";
   const status = h("p", { class: "dictate-status", attrs: { role: "status" } });
   status.hidden = true;

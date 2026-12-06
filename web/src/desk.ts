@@ -21,7 +21,7 @@ export function typing(target: EventTarget | null): boolean {
 
 /**
  * True when Enter or Space would press the focused control itself, so a card shortcut on those keys must leave it
- * alone: Enter on a focused Cancel cancels. Every control (a tab, a Coming filter or row, the sort, a chat) does its
+ * alone: Enter on a focused Cancel cancels. Every control (a tab, a Coming row, a chat) does its
  * own thing and never answers the open card.
  */
 export function pressesControl(target: EventTarget | null): boolean {

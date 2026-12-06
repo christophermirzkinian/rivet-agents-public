@@ -8,6 +8,7 @@ import { LAUNCHCTL_BIN } from "./ops/mac.mjs";
 import { shapeText } from "./redact-cut.mjs";
 import { localZone, nextCron, parseCron } from "./schedules/words.mjs";
 import { readModelPick } from "./model-pick.mjs";
+import { writeFileAtomic } from "./write-file-atomic.mjs";
 
 // Ops › Scheduled on the Mac: each of the owner's jobs is one LaunchAgent, labelled dev.rivet-agents.job-<job id>, whose
 // only command is scripts/job-run.mjs <job id> --launchd. The server holds the job; this file only writes, switches,
@@ -466,8 +467,7 @@ export async function runJobAction(deps, action, actionId) {
         if (!(await unloaded(deps, agent))) throw new Error("its old schedule would not unload");
         fs.mkdirSync(path.dirname(agent.plist), { recursive: true });
         fs.mkdirSync(deps.logsDir ?? LOGS_DIR, { recursive: true });
-        fs.writeFileSync(`${agent.plist}.tmp`, text, { mode: 0o644 });
-        fs.renameSync(`${agent.plist}.tmp`, agent.plist);
+        writeFileAtomic(agent.plist, text, { mode: 0o644 });
         await agent.run(["enable", agent.target]);
         await agent.run(["bootstrap", agent.domain, agent.plist]);
         return { status: "succeeded", reason: there ? "It was set on the Mac already, and is set again and on." : "Set on the Mac." };

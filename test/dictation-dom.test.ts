@@ -45,7 +45,7 @@ function field(value = "", label = "Comment"): HTMLTextAreaElement {
 }
 
 function mount(area: HTMLTextAreaElement): HTMLButtonElement {
-  document.body.append(withMic(area));
+  document.body.append(withMic(area, "cards.say.mic"));
   return area.parentElement!.querySelector<HTMLButtonElement>(".dictate-mic")!;
 }
 
@@ -69,7 +69,7 @@ describe("voice typing", () => {
   it("has no mic where the browser can neither record nor recognise speech", () => {
     vi.unstubAllGlobals();
     const area = field();
-    expect(withMic(area)).toBe(area);
+    expect(withMic(area, "cards.say.mic")).toBe(area);
     document.body.append(area);
     expect(document.querySelector(".dictate-mic")).toBeNull();
   });
