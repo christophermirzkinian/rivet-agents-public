@@ -92,18 +92,29 @@ const dotted = (path: string, separator: string): boolean => path.split(separato
 const inside = (root: string, file: string): boolean => file.startsWith(root + sep) && !dotted(file.slice(root.length), sep);
 
 /**
- * Where the open file is now, when that is inside the root. O_NOFOLLOW guards only the last part of the path: a folder
- * above it swapped for a link between the realpath and the open leads the open out of the root.
+ * How the real path is opened. macOS's O_NOFOLLOW_ANY (sys/fcntl.h, macOS 11+; Node has no name for it) refuses a link in
+ * any part of the path, and a real path has none, so a folder swapped for a link out of the root fails the open itself.
+ * O_NOFOLLOW guards only the last part; macOS refuses the two together.
+ */
+const O_NOFOLLOW_ANY = 0x20000000;
+const NO_LINKS = process.platform === "darwin" ? O_NOFOLLOW_ANY : constants.O_NOFOLLOW;
+
+/**
+ * Where the open file is now, when that is inside the root. Past macOS, O_NOFOLLOW guards only the last part of the
+ * path: a folder above it swapped for a link between the realpath and the open leads the open out of the root.
  */
 async function openedAt(root: string, file: string, handle: FileHandle, own: Stats): Promise<string | null> {
   const named = await readlink(`/proc/self/fd/${handle.fd}`).catch(() => null);
-  if (named !== null) return inside(root, named) ? named : null;
-  // Best effort with no /proc (macOS): the path, resolved again, has to lead inside the root to this same file. lstat,
-  // not stat: a last part swapped for a link to the opened file after the realpath is a link, never that file.
+  // " (deleted)": the name the file was opened by is gone. A hard link to a file outside the root, taken away between
+  // the open and the link count, leaves the outside name as its one name.
+  if (named !== null) return !named.endsWith(" (deleted)") && inside(root, named) ? named : null;
+  // With no /proc (macOS, past the open's own refusal): the path, resolved again, has to lead inside the root to this
+  // same file, still with one name (a hard link taken away and put back is two). lstat, not stat: a last part swapped
+  // for a link to the opened file after the realpath is a link, never that file.
   const again = await realpath(file).catch(() => null);
   if (!again || !inside(root, again)) return null;
   const found = await lstat(again).catch(() => null);
-  return found && found.dev === own.dev && found.ino === own.ino ? again : null;
+  return found && found.dev === own.dev && found.ino === own.ino && found.nlink === 1 ? again : null;
 }
 
 /**
@@ -115,10 +126,12 @@ async function fileAt(root: string, relative: string): Promise<Opened | "refused
   if (!real) return null;
   if (!inside(root, real)) return "refused";
   // O_NONBLOCK: a FIFO swapped in would otherwise hold the open until something writes to it.
-  const handle = await open(real, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
+  const handle = await open(real, constants.O_RDONLY | NO_LINKS | constants.O_NONBLOCK).catch(() => null);
   if (!handle) return null;
   const own = await handle.stat().catch(() => null);
-  const file = own?.isFile() ? await openedAt(root, real, handle, own) : undefined;
+  // A hard link inside the root to a file outside it is that file under a second name, and no path check can tell, so
+  // a file with more than one name is refused. The build writes each file once (vite), so none of its own has two.
+  const file = !own?.isFile() ? undefined : own.nlink > 1 ? null : await openedAt(root, real, handle, own);
   if (own && file) return { file, handle, own };
   await handle.close();
   return file === null ? "refused" : null;

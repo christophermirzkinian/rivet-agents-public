@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-// An unmatched brace makes the browser drop the rules after it without a word (ops.css, 2026-10-24).
+// An unmatched brace makes the browser drop the rules after it without a word (it happened to ops.css once).
 const VIEWS = join(import.meta.dirname, "../web/src/views");
 
 describe("The views' stylesheets", () => {

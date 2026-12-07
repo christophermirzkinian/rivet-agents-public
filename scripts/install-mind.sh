@@ -12,6 +12,9 @@
 #
 # The plist is generated because it must carry absolute paths and a usable PATH: launchd agents start from a near-empty
 # environment, so the PATH in effect at install time (node, git) is baked in.
+#
+# ProcessType is Standard, as install-regions.sh: at Background launchd throttles the job's disk I/O, and the export's
+# git fetch, ls-tree and show each run under a 120 s limit a throttled git can outrun on a loaded Mac.
 set -euo pipefail
 
 LABEL="dev.rivet-agents.mind"
@@ -118,7 +121,7 @@ ${SETTINGS}    <key>LANG</key>
   <key>StandardErrorPath</key>
   <string>$(xml_escape "$LOG")</string>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
 </dict>
 </plist>
 PLIST_EOF

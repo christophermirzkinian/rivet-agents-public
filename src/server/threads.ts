@@ -338,14 +338,49 @@ export interface LinkedThread {
  */
 export function cardOwner(threads: readonly LinkedThread[]): (item: CardItem) => { thread: string; strength: number } | null {
   const linked = threads.map((thread) => ({ thread, match: cardMatch(thread.links) }));
-  return (item) => {
+  // Every strength but 1 needs an exact key (its card, an ask, a PR, a chat, a PR its messages name), so those threads
+  // are found by key; only a card no key gives 2 or more scans them all for a chat named in words. Each item is worked out once per call.
+  const byKey = new Map<string, number[]>();
+  const add = (key: string, at: number) => {
+    const list = byKey.get(key);
+    if (!list) byKey.set(key, [at]);
+    else if (list.at(-1) !== at) list.push(at);
+  };
+  for (const [at, { thread }] of linked.entries()) {
+    const { links } = thread;
+    for (const id of links.ids) add(`i\n${id}`, at);
+    for (const ask of links.asks ?? []) add(`a\n${ask}`, at);
+    for (const pr of links.prs) add(`p\n${prKey(pr.repo, pr.number)}`, at);
+    for (const chat of links.chats) add(`c\n${chatKey(chat.repo, chat.chat)}`, at);
+    for (const ref of links.said?.refs ?? []) add(`r\n${ref.number}`, at);
+  }
+  const pick = (item: CardItem, ats: Iterable<number>) => {
     let owner: LinkedThread | undefined;
     let best = 0;
-    for (const { thread, match } of linked) {
+    for (const at of ats) {
+      const { thread, match } = linked[at]!;
       const strength = match(item);
       if (strength > best || (strength > 0 && strength === best && thread.lastAt > owner!.lastAt)) [owner, best] = [thread, strength];
     }
     return owner ? { thread: owner.id, strength: best } : null;
+  };
+  const known = new Map<string, { thread: string; strength: number } | null>();
+  return (item) => {
+    const key = JSON.stringify([item.id ?? null, item.askId ?? null, item.repo ?? null, item.pr ?? null, item.chat ?? null]);
+    if (known.has(key)) return known.get(key)!;
+    const repo = item.repo ?? NO_REPO;
+    const keys = [
+      ...(item.id !== undefined ? [`i\n${item.id}`] : []),
+      ...(item.askId !== undefined ? [`a\n${item.askId}`] : []),
+      ...(item.pr !== undefined ? [`p\n${prKey(repo, item.pr)}`, `r\n${item.pr}`] : []),
+      ...(item.chat !== undefined ? [`c\n${chatKey(repo, item.chat)}`] : []),
+    ];
+    const ats = [...new Set(keys.flatMap((one) => byKey.get(one) ?? []))].sort((a, b) => a - b);
+    let found = pick(item, ats);
+    // A thread no key found gives 1 at most, so it can only matter when the keyed ones give less than 2.
+    if ((found?.strength ?? 0) < 2 && item.chat !== undefined) found = pick(item, linked.keys());
+    known.set(key, found);
+    return found;
   };
 }
 
@@ -360,15 +395,26 @@ export function cardThreads(
 ): CardThread[] {
   const byId = new Map(threads.map((thread) => [thread.summary.id, thread]));
   const ownerOf = cardOwner(threads.map((thread) => ({ id: thread.summary.id, lastAt: thread.summary.lastAt, links: thread.links })));
+  // A thread's answers that belong to it are read once, however many of its cards are open.
+  const answeredIn = new Map<string, Set<string>>();
+  const answeredOf = (owner: (typeof threads)[number]) => {
+    let answered = answeredIn.get(owner.summary.id);
+    if (!answered) {
+      answered = new Set(
+        repliesFor(owner.links)
+          .filter((reply) => ownerOf({ ...reply.item, id: reply.itemId })?.thread === owner.summary.id)
+          .map((reply) => `${reply.itemId}\n${reply.rev}`),
+      );
+      answeredIn.set(owner.summary.id, answered);
+    }
+    return answered;
+  };
   return cards.flatMap((card) => {
     const owner = byId.get(ownerOf(card)?.thread ?? "");
     if (!owner) return [];
-    const answered = new Set(
-      repliesFor(owner.links)
-        .filter((reply) => !(reply.itemId === card.id && reply.rev === card.rev) && ownerOf({ ...reply.item, id: reply.itemId })?.thread === owner.summary.id)
-        .map((reply) => `${reply.itemId}\n${reply.rev}`),
-    );
-    return [{ card: card.id, thread: owner.summary.id, title: owner.summary.title, ...(owner.summary.titleTyped ? { titleTyped: true as const } : {}), round: answered.size + 1 }];
+    const answered = answeredOf(owner);
+    const round = answered.size - (answered.has(`${card.id}\n${card.rev}`) ? 1 : 0) + 1;
+    return [{ card: card.id, thread: owner.summary.id, title: owner.summary.title, ...(owner.summary.titleTyped ? { titleTyped: true as const } : {}), round }];
   });
 }
 

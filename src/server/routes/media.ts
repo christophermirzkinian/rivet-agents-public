@@ -33,13 +33,7 @@ export function registerMedia(router: Router, commands: CommandStore): void {
         return item;
       }
       if (row.ref.startsWith(EARLIER_REF)) return item;
-      const reply = store.cardAnswer(row.ref, row.title ?? "", row.at);
       item.card = { id: row.ref, onBoard: onBoard.has(row.ref) };
-      if (reply?.item.ask) item.card.ask = reply.item.ask;
-      if (reply) {
-        const { decision, choice, text, at } = reply;
-        item.card.answer = { decision, at, ...(choice !== undefined ? { choice } : {}), ...(text !== undefined ? { text } : {}) };
-      }
       return item;
     });
     const last = page.at(-1);

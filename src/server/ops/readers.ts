@@ -95,7 +95,7 @@ const FLY_AUTH = "flyctl failed for every app (auth?)";
 
 /**
  * A pass with failed apps is as old as the oldest of the pass's own time and their last good reads on the server
- * (`read`, flyRead), which a bridge restart does not reset. One flyctl error on the first pass after a bridge restart (2 Dec 2026) so reads as
+ * (`read`, flyRead), which a bridge restart does not reset. One flyctl error on the first pass after a bridge restart so reads as
  * minutes old, not "never ran" (the bridge's own `source.at` is null while one has nothing kept), and an app that keeps
  * failing still goes stale however often the bridge restarts. An app with no server read yet (a snapshot stored before
  * flyRead was) falls back to the snapshot's own times.

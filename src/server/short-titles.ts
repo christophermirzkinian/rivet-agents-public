@@ -7,7 +7,7 @@ import { askIdOfChat } from "../shared/ask-stages.js";
 import type { Ask } from "../shared/asks.js";
 import { NO_REPO } from "../shared/repos.js";
 import { MAX_SHORT_SOURCE, shownTitle, type PendingShortTitle } from "../shared/short-titles.js";
-import { repoTitleProject, type Workshop } from "../shared/workshops.js";
+import { boxPinRows, chatPin, pickPin, repoTitleProject, type Workshop } from "../shared/workshops.js";
 
 // See store.ts: node:sqlite goes through createRequire under vitest.
 const nodeRequire = createRequire(import.meta.url);
@@ -45,14 +45,14 @@ export function shortHash(text: string): string {
  */
 export function askProject(ask: Pick<Ask, "id" | "repo" | "chat">, pins: ReadonlyMap<string, Workshop>): string | undefined {
   const repo = ask.repo ?? NO_REPO;
-  // A pin is kept under the repo of the chat's worktree, which is often not the repo its PRs land in.
-  const chats = [...pins].map(([key, place]) => ({ repo: key.slice(0, key.indexOf("\n")), chat: key.slice(key.indexOf("\n") + 1), place }));
-  const pick = (matches: (pin: (typeof chats)[number]) => boolean) => {
-    const hits = chats.filter(matches);
-    return (hits.find((pin) => pin.repo === repo) ?? hits.find((pin) => pin.repo === NO_REPO) ?? hits[0])?.place;
-  };
-  const own = ask.chat === undefined ? undefined : pick((pin) => pin.chat === ask.chat);
-  return repoTitleProject(repo, own ?? pick((pin) => askIdOfChat({ chat: pin.chat }) === ask.id));
+  return repoTitleProject(repo, askPin(ask, pins));
+}
+
+/** The box an ask's chat is pinned to, or a chat numbering it (a1061-signin-switchon): by the owner's drag or a Move. */
+export function askPin(ask: Pick<Ask, "id" | "repo" | "chat">, pins: ReadonlyMap<string, Workshop>): Workshop | undefined {
+  const repo = ask.repo ?? NO_REPO;
+  const rows = boxPinRows(pins);
+  return chatPin(rows, ask.chat, repo) ?? pickPin(rows.filter((pin) => askIdOfChat({ chat: pin.chat }) === ask.id), repo);
 }
 
 export class ShortTitles {

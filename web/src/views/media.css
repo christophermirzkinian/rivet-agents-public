@@ -151,20 +151,3 @@
   min-height: var(--tap);
   font-size: var(--fs-xl);
 }
-
-.media-tab-ask,
-.media-tab-answer,
-.media-tab-answered {
-  margin: 0 0 12px;
-  font-size: var(--fs-xl);
-  white-space: pre-line;
-  overflow-wrap: anywhere;
-}
-
-.media-tab-answer {
-  font-weight: 800;
-}
-
-.media-tab-answered {
-  color: var(--muted);
-}

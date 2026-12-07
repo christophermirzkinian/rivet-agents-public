@@ -227,16 +227,39 @@ export function buildGraph({ memory, notes, decisions, now = Date.now() } = {}) 
   return fit({ built: now, loaded: [...loaded], nodes, links: [...links.values()] });
 }
 
+// The server redacts every node afresh after a restart, so the first map after one can take well over a minute.
+const SEND_TIMEOUT_MS = 150_000;
+// A restart answers 502-504 or drops the connection for a few seconds; the map is sent once more after this.
+const SEND_RETRY_MS = 20_000;
+const RESTARTING = new Set([502, 503, 504]);
+
 /** @param {string} origin @param {string} token @param {string} body */
 async function sendToRivet(origin, token, body) {
-  const res = await fetch(`${origin}/api/bridge/mind`, {
-    method: "PUT",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body,
-    redirect: "error",
-    signal: AbortSignal.timeout(60_000),
-  });
-  if (!res.ok) throw new Error(`rivet answered ${res.status}`);
+  for (let attempt = 1; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(`${origin}/api/bridge/mind`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      });
+    } catch (error) {
+      // A dropped connection is fetch's TypeError; a timed-out send is not sent again (the server is still reading it).
+      if (attempt === 1 && error instanceof TypeError) {
+        await new Promise((resolve) => setTimeout(resolve, SEND_RETRY_MS));
+        continue;
+      }
+      throw error;
+    }
+    if (attempt === 1 && RESTARTING.has(res.status)) {
+      await new Promise((resolve) => setTimeout(resolve, SEND_RETRY_MS));
+      continue;
+    }
+    if (!res.ok) throw new Error(`rivet answered ${res.status}`);
+    return;
+  }
 }
 
 /** @param {string[]} argv */

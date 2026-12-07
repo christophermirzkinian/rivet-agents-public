@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { takeUnits } from "../bridge/lib/text-units.mjs";
 import { formatLog, makeExec, resolveBin } from "../bridge/lib/config.mjs";
+import { makeGh } from "../bridge/lib/gh-login.mjs";
 import { NO_RUN } from "../bridge/lib/scheduled-run.mjs";
 import { zoneDay } from "../bridge/lib/spend.mjs";
 import { defaultRepo } from "../src/shared/repos.ts";
@@ -500,7 +501,10 @@ async function pass(repo, memoryDir, dryRun, log) {
   const exec = makeExec();
   const ghBin = resolveBin("gh");
   const gitBin = resolveBin("git");
-  const clone = await readerClone(repo, (args) => exec(ghBin, args, { timeout: 600_000 }));
+  // gh's login is read once, with retries, and only when the clone is still to be made (gh-login.mjs): a slow
+  // keychain cannot send the clone logged out, and with no login the run ends as a skip the next run retries.
+  const ghExec = makeGh(exec, ghBin, { log });
+  const clone = await readerClone(repo, (args) => ghExec(args, { timeout: 600_000 }));
   const result = await memoryPass({
     git: async (args, timeoutMs = 180_000) => (await exec(gitBin, ["-C", clone, ...args], { timeout: timeoutMs, maxBuffer: 256 * 1024 * 1024 })).stdout,
     blobs: readBlobs(gitBin, clone),

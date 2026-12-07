@@ -354,7 +354,9 @@ export function createUsageAsks(deps: UsageAsksDeps): UsageAsks {
       const read = report("phone", now);
       const weekFrom = localAt(day, 0).toISOString();
       const made = deps.store.usageAsks(weekFrom).filter((ask) => ask.weekly && ask.at >= weekFrom).length;
-      const picks = (read.never ?? []).filter((row) => !row.asked).slice(0, Math.max(0, RETIRE_CARDS_A_WEEK - made));
+      // A setup id shows only on a break or during setup, so 30 days unused says little ("can't tell" on the page): the
+      // weekly cards never pick one. Its own Retire? on the page stays the owner's to tap.
+      const picks = (read.never ?? []).filter((row) => !row.asked && !LISTED_IDS.find((one) => one.id === row.id)?.setup).slice(0, Math.max(0, RETIRE_CARDS_A_WEEK - made));
       let sent = 0;
       let failed = false;
       for (const pick of picks) {

@@ -136,6 +136,13 @@ describe("the bridge's schedules snapshot", () => {
     expect(((await refused.json()) as { issues: { path: unknown[] }[] }).issues.map((issue) => issue.path)).toEqual([["items", 0, "what"]]);
   });
 
+  it("takes a Mac job's loaded-and-not-yet-run sighting as a time, and nothing else there", async () => {
+    const loaded = clock.now().toISOString();
+    expect(scheduleSchema.safeParse(item({ loaded })).success).toBe(true);
+    expect(scheduleSchema.safeParse(item({ loaded: "soon" })).success).toBe(false);
+    expect((await putSnapshot(snapshot(clock.now(), [item({ loaded })]))).status).toBe(200);
+  });
+
   it("needs a session to read, and goes stale after three minutes", async () => {
     expect((await fetch(`${server.base}/api/schedules`)).status).toBe(401);
     const empty = await getSchedules();

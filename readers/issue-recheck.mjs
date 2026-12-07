@@ -329,7 +329,8 @@ async function pass(repo, dryRun, log) {
   // With no login this run reads, asks and writes nothing, and ends as a skip.
   await ghExec.ready();
   const gitBin = resolveBin("git");
-  const clone = await readerClone(repo, (args) => exec(ghBin, args, { timeout: 600_000 }));
+  // Through the run's login (gh-login.mjs), so a slow keychain cannot send the first clone logged out.
+  const clone = await readerClone(repo, (args) => ghExec(args, { timeout: 600_000 }));
   const result = await recheckPass({
     gh: async (args) => (await ghExec(["-R", repo, ...args], { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 })).stdout,
     git: async (args) => (await exec(gitBin, ["-C", clone, ...args], { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 })).stdout,

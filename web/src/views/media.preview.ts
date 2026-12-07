@@ -45,12 +45,7 @@ const first: MediaItem[] = [
     at: ago(DAY + 30),
     source: "card",
     title: "Checkout: the new layout",
-    card: {
-      id: "checkout-layout",
-      onBoard: false,
-      ask: "The totals move to the gold frame from the summary screen. Do they read at a glance on your phone?",
-      answer: { decision: "choice", choice: "Ship it", text: "lovely, the gold reads at a glance", at: ago(DAY - 20) },
-    },
+    card: { id: "checkout-layout", onBoard: false },
   }),
   ...media([png], { at: ago(2 * DAY + 200), source: "card", title: "Settings: the account screen", card: { id: "account-screen", onBoard: false } }),
   ...media([{ type: "video/webm" }], { at: ago(3 * DAY + 90), source: "chat", title: "Updates", chat: { conversation: "updates", message: "u1" } }),
@@ -58,7 +53,7 @@ const first: MediaItem[] = [
     at: ago(4 * DAY + 400),
     source: "card",
     title: "Dashboard: a calmer chart animation across the whole screen",
-    card: { id: "dashboard-chart", onBoard: false, answer: { decision: "approve", at: ago(4 * DAY + 300) } },
+    card: { id: "dashboard-chart", onBoard: false },
   }),
 ];
 const second: MediaItem[] = [

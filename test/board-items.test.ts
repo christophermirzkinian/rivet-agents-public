@@ -73,7 +73,7 @@ describe("GET /api/board", () => {
     expect((await fetch(`${server.base}/api/board`, { headers: bearer(BRIDGE_TOKEN) })).status).toBe(401);
     const empty = await fetch(`${server.base}/api/board`, { headers: bearer(BOARD_TOKEN) });
     expect(empty.headers.get("etag")).toBe('"0"');
-    expect(await empty.json()).toEqual({ version: 0, updatedAt: null, board: null, minimised: [] });
+    expect(await empty.json()).toEqual({ version: 0, updatedAt: null, board: null, minimised: [], boxes: [] });
 
     await putBoard(server.base);
     const read = await fetch(`${server.base}/api/board`, { headers: bearer(BOARD_TOKEN) });

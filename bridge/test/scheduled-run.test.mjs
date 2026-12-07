@@ -106,17 +106,48 @@ test("the reset comes from a refused call's headers; an answer means none is kno
     calls.push(args);
     throw Object.assign(new Error("gh exit 1"), { stdout: head });
   };
-  assert.equal(await restReset({ exec, ghBin: "/bin/gh" }), 1791442589 * 1000);
+  const env = { GH_TOKEN: "given" };
+  assert.equal(await restReset({ exec, ghBin: "/bin/gh", env }), 1791442589 * 1000);
   assert.deepEqual(calls[0].slice(0, 2), ["api", "-i"]);
-  assert.equal(await restReset({ exec: async () => ({ stdout: "HTTP/2.0 200 OK\r\n\r\n3" }), ghBin: "/bin/gh" }), null);
-  assert.equal(await restReset({ exec: async () => { throw new Error("spawn failed"); }, ghBin: "/bin/gh" }), null);
+  assert.equal(await restReset({ exec: async () => ({ stdout: "HTTP/2.0 200 OK\r\n\r\n3" }), ghBin: "/bin/gh", env }), null);
+  assert.equal(await restReset({ exec: async () => { throw new Error("spawn failed"); }, ghBin: "/bin/gh", env }), null);
   // A reset past midnight says its day, as when.mjs says every time.
   assert.equal(resetWords(Date.UTC(2026, 9, 8, 13, 5, 0), NOW), "Fri 12:05am");
   delete process.env.RIVET_REPOS;
   const none = [];
-  assert.equal(await restReset({ exec: async (...args) => none.push(args), ghBin: "/bin/gh" }), null, "no repo set: nothing to ask");
+  assert.equal(await restReset({ exec: async (...args) => none.push(args), ghBin: "/bin/gh", env }), null, "no repo set: nothing to ask");
   assert.deepEqual(none, []);
   process.env.RIVET_REPOS = "example-org/example-repo";
+});
+
+test("the reset lookup reads gh's login once, after a slow keychain, and sends it; no login means no call", async () => {
+  const head = "HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Reset: 1791442589\r\n\r\n{}";
+  const slow = () => new ExecError("/bin/gh", { code: 1 }, "no oauth token found for github.com\n");
+  /** @type {{ args: string[], token?: string }[]} */
+  const calls = [];
+  let reads = 0;
+  const exec = async (/** @type {string} */ _bin, /** @type {string[]} */ args, /** @type {any} */ opts) => {
+    if (args[0] === "auth") {
+      reads += 1;
+      if (reads === 1) throw slow();
+      return { stdout: "the-login\n", stderr: "" };
+    }
+    calls.push({ args, token: opts?.env?.GH_TOKEN });
+    throw Object.assign(new Error("gh exit 1"), { stdout: head });
+  };
+  assert.equal(await restReset({ exec, ghBin: "/bin/gh", env: {}, pauseMs: 0 }), 1791442589 * 1000);
+  assert.equal(reads, 2);
+  assert.deepEqual(calls.map((c) => [c.args.slice(0, 2), c.token]), [[["api", "-i"], "the-login"]]);
+
+  /** @type {string[][]} */
+  const sent = [];
+  const unread = async (/** @type {string} */ _bin, /** @type {string[]} */ args) => {
+    if (args[0] === "auth") throw slow();
+    sent.push(args);
+    return { stdout: "", stderr: "" };
+  };
+  assert.equal(await restReset({ exec: unread, ghBin: "/bin/gh", env: {}, pauseMs: 0 }), null);
+  assert.deepEqual(sent, [], "no call goes out logged out");
 });
 
 test("a run that did nothing (its lock busy) keeps the streak, and a failed git fetch is GitHub's trouble too", async () => {

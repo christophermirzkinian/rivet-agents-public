@@ -207,7 +207,7 @@ describe("a bridge reader", () => {
       const snapshot = { ...fly(ms, apps), source: { failed, at: keptAt } };
       return { snapshot, read: flyRead(read, snapshot, iso(ms)) };
     };
-    // 2 Dec 2026: every app read, then the bridge restarted and its first pass got one flyctl exit 1 for the sandbox:
+    // Every app read, then the bridge restarted and its first pass got one flyctl exit 1 for the sandbox:
     // nothing kept for it, so the bridge's own `source.at` is null. Minutes old, never "never ran".
     const before = pass({}, -10 * MIN, ["rivet", "web-api", SANDBOX], [], null);
     const restarted = pass(before.read, -MIN, ["rivet", "web-api"], [SANDBOX], null);
@@ -560,7 +560,7 @@ describe("a reader that keeps going wrong", () => {
       await ops.putFly({ ...fly(ms, apps), source: { failed, at: null } });
       tick(ms);
     };
-    // The real 2 Dec pass: all read, the bridge restarts, the sandbox fails once with nothing kept.
+    // The restart pass: all read, the bridge restarts, the sandbox fails once with nothing kept.
     await put(0, ["rivet", SANDBOX], []);
     await put(10 * MIN, ["rivet"], [SANDBOX]);
     expect(sends.filter((sent) => sent.key === FLY)).toEqual([]);

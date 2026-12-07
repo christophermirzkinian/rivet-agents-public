@@ -105,7 +105,7 @@ describe("GET /api/media", () => {
     }
   });
 
-  it("gives an answered card your decision and its ask, and a card still up onBoard", async () => {
+  it("gives an answered card that has left the board onBoard false and no ask or answer, and a card still up onBoard", async () => {
     const { server, cookie } = await serve();
     const [a, clip, poster] = [png(4), mp4(5), png(6)];
     for (const [body, type] of [[a, "image/png"], [clip, "video/mp4"], [poster, "image/png"]] as const) await upload(server, body, type);
@@ -123,10 +123,11 @@ describe("GET /api/media", () => {
 
     const { items } = await list(server, cookie);
     const still = items.find((item) => item.sha === sha(a))!;
-    expect(still.card).toMatchObject({ id: answered.id, onBoard: false, ask: STILLS_CARD.ask, answer: { decision: "choice", choice: "Ship it", text: "lovely" } });
+    // The answered-card sheet that read what it asked and the answer is retired, so neither is sent.
+    expect(still.card).toEqual({ id: answered.id, onBoard: false });
     const video = items.find((item) => item.sha === sha(clip))!;
     expect(video).toMatchObject({ type: "video/mp4", poster: sha(poster), source: "card", card: { id: "quiz-sky", onBoard: true } });
-    expect(video.card!.answer).toBeUndefined();
+    expect(video.card).toEqual({ id: open.id, onBoard: true });
     // The poster thumbnails its video; it is not a photo of its own.
     expect(items.some((item) => item.sha === sha(poster))).toBe(false);
     // Newest first: one board write showed both, the clip recorded after the still.
@@ -253,44 +254,6 @@ describe("the Media record", () => {
     store.deleteMedia(kept);
     store.putMedia(kept, "image/png", 10, 2);
     expect(store.mediaSeen(null, 50)).toEqual([]);
-  });
-
-  it("gives a card's file the first answer to that card after it was shown, under the same title", async () => {
-    const { server, dataDir, cookie } = await serve();
-    const a = png(7);
-    await upload(server, a, "image/png");
-    const shown = new Date().toISOString();
-    await putBoard(server.base, { ...EXAMPLE_BOARD, needs: [{ ...STILLS_CARD, media: { kind: "stills", stills: [ref(a, "image/png")] } }] });
-    await putBoard(server.base, EXAMPLE_BOARD);
-    const store = new Store(dataDir);
-    stores.push(store);
-    const reply = (clientId: string, itemTitle: string, text: string) =>
-      store.addReply({ clientId, itemId: STILLS_CARD.id, itemTitle, decision: "comment", text, rev: "r", item: { id: STILLS_CARD.id, title: itemTitle, kind: "approval" } });
-    for (const [clientId, title, text] of [["r-before", STILLS_CARD.title, "before"], ["r-other", "Another card, same id", "other"], ["r-first", STILLS_CARD.title, "first"], ["r-later", STILLS_CARD.title, "later"]]) {
-      reply(clientId!, title!, text!);
-    }
-    const raw = new DatabaseSync(join(dataDir, "rivet.sqlite"));
-    const at = (clientId: string, offset: number) => raw.prepare("UPDATE replies SET at = ? WHERE client_id = ?").run(new Date(Date.parse(shown) + offset).toISOString(), clientId);
-    at("r-before", -60_000);
-    at("r-other", 60_000);
-    at("r-first", 120_000);
-    at("r-later", 180_000);
-    raw.close();
-
-    const { items } = await list(server, cookie);
-    expect(items[0]!.card!.answer).toMatchObject({ decision: "comment", text: "first" });
-
-    // An answer to a later showing under the same title is not this one's; one that changes it (Answer again) is.
-    const card = { id: STILLS_CARD.id, title: STILLS_CARD.title, kind: "approval" } as const;
-    store.addReply({ clientId: "r-next", itemId: STILLS_CARD.id, itemTitle: STILLS_CARD.title, decision: "approve", rev: "r3", item: card });
-    const next = new DatabaseSync(join(dataDir, "rivet.sqlite"));
-    next.prepare("UPDATE replies SET at = ? WHERE client_id = ?").run(new Date(Date.parse(shown) + 300_000).toISOString(), "r-next");
-    next.close();
-    expect((await list(server, cookie)).items[0]!.card!.answer).toMatchObject({ decision: "comment", text: "first" });
-    const first = store.getReplyByClientId("r-first")!;
-    const changed = store.addReply({ clientId: "r-changed", itemId: STILLS_CARD.id, itemTitle: STILLS_CARD.title, decision: "reject", text: "changed", rev: "r2", item: { ...card, changes: { replyId: first.id, decision: "comment" } } });
-    store.addReply({ clientId: "r-changed-2", itemId: STILLS_CARD.id, itemTitle: STILLS_CARD.title, decision: "comment", text: "changed again", rev: "r4", item: { ...card, changes: { replyId: changed.id, decision: "reject" } } });
-    expect((await list(server, cookie)).items[0]!.card!.answer).toMatchObject({ decision: "comment", text: "changed again" });
   });
 
   it("evicts Media's files last, the longest ago sent first, a poster with its video", () => {

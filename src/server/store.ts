@@ -403,7 +403,7 @@ export class Store {
     this.migrate();
   }
 
-  /** Columns added after the first deploy (v1, 2026-09-28) to a table that already exists. */
+  /** Columns added after the first deploy (v1) to a table that already exists. */
   private migrate(): void {
     const columns = (table: string) =>
       new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((column) => column.name));
@@ -925,32 +925,6 @@ export class Store {
 
   getReply(id: string): Reply | null {
     const row = this.db.prepare("SELECT * FROM replies WHERE id = ?").get(id) as Row | undefined;
-    return row ? toReply(row) : null;
-  }
-
-  /**
-   * The answer to card `itemId`, titled `title`, at or after `since`: the first answer to that showing of it, not to
-   * an older or later card under the same id, or the answer that changed it through Answer again.
-   */
-  cardAnswer(itemId: string, title: string, since: string): Reply | null {
-    let row = this.db.prepare("SELECT * FROM replies WHERE item_id = ? AND item_title = ? AND at >= ? ORDER BY at, rowid LIMIT 1").get(itemId, title, since) as
-      | Row
-      | undefined;
-    // A comment then a pick at that same revision (rows kept from when a comment left a choice card open): the pick is
-    // its answer. A card whose only replies there are comments is answered by the first; a later showing's pick never counts.
-    if (row?.decision === "comment") {
-      const pick = this.db.prepare("SELECT * FROM replies WHERE item_id = ? AND rev = ? AND decision != 'comment' AND at >= ? ORDER BY at, rowid LIMIT 1").get(itemId, row.rev as string, row.at as string) as
-        | Row
-        | undefined;
-      if (pick) row = pick;
-    }
-    const changed = this.db.prepare("SELECT * FROM replies WHERE item_id = ? AND json_extract(item, '$.changes.replyId') = ? ORDER BY at, rowid LIMIT 1");
-    // Each change names an earlier answer, and Answer again counts to 1000.
-    for (let n = 0; row && n < 1000; n += 1) {
-      const next = changed.get(itemId, row.id as string) as Row | undefined;
-      if (!next) break;
-      row = next;
-    }
     return row ? toReply(row) : null;
   }
 
@@ -1553,6 +1527,12 @@ export class Store {
     }
     this.db.prepare("INSERT INTO box_pins (repo, chat, place, at) VALUES (?, ?, ?, ?) ON CONFLICT(repo, chat) DO UPDATE SET place = excluded.place, at = excluded.at").run(repo, chat, place, at);
     this.db.prepare("DELETE FROM box_pins WHERE rowid NOT IN (SELECT rowid FROM box_pins ORDER BY at DESC, rowid DESC LIMIT ?)").run(MAX_BOX_PINS);
+  }
+
+  /** When `repo`'s `chat` was last pinned, or null with no pin. */
+  boxPinAt(repo: string, chat: string): string | null {
+    const row = this.db.prepare("SELECT at FROM box_pins WHERE repo = ? AND chat = ?").get(repo, chat) as Row | undefined;
+    return typeof row?.at === "string" ? row.at : null;
   }
 
   /** Each pinned chat's box, by `${repo}\n${chat}`. */

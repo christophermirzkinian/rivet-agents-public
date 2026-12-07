@@ -1,4 +1,5 @@
 import type { Ask } from "./asks.js";
+import type { Workshop } from "./workshops.js";
 
 // A project's backlog: the bridge reads each repo's open issues every
 // five minutes, titles, numbers and labels only (bridge/lib/ops/backlog.mjs); GET /api/backlog joins the asks not
@@ -70,7 +71,10 @@ export interface BacklogSnapshot {
   repos: BacklogRepo[];
 }
 
-export type BacklogAsk = Pick<Ask, "id" | "words" | "short" | "stage" | "repo" | "issue" | "chat" | "why" | "prs" | "createdAt" | "stageAt" | "wordsTyped">;
+export type BacklogAsk = Pick<Ask, "id" | "words" | "short" | "stage" | "repo" | "issue" | "chat" | "why" | "prs" | "createdAt" | "stageAt" | "wordsTyped"> & {
+  /** The box its chat is pinned to, by the owner's drag or a Move: it wins over the words. */
+  pin?: Workshop;
+};
 
 export interface BacklogResponse {
   /** When the bridge last read GitHub; null before its first reading. */

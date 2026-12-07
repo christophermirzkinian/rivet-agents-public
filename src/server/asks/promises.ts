@@ -52,7 +52,8 @@ export const toMonitor = (to: string, monitorChat: string): boolean => sameChat(
 /**
  * The ask a chat's message to the monitor promises a time on, with the change that puts it there; null when it
  * promises none, names no ask of the sender's, or says the time the ask already has. Among the sender's asks in hand,
- * the one whose id the message names, else its only one. A later time is a move, its reason the line that says it.
+ * the one whose id the message names, else its only one. A later time given as a slip ("new ETA 9:30", "moved to Wed
+ * 9am") is a move, its reason the line that says it.
  */
 export function promiseChange(asks: readonly Ask[], message: { from: string; to: string; text: string }, monitorChat: string, now: Date): { ask: Ask; change: AskPatch } | null {
   if (!toMonitor(message.to, monitorChat)) return null;
@@ -82,6 +83,10 @@ export function promiseChange(asks: readonly Ask[], message: { from: string; to:
   // Nor a time the words also give as gone by: "a1 merged (due 9:42)" at 23:50 is 21:42's report, not a slip to 09:42,
   // and "due Sun 23:30" said on Monday is last night's, not next Sunday's.
   if (later && promised.mayBePast) return null;
+  // Nor a time its clause does not give as a new one: a passed step time that names its day or half reads as next
+  // week's or tomorrow's ("a1 merged (due Sat 21:42)" on Monday, "due 11:30 tonight" just after midnight, "due 9:42am"
+  // at 23:50). A slip says so ("new ETA", "moved to", "now by"), or goes through rivet ask set.
+  if (later && !promised.slip) return null;
   return { ask, change: { due: promised.dueAt, by: message.from, ...(later ? { why: clipWhy(promised.line) } : {}) } };
 }
 

@@ -1,7 +1,7 @@
 import { addDays, zoneClock, zoneInstant } from "./ops.js";
 import { when } from "./when.js";
 
-// A status record's done-by time (automation 2 of the Ops plan, 2026-10-24): every investigating or in-progress write
+// A status record's done-by time (automation 2 of the Ops plan): every investigating or in-progress write
 // says when it will be done, in your time, and why. Nobody else's clock is read.
 
 /** A done-by further out than this needs the monitor's --by. */

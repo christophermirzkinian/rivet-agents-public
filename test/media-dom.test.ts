@@ -20,7 +20,7 @@ const answered: MediaItem[] = ["1", "2"].map((c) => ({
   at: "2026-10-02T14:30:00.000Z",
   source: "card",
   title: "Results page: the new charts",
-  card: { id: "pear-charts", onBoard: false, ask: "Do the charts read at a glance?", answer: { decision: "choice", choice: "Ship it", at: "2026-10-02T15:00:00.000Z" } },
+  card: { id: "pear-charts", onBoard: false },
 }));
 const chat: MediaItem = {
   sha: sha("3"),
@@ -114,17 +114,32 @@ describe("the Media tab", () => {
     expect(app.chatFocus).toBe("k3");
   });
 
-  it("Open card shows an answered card's ask and your answer once it has left the board", async () => {
+  it("offers no Open card for a card that has left the board, so no answered-card sheet opens", () => {
     thumbs()[1]!.click();
     expect(document.querySelector(".lightbox-img")?.getAttribute("src")).toBe(`/media/${sha("2")}`);
+    expect(action()).toBeNull();
+    expect(media.sourceAction(answered[0]!)).toBeUndefined();
+    expect(document.querySelector(".sheet")).toBeNull();
+  });
+
+  it("offers Open card for a card the app's board holds though Media read it as gone", async () => {
+    const { id } = answered[0]!.card!;
+    app.board = { version: 1, updatedAt: null, board: { updatedAt: "", needs: [{ id, kind: "fyi", title: answered[0]!.title, rev: "r1" }], coming: [], chats: [], shipped: [] } } as unknown as typeof app.board;
+    thumbs()[1]!.click();
+    expect(action()!.textContent).toBe("Open card");
+    action()!.click();
+    await settle();
+    expect([app.tab, app.front]).toEqual(["cards", id]);
+  });
+
+  it("opens no sheet in the card's place when a card Media read as up cannot be found on the board", async () => {
+    // The app has no board and the board read fails: nothing opens, where an answered-card sheet used to.
+    thumbs()[3]!.click();
     expect(action()!.textContent).toBe("Open card");
     action()!.click();
     await settle();
     expect(document.querySelector(".lightbox")).toBeNull();
-    expect(document.querySelector(".sheet-title")!.textContent).toBe("Results page: the new charts");
-    expect(document.querySelector(".media-tab-ask")!.textContent).toBe("Do the charts read at a glance?");
-    expect(document.querySelector(".media-tab-answer")!.textContent).toBe("Chose: Ship it");
-    expect(document.querySelector(".media-tab-answered")!.textContent).toBe("You answered today at 2:00am.");
+    expect(document.querySelector(".sheet")).toBeNull();
     expect([app.tab, app.morePage]).toEqual(["more", "media"]);
   });
 

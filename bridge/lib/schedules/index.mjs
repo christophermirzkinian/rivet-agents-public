@@ -9,6 +9,7 @@ import { JOB_LABEL_RE } from "../jobs.mjs";
 import { shapeText } from "../redact-cut.mjs";
 import { clip, iso, parseJson } from "../ops/common.mjs";
 import { writeFileAtomic } from "../write-file-atomic.mjs";
+import { putSnapshot } from "../snapshot-compat.mjs";
 import { READERS_DIR } from "../scheduled-run.mjs";
 import { LAUNCHCTL_BIN } from "../ops/mac.mjs";
 import { cronWords, launchdWords, nextCalendar, nextCron, wordsFor } from "./words.mjs";
@@ -56,11 +57,13 @@ export const CANNOT = Object.freeze({
  * @typedef {"ok" | "failed" | "skipped" | "running" | "unknown"} RunResult
  * @typedef {{ at: string | null, result: RunResult, note?: string, url?: string }} LastRun
  * @typedef {{ id: string, at: string, result: "ok" | "failed" | "skipped" | "unknown", url?: string }} RecentRun
- * @typedef {{ count: number, runs: RecentRun[] }} MacHistory a timed job's last run count seen, and its finished runs
+ * @typedef {{ count: number, runs: RecentRun[], loaded?: string, boot?: number }} MacHistory a timed job's last run count
+ *   seen, its finished runs, and since when it has been loaded and not yet run, in which boot (loadedSince)
  * @typedef {{ can: true } | { can: false, why: string }} Toggle
  * @typedef {"mac" | "github"} Source
  * @typedef {{ id: string, source: Source, name: string, what: string, when: string, group: Group, on: boolean,
- *   lastRun: LastRun | null, runs?: RecentRun[], nextRun: string | null, toggle: Toggle, work?: Work }} Schedule
+ *   lastRun: LastRun | null, runs?: RecentRun[], nextRun: string | null, toggle: Toggle, work?: Work,
+ *   loaded?: string }} Schedule
  * @typedef {{ up: string, seen: string, at?: string, slot?: string }} Work a reader job's passes and last real work (readerWork)
  * @typedef {{ source: Source, ok: boolean, at: string | null, error?: string }} SourceState
  * @typedef {import("../config.mjs").Exec} Exec
@@ -202,6 +205,37 @@ function macRuns(history, label, state, now) {
   return runs;
 }
 
+/**
+ * When this bridge first saw a timed job loaded and not yet run: launchd's run count is 0 only from a bootstrap (the job
+ * switched on, or the Mac restarted) until its first run starts, a run a signal stops included. Kept on the job's history
+ * (after macRuns, which writes a new entry when the count moves), so a bridge restart keeps the first sighting; undefined
+ * once the count is not 0 or the job is not loaded. The sighting keeps the Mac's boot time (`bootAt`): a count of 0 on
+ * both sides of a restart before its first run (0 to 0, which macRuns cannot see) is a new load, so it starts again, as
+ * does one timed ahead of now (a Mac clock put back).
+ * @param {Map<string, MacHistory>} history @param {string} label
+ * @param {{ pid: number | null, runs: number | null } | null} state @param {number} now @param {number} bootAt
+ * @returns {string | undefined}
+ */
+function loadedSince(history, label, state, now, bootAt) {
+  const entry = history.get(label);
+  if (!state || state.pid || state.runs !== 0) {
+    if (entry) {
+      delete entry.loaded;
+      delete entry.boot;
+    }
+    return undefined;
+  }
+  if (!entry) return undefined;
+  const sameBoot = typeof entry.boot === "number" && Math.abs(entry.boot - bootAt) <= BOOT_SLACK_MS;
+  if (!entry.loaded || !sameBoot || Date.parse(entry.loaded) > now) {
+    entry.loaded = /** @type {string} */ (iso(now));
+    entry.boot = bootAt;
+  }
+  return entry.loaded;
+}
+/** The Mac's boot time read as now less its uptime moves by rounding and clock steps: within this it is the same boot. */
+const BOOT_SLACK_MS = 2 * 60_000;
+
 /** Labels marked disabled in launchd's override database. @param {string} stdout */
 export function parseDisabled(stdout) {
   /** @type {Set<string>} */
@@ -214,10 +248,10 @@ export function parseDisabled(stdout) {
  * `history` is each timed job's finished runs as this bridge saw them, newest first: launchd keeps only the last.
  * @param {{ exec: Exec, now: number, agentsDir?: string, uid?: number, macZone?: string,
  *   plists: Map<string, { mtime: number, plist: any }>, history?: Map<string, MacHistory>, readersDir?: string,
- *   works?: Map<string, { mtime: number, work: Work | null }> }} deps
+ *   works?: Map<string, { mtime: number, work: Work | null }>, bootAt?: number }} deps
  * @returns {Promise<Schedule[]>}
  */
-export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = process.getuid?.() ?? 501, macZone, plists, history = new Map(), readersDir = READERS_DIR, works = new Map() }) {
+export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = process.getuid?.() ?? 501, macZone, plists, history = new Map(), readersDir = READERS_DIR, works = new Map(), bootAt = Date.now() - os.uptime() * 1000 }) {
   const zone = macZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   // A label is the item's id, which toggles key on: one that redaction would change is not sent at all.
   // The owner's own jobs are on Ops › Scheduled, which the server keeps.
@@ -262,6 +296,7 @@ export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = proc
     }
     // An always-on job never finishes as ok, and the tab already shows it down: it gets no run history, so never a card.
     const runs = sched.group === "always-on" ? undefined : macRuns(history, label, state, now);
+    const loaded = sched.group === "always-on" ? undefined : loadedSince(history, label, state, now, bootAt);
     let nextRun = null;
     if (on && sched.calendar) nextRun = iso(nextCalendar(sched.calendar, now));
     else if (on && sched.interval && written && written + sched.interval * 1000 > now) nextRun = iso(written + sched.interval * 1000);
@@ -277,6 +312,7 @@ export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = proc
       lastRun,
       ...(runs ? { runs } : {}),
       ...(work ? { work } : {}),
+      ...(loaded ? { loaded } : {}),
       nextRun,
       toggle: LOCKED_LABELS.has(label) ? { can: false, why: CANNOT.bridge } : { can: true },
     });
@@ -475,7 +511,9 @@ export function readMacRuns(file) {
         const at = iso(r?.at);
         return typeof r?.id === "string" && r.id && at && ["ok", "failed", "unknown"].includes(r.result) ? [{ id: clip(r.id, 120), at, result: r.result }] : [];
       });
-      out.set(label, { count: entry.count, runs: runs.slice(0, MAX_RECENT_RUNS) });
+      const loaded = typeof entry.loaded === "string" ? iso(entry.loaded) : null;
+      const boot = Number.isFinite(entry.boot) ? entry.boot : null;
+      out.set(label, { count: entry.count, runs: runs.slice(0, MAX_RECENT_RUNS), ...(loaded && boot !== null ? { loaded, boot } : {}) });
     }
   } catch {
     // Starts empty.
@@ -503,7 +541,8 @@ export function wakeSchedules() {
  * `runsFile` keeps the Mac jobs' run history across restarts; without one it lasts as long as the collector.
  * @param {{ exec: Exec, ghBin: string, now?: () => Date,
  *   log?: (event: string, fields?: Record<string, unknown>) => void, agentsDir?: string, repos?: readonly string[], runsFile?: string,
- *   falseAlarm?: FalseAlarm | null, readersDir?: string }} deps
+ *   falseAlarm?: FalseAlarm | null, readersDir?: string, bootAt?: () => number }} deps
+ * (bootAt: the Mac's boot time in ms, now less its uptime unless a test gives its own.)
  */
 export function createCollector(deps) {
   const nowMs = () => (deps.now ?? (() => new Date()))().getTime();
@@ -531,7 +570,7 @@ export function createCollector(deps) {
   const readers = {
     mac: async () => {
       const before = JSON.stringify([...macHistory]);
-      const items = await collectMac({ exec: deps.exec, now: nowMs(), agentsDir: deps.agentsDir, readersDir: deps.readersDir, plists, history: macHistory, works });
+      const items = await collectMac({ exec: deps.exec, now: nowMs(), agentsDir: deps.agentsDir, readersDir: deps.readersDir, plists, history: macHistory, works, ...(deps.bootAt ? { bootAt: deps.bootAt() } : {}) });
       if (deps.runsFile && JSON.stringify([...macHistory]) !== before) {
         try {
           writeMacRuns(deps.runsFile, macHistory);
@@ -602,16 +641,21 @@ export async function runSchedulesLoop(deps) {
           redirect: "error",
           signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
         });
-      let res = await put(snapshot);
-      // A server from before reader work (a rollback, or the bridge updated first) refuses the whole snapshot for it:
-      // sent again without it, so every other schedule still lands.
-      if (res.status === 400 && snapshot.items.some((item) => item.work)) {
-        await res.body?.cancel().catch(() => {});
-        deps.log("schedules-retry", { reason: "http 400: sent again without reader work" });
-        res = await put({ ...snapshot, items: snapshot.items.map(({ work: _work, ...item }) => item) });
-      }
+      // A server from before load sightings or reader work (a rollback, or the bridge updated first) refuses the whole
+      // snapshot for the fields it does not know, and names them: sent again without just those, so every other schedule
+      // still lands. Any other refusal is not sent again.
+      let sends = 0;
+      /** @type {Awaited<ReturnType<typeof fetch>> | null} a copy of the last 400, whose body putSnapshot reads */
+      let refused = null;
+      const res = await putSnapshot(async (/** @type {unknown} */ body) => {
+        if (sends++) deps.log("schedules-retry", { reason: "http 400: sent again without the fields the server refused" });
+        await refused?.body?.cancel().catch(() => {});
+        const answer = await put(body);
+        refused = answer.status === 400 ? answer.clone() : null;
+        return answer;
+      }, snapshot);
       // A 400 names the fields it refused: one bad item drops the whole snapshot.
-      if (!res.ok && res.status !== 401 && res.status !== 403) throw new Error(`/api/bridge/schedules ${await serverError(res, { issues: true })}`);
+      if (!res.ok && res.status !== 401 && res.status !== 403) throw new Error(`/api/bridge/schedules ${await serverError(refused ?? res, { issues: true })}`);
       await res.body?.cancel().catch(() => {});
       if (!res.ok) delay = UNAUTHORIZED_MS;
     } catch (err) {

@@ -1,5 +1,3 @@
-import type { Decision } from "./board.js";
-
 // The Media tab (2026-10-03): every photo and video Rivet sent you, on a card or in the chat, newest first. The
 // record outlives the card; the files stay in the media store and are served only at the session's /media/<sha256>.
 
@@ -7,14 +5,6 @@ export const MEDIA_PAGE_MAX = 120;
 
 export type MediaSource = "card" | "chat";
 export type MediaItemType = "image/jpeg" | "image/png" | "video/mp4" | "video/webm";
-
-/** Your answer to a card, from its reply. */
-export interface MediaAnswer {
-  decision: Decision;
-  choice?: string;
-  text?: string;
-  at: string;
-}
 
 export interface MediaItem {
   sha: string;
@@ -26,8 +16,8 @@ export interface MediaItem {
   source: MediaSource;
   /** The card's title, or the conversation's. */
   title: string;
-  /** `ask` is what the card asked, kept with your answer. A card's file from before the record has none. */
-  card?: { id: string; onBoard: boolean; ask?: string; answer?: MediaAnswer };
+  /** A card's file from before the record has none. */
+  card?: { id: string; onBoard: boolean };
   chat?: { conversation: string; message: string };
 }
 

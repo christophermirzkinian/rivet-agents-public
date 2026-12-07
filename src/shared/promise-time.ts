@@ -30,6 +30,20 @@ const PAST = new Set(["yesterday", "ago", "earlier", "last", "was", "were"]);
 /** Where a clause ends: a past word before it speaks of another clause ("red yesterday; card by 8:30"). */
 const STOPS = new Set([",", ".", ";", "!", "?"]);
 /**
+ * The slip verbs whose "to", right before the time, is a promise word and a slip cue ("moved to Wed 9am", "pushed back
+ * to 10:00"). Only right before it: "pushed to main by 9:42am" and "moved to review by 9:42am" are a step's report.
+ */
+const SLIP_TO = new Set(["move", "moved", "moves", "moving", "push", "pushed", "pushing", "slip", "slips", "slipped", "slipping", "delayed", "postponed", "rescheduled", "bumped"]);
+/** Before "eta" in the time's own words, a slip cue: "new ETA 9:30", "revised ETA Wed 9am"; before "due", not "updated". */
+const NEW = new Set(["new", "revised", "updated"]);
+/** The slip verbs whose "until" or "till" gives a new time: "delayed until 10:30" ("keep pushing until 10:30" does not). */
+const SLIP_UNTIL = new Set(["delayed", "postponed", "rescheduled", "slipped", "pushed"]);
+/** Before "now", where a slip is said: the line's start, a stop, "is" or "eta" ("CI down; now by 10", "ETA is now 9"). */
+const NOW_AFTER = new Set(["is", "eta", ",", ".", ";", ":", "!", "?", "-", "(", ")"]);
+/** True when the word before `k` (past "back" or "out") is a slip verb: "pushed back to". */
+const slipVerbBefore = (tokens: readonly string[], k: number): boolean =>
+  SLIP_TO.has((tokens[k - 1] === "back" || tokens[k - 1] === "out" ? tokens[k - 2] : tokens[k - 1]) ?? "");
+/**
  * A time whose reading today went by this recently is a report of it ("this was due by 8:30", "deployed today at
  * 9:30", "red until 17:00"), not a promise of the same clock twelve hours or a day on. Longer ago, "by 9" at noon is
  * tonight's 9.
@@ -54,6 +68,33 @@ export interface Promised {
    * weekday ("due Sun 23:30" said on Monday). A step's report, not a slip, so it moves no due.
    */
   mayBePast: boolean;
+  /**
+   * True when the time's own words give it as a new time for the job: "new ETA 9:30", "moved to Wed 9am", "now by 10",
+   * "delayed until 10:30". Without them, a time is as likely a step's, said once it went by ("a1 merged (due Sat
+   * 21:42)" on Monday), which reads as next week's or tomorrow's. Only the words that lead to the time count: a cue
+   * elsewhere in the line speaks of something else ("a1 pushed to main by 9:42am").
+   */
+  slip: boolean;
+}
+
+/**
+ * True when the time's own words give it as a slip: in `tokens[start..i)`, the day words, fillers and promise words
+ * that lead to the time at `i`, a promise or day word right after a "now" that starts its clause or follows "is" or
+ * "eta" ("a1 merged to main now by 11:30 tonight" is a step's report), "eta" right after new/revised/updated, "due"
+ * right after new/revised, or "until"/"till" right after a past slip verb ("delayed until", "pushed back until").
+ */
+function slipAt(tokens: readonly string[], start: number, i: number): boolean {
+  for (let k = start; k < i; k += 1) {
+    const token = tokens[k]!;
+    if (!CUES.has(token) && dayOf(token) === null) continue;
+    const prev = tokens[k - 1];
+    if (prev === "now" && (tokens[k - 2] === undefined || NOW_AFTER.has(tokens[k - 2]!))) return true;
+    if (token === "eta" && NEW.has(prev ?? "")) return true;
+    if (token === "due" && (prev === "new" || prev === "revised")) return true;
+    const verb = prev === "back" || prev === "out" ? SLIP_TO.has(tokens[k - 2] ?? "") : SLIP_UNTIL.has(prev ?? "");
+    if ((token === "until" || token === "till") && verb) return true;
+  }
+  return false;
 }
 
 type Day = { kind: "today" | "tonight" | "tomorrow" } | { kind: "weekday"; weekday: number };
@@ -138,20 +179,34 @@ export function promisedTimes(text: string, now: Date): Promised[] {
       // Back from the time: day words and fillers, then a promise word or none.
       let day: Day | null = null;
       let cue = false;
+      // The first of the words that lead to the time, and whether a slip verb's "to" leads them.
+      let start = i;
+      let slipTo = false;
       for (let j = i - 1; j >= 0 && j >= i - 4; j -= 1) {
         const token = tokens[j]!;
         const named = dayOf(token);
         if (named) {
           day ??= named;
           if (DAY_CUES.has(token)) cue = true;
+          start = j;
           continue;
         }
         // A promise word keeps looking back for its day: "tomorrow by 7".
         if (CUES.has(token)) {
           cue = true;
+          start = j;
           continue;
         }
+        // A slip verb's "to" is one too, with only day words, "at" or "around" before the time: "moved to Wed at
+        // 9am", "slipping to 9:42am", "pushed back to 10:00"; "pushed to the 9:42am build" is a step's report. Not
+        // before the dot form, a version as often ("node bumped to 20.10 tonight"): a day word alone reads that.
+        const plain = !tokens[i]!.includes(".") || half !== null;
+        if (token === "to" && plain && slipVerbBefore(tokens, j) && tokens.slice(j + 1, i).every((one) => dayOf(one) !== null || NEAR.has(one) || one === "at")) {
+          cue = true;
+          slipTo = true;
+        }
         if (!FILLERS.has(token)) break;
+        start = j;
       }
       // A bare hour must follow its promise word closely ("by 9", "by Mon 9"), and is no count of something.
       let before = i - 1;
@@ -195,7 +250,7 @@ export function promisedTimes(text: string, now: Date): Promised[] {
           : [];
       const yesterday = day?.kind === "weekday" && (day.weekday - new Date(`${today}T00:00:00.000Z`).getUTCDay() + 7) % 7 === 6;
       const mayBePast = yesterday || passed.some((gone) => gone <= times[0]! - now.getTime());
-      found.push({ dueAt: new Date(times[0]!).toISOString(), line, dayNamed: day !== null, mayBePast });
+      found.push({ dueAt: new Date(times[0]!).toISOString(), line, dayNamed: day !== null, mayBePast, slip: slipTo || slipAt(tokens, start, i) });
     }
   }
   return found;

@@ -391,6 +391,22 @@ describe("Retire? cards", () => {
     expect(new Set(cards.map((one) => (one.id as string).replace(/^usage-retire-\d{4}-\d{2}-\d{2}-/, ""))).size).toBe(6);
   });
 
+  it("never picks a setup id for the weekly cards, though its own Retire? on the page still asks", () => {
+    // Every other id never used is asked already, from the page, so only setup ids are left for Monday's pass.
+    now = new Date("2026-12-06T19:00:00.000Z");
+    const asks = make();
+    const setup = new Set(LISTED_IDS.filter((entry) => entry.setup).map((entry) => entry.id));
+    const left = neverOf(asks).map((row) => row.id);
+    expect(left.filter((id) => setup.has(id))).toEqual(expect.arrayContaining(["ops.status", "scheduled.ask", "stop-confirm", "toast.undo"]));
+    for (const id of left.filter((one) => !setup.has(one))) expect(asks.ask(id, "retire", "phone")).toHaveProperty("card");
+    const asked = cards.length;
+    now = new Date("2026-12-06T20:00:00.000Z");
+    expect(make().weekly()).toBe(0);
+    expect(cards).toHaveLength(asked);
+    // The page's own chip on a setup row still makes its card.
+    expect(make().ask("toast.undo", "retire", "phone")).toEqual({ card: "usage-retire-2026-12-07-toast.undo" });
+  });
+
   it("sends none before Mon 30 Nov 2026 or before 30 full days of recording", () => {
     // Mon 23 Nov, 7am local.
     now = new Date("2026-11-22T20:00:00.000Z");

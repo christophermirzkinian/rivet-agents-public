@@ -1,4 +1,5 @@
 import { APP_NAME } from "./names.js";
+import { NO_REPO } from "./repos.js";
 
 // The projects the desks view groups chats by: one desk per project, keyed by a short id. The server reads them too,
 // for a chat's pinned box and the project name its row titles are made under.
@@ -53,3 +54,26 @@ export function repoTitleProject(repo: string | undefined, pin?: Workshop): stri
   const place = repo ? REPO_PLACE[repo] : undefined;
   return place === "nardi" ? undefined : titleProject(place);
 }
+
+/** A box pin as the board read serves it: the chat's worktree repo, its name and its box. */
+export interface BoxPin {
+  repo: string;
+  chat: string;
+  place: Workshop;
+}
+
+/** The pins as rows, from the store's `${repo}\n${chat}` keys. */
+export const boxPinRows = (pins: ReadonlyMap<string, Workshop>): BoxPin[] =>
+  [...pins].map(([key, place]) => ({ repo: key.slice(0, key.indexOf("\n")), chat: key.slice(key.indexOf("\n") + 1), place }));
+
+/**
+ * The box `chat` is pinned to, if any. A pin is kept under the repo of the chat's worktree, which is often not the repo its
+ * PRs land in (`repo`): that repo's pin first, then the default repo's, then any.
+ */
+export function chatPin(pins: readonly BoxPin[], chat: string | null | undefined, repo: string): Workshop | undefined {
+  return chat ? pickPin(pins.filter((pin) => pin.chat === chat), repo) : undefined;
+}
+
+/** Of `hits`, the pin under `repo`, then the default repo's, then any. */
+export const pickPin = (hits: readonly BoxPin[], repo: string): Workshop | undefined =>
+  (hits.find((pin) => pin.repo === repo) ?? hits.find((pin) => pin.repo === NO_REPO) ?? hits[0])?.place;

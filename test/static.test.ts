@@ -23,7 +23,16 @@ const opens = vi.hoisted(() => ({
   noProc: false,
   afterOpen: null as null | (() => void),
   beforeCheck: null as null | (() => void),
+  // The flags of every open. macOS's O_NOFOLLOW_ANY refuses a link in any part of the path; `lastPartOnly` opens
+  // without it, as a no-/proc host past macOS does, so the check after the open runs on every host. Off macOS the
+  // open never gets it, whatever the test says the platform is.
+  flags: [] as number[],
+  // Runs once the next open has the file, before its link count is read.
+  opened: null as null | (() => void),
+  lastPartOnly: false,
+  host: process.platform,
 }));
+const O_NOFOLLOW_ANY = 0x20000000;
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof FsPromises>();
   return {
@@ -53,7 +62,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       const swap = opens.before;
       opens.before = null;
       swap?.();
+      const flags = Number(args[1]);
+      opens.flags.push(flags);
+      if (flags & O_NOFOLLOW_ANY && (opens.lastPartOnly || opens.host !== "darwin")) {
+        args[1] = (flags & ~O_NOFOLLOW_ANY) | real.constants.O_NOFOLLOW;
+      }
       const handle = await real.open(...args);
+      const opened = opens.opened;
+      opens.opened = null;
+      opened?.();
       opens.handles.push(handle);
       return handle;
     },
@@ -78,6 +95,9 @@ beforeEach(() => {
   opens.noProc = false;
   opens.afterOpen = null;
   opens.beforeCheck = null;
+  opens.flags = [];
+  opens.lastPartOnly = false;
+  opens.opened = null;
 });
 
 afterEach(() => {
@@ -203,11 +223,13 @@ describe("serveStatic", () => {
       fs.symlinkSync(path.join(base, "outside"), path.join(root, "assets"));
     };
     expect(await serve("/assets/app-1.js")).toEqual({ status: 404, body: "" });
-    expect(opens.handles.map((handle) => handle.fd)).toEqual([-1]);
+    // macOS refuses the open itself; elsewhere the file is opened, found outside the root and closed.
+    expect(opens.handles.map((handle) => handle.fd)).toEqual(opens.host === "darwin" ? [] : [-1]);
   });
 
   it("with no /proc, serves nothing when the folder swap is put back and the file turned into a link to what was opened", async () => {
     opens.noProc = true;
+    opens.lastPartOnly = true;
     fs.mkdirSync(path.join(base, "outside"));
     fs.writeFileSync(path.join(base, "outside", "app-1.js"), "outside");
     opens.before = () => {
@@ -227,6 +249,75 @@ describe("serveStatic", () => {
     expect(await serve("/assets/app-1.js")).toEqual({ status: 404, body: "" });
     expect(opens.handles.map((handle) => handle.fd)).toEqual([-1]);
   });
+
+  // The swap the check after the open can't see: the folder goes back after the open, then turns into the link
+  // again between the second realpath and the lstat, which then finds the very file that was opened outside the root.
+  it.runIf(process.platform === "darwin")("on macOS, never opens a file a folder swapped for a link out of the root leads to", async () => {
+    opens.noProc = true;
+    fs.mkdirSync(path.join(base, "outside"));
+    fs.writeFileSync(path.join(base, "outside", "app-1.js"), "outside");
+    const swap = () => {
+      fs.renameSync(path.join(root, "assets"), path.join(root, "kept"));
+      fs.symlinkSync(path.join(base, "outside"), path.join(root, "assets"));
+    };
+    opens.before = swap;
+    opens.afterOpen = () => {
+      fs.rmSync(path.join(root, "assets"));
+      fs.renameSync(path.join(root, "kept"), path.join(root, "assets"));
+    };
+    opens.beforeCheck = swap;
+    expect(await serve("/assets/app-1.js")).toEqual({ status: 404, body: "" });
+    expect(opens.handles).toEqual([]);
+  });
+
+  it("opens with O_NOFOLLOW_ANY on macOS, which refuses a link in any part of the path, and O_NOFOLLOW elsewhere", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform") as PropertyDescriptor;
+    for (const [host, link, other] of [
+      ["darwin", O_NOFOLLOW_ANY, fs.constants.O_NOFOLLOW],
+      ["linux", fs.constants.O_NOFOLLOW, O_NOFOLLOW_ANY],
+    ] as const) {
+      Object.defineProperty(process, "platform", { ...platform, value: host });
+      try {
+        vi.resetModules();
+        const fresh = await import("../src/server/static.js");
+        opens.flags = [];
+        const { out } = response();
+        const request = { method: "HEAD", headers: { accept: "*/*" } } as IncomingMessage;
+        expect(await fresh.serveStatic(request, out as unknown as ServerResponse, root, "/assets/app-1.js")).toBe(true);
+        expect(opens.flags).toHaveLength(1);
+        expect([host, opens.flags[0]! & link, opens.flags[0]! & other]).toEqual([host, link, 0]);
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+      }
+    }
+  });
+
+  it("refuses a file with a second name: a hard link inside the root to a file outside it, and the build's own", async () => {
+    fs.linkSync(path.join(base, "secret.txt"), path.join(root, "leak.txt"));
+    expect(await serve("/leak.txt")).toEqual({ status: 404, body: "" });
+    // Refused, not missing: a page asked for gets no index in its place.
+    expect(await serve("/leak.txt", "text/html")).toEqual({ status: 404, body: "" });
+    opens.noProc = true;
+    expect(await serve("/leak.txt")).toEqual({ status: 404, body: "" });
+    // The cost: a build file hard-linked on purpose is refused too. The build (vite) writes each file once.
+    fs.linkSync(path.join(root, "assets", "app-1.js"), path.join(base, "copy.js"));
+    expect(await serve("/assets/app-1.js")).toEqual({ status: 404, body: "" });
+    expect(opens.handles.every((handle) => handle.fd === -1)).toBe(true);
+  });
+
+  for (const noProc of [false, true]) {
+    it(`refuses a hard link out of the root taken away once open, and put back before the check${noProc ? ", with no /proc" : ""}`, async () => {
+      opens.noProc = noProc;
+      const leak = path.join(root, "leak.txt");
+      fs.linkSync(path.join(base, "secret.txt"), leak);
+      // Gone before the link count is read, so the outside file has one name then: /proc names the open file deleted.
+      opens.opened = () => fs.rmSync(leak);
+      // Back before the path is resolved again, so it leads inside the root to that same file, which has two names.
+      opens.afterOpen = () => fs.linkSync(path.join(base, "secret.txt"), leak);
+      expect(await serve("/leak.txt")).toEqual({ status: 404, body: "" });
+      expect(opens.handles.map((handle) => handle.fd)).toEqual([-1]);
+    });
+  }
 
   it("with no /proc, still serves a file inside the root", async () => {
     opens.noProc = true;

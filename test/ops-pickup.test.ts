@@ -312,6 +312,28 @@ describe("orphan sweep", () => {
     expect(plan({ statuses: [{ ...gone, kind: "coming" }], workers: [worker("other")], state: { ...NO_PICKUPS, absent: { "coming/ci": iso(0) } }, now: 180 * MIN }).orphans).toEqual([]);
   });
 
+  it("leaves the monitor's own record, with no chat or one not in the crew, while its done-by is ahead", () => {
+    const absent = { ...NO_PICKUPS, absent: { "ci/ci": iso(0) } };
+    const mine = record("ci", { by: "monitor", dueAt: iso(240 * MIN) });
+    for (const status of [mine, { ...mine, chat: "fix-ci" }]) {
+      const tick = plan({ red: [red("ci")], statuses: [status], workers: [worker("monitor")], state: absent, now: 180 * MIN });
+      expect(tick.orphans).toEqual([]);
+      expect(tick.start).toEqual([]);
+    }
+    // New trouble (the red's start moving past the record) does not take it either, until its done-by passes.
+    const moved = red("ci", { since: iso(30 * MIN) });
+    const first = plan({ red: [moved], statuses: [mine], workers: [worker("monitor")], now: 60 * MIN });
+    expect(plan({ red: [moved], statuses: [mine], workers: [worker("monitor")], state: first.state, now: 90 * MIN }).start).toEqual([]);
+    const due = { ...mine, dueAt: iso(80 * MIN) };
+    const after = plan({ red: [moved], statuses: [due], workers: [worker("monitor")], now: 60 * MIN });
+    expect(after.start).toEqual([]);
+    const unowned = plan({ red: [moved], statuses: [due], workers: [worker("monitor")], state: after.state, now: 90 * MIN });
+    expect(plan({ red: [moved], statuses: [due], workers: [worker("monitor")], state: unowned.state, now: 110 * MIN }).start).toEqual([moved]);
+    // Once its done-by passes, or when another writer set it, the rule sweeps it as before.
+    expect(plan({ statuses: [{ ...mine, dueAt: iso(179 * MIN) }], workers: [worker("monitor")], state: absent, now: 180 * MIN }).orphans).toHaveLength(1);
+    expect(plan({ statuses: [{ ...mine, by: "a-job" }], workers: [worker("monitor")], state: absent, now: 180 * MIN }).orphans).toHaveLength(1);
+  });
+
   it("reads a record's chat as live only in the record's repo; one with no repo is live by name", () => {
     const other = "example-org/other-repo";
     const absent = { ...NO_PICKUPS, absent: { "ci/ci": iso(0) } };
@@ -632,7 +654,8 @@ describe("auto pick-up on the server", () => {
 
   it("keeps the last holds and sweeps no PR record while GitHub's reading is stale", () => {
     const { store, ops, sends, tick } = setup([pr(6010, { hold: "Owner hold: wait for the review", checks: { state: "pending", passed: 0, failed: 0, pending: 1, failing: [] } })]);
-    const record = (number: string) => writeOpsStatus(store, "pr", opsStatusKey("pr", number, MS), { state: "investigating", chat: `fix-${number}`, by: "monitor", eta: "600", why: "rebasing" }, null, iso(0));
+    // Set by its own chat: the monitor's record keeps while its done-by is ahead.
+    const record = (number: string) => writeOpsStatus(store, "pr", opsStatusKey("pr", number, MS), { state: "investigating", chat: `fix-${number}`, by: `fix-${number}`, eta: "600", why: "rebasing" }, null, iso(0));
     record("6010");
     record("6011");
     tick(0);
@@ -649,7 +672,7 @@ describe("auto pick-up on the server", () => {
   it("sweeps no PR record of a repo whose PR read failed in a fresh reading, and still sweeps another repo's", () => {
     const { store, ops, sends, tick } = setup();
     const OTHER = "example-org/other-repo";
-    const record = (number: string, repo: string) => writeOpsStatus(store, "pr", opsStatusKey("pr", number, repo), { state: "investigating", chat: `fix-${number}`, by: "monitor", eta: "600", why: "rebasing" }, null, iso(0));
+    const record = (number: string, repo: string) => writeOpsStatus(store, "pr", opsStatusKey("pr", number, repo), { state: "investigating", chat: `fix-${number}`, by: `fix-${number}`, eta: "600", why: "rebasing" }, null, iso(0));
     record("6020", MS);
     record("12", OTHER);
     for (let minute = 0; minute <= 300; minute += 10) {

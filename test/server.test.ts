@@ -553,7 +553,6 @@ describe("POST /api/replies", () => {
       expect(server.app.store.latestReopens(["pick-1"]).get("pick-1")).toMatchObject({ replyId: picked.id });
       const changed = (await (await postReply({ clientId: "client-then-changed", itemId: "pick-1", decision: "choice", choice: "B" })).json()) as Reply;
       expect(changed.item.changes).toEqual({ replyId: picked.id, decision: "choice", choice: "A" });
-      expect(server.app.store.cardAnswer("pick-1", pick.title, "2026-01-01T00:00:00.000Z")?.id).toBe(changed.id);
       stream.abort();
     });
 
@@ -675,7 +674,7 @@ describe("POST /api/replies", () => {
     expect(server.app.store.getBoard()!.board.needs.find((need) => need.id === "pr2022-checkout")!.again).toBeUndefined();
     expect((await again(rev, "no-such-card")).status).toBe(404);
 
-    // Answer again stops at 1000 changes, as far as Media follows them.
+    // Answer again stops at 1000 changes.
     const worn = structuredClone(server.app.store.getBoard()!.board);
     const wornNeed = worn.needs.find((need) => need.id === "pr2022-checkout")!;
     wornNeed.again = { n: 1000, after: first.id };

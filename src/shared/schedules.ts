@@ -71,6 +71,11 @@ export const scheduleSchema = z
     nextRun: iso.nullable(),
     /** A Mac reader job's passes and last real work, from the file it writes (bridge readerWork): its runs can't say. */
     work: z.object({ up: iso, seen: iso, at: iso.optional(), slot: z.string().regex(WORK_SLOT_RE).optional() }).strict().optional(),
+    /**
+     * A timed Mac job loaded with launchd's run count at 0 (a bootstrap resets it: switched on, or the Mac restarted):
+     * when the bridge first saw it so. Gone from its first run, which a run stopped by a signal counts as too.
+     */
+    loaded: iso.optional(),
     toggle: z.union([z.object({ can: z.literal(true) }).strict(), z.object({ can: z.literal(false), why: line(200) }).strict()]),
   })
   .strict()

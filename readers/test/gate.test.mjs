@@ -46,6 +46,8 @@ function answers(name, args) {
     return "";
   }
   const at = args[0] === "-R" ? args.slice(2) : args;
+  // A reader reads gh's login once before its pass, and a run with none skips.
+  if (at[0] === "auth" && at[1] === "token") return "stand-in-token\n";
   if (at[0] === "repo") {
     fs.mkdirSync(path.join(at[3], ".git"), { recursive: true });
     return "";

@@ -51,6 +51,7 @@ import { GITHUB_STALE_MS } from "../shared/ops.js";
 import { isStale } from "./ops/view.js";
 import { chatName, STORED_NAME } from "../shared/names.js";
 import { boxPinSchema, workerSnapshotSchema, type WorkersResponse } from "../shared/workers.js";
+import { boxPinRows } from "../shared/workshops.js";
 import { mayActByCode, releasesHold } from "./answer-acts.js";
 import { createAuth, type Auth } from "./auth.js";
 import { sha256, type Config } from "./config.js";
@@ -284,8 +285,9 @@ export function createApp(
                 return { ...need, ...(rivet ? {} : passkeyAnswers(need, (decision, choice) => arms(need, rev, decision, choice))), rev };
               })) },
               minimised: store.minimised(),
+              boxes: boxPinRows(store.boxPins()),
             }
-          : { version: 0, updatedAt: null, board: null, minimised: store.minimised() };
+          : { version: 0, updatedAt: null, board: null, minimised: store.minimised(), boxes: boxPinRows(store.boxPins()) };
         json(response, 200, body, etag(body.version));
         return;
       }
@@ -325,7 +327,7 @@ export function createApp(
       return;
     }
 
-    // Minimise, kept on the server so every phone counts the same deck (Later folded into it, 2026-10-13).
+    // Minimise, kept on the server so every phone counts the same deck (Later folded into it).
     const minimisedMatch = /^\/api\/minimised\/([^/]+)$/.exec(path);
     if (minimisedMatch) {
       if (method !== "PUT") throw new HttpError(405, "method not allowed");
@@ -1076,8 +1078,7 @@ export function createApp(
 
   /**
    * The answer of record to a card's revision: the first reply to it, or, where that is a comment with a pick after it
-   * (rows from when a comment left a card open and the pick was relayed), that pick, as store.cardAnswer reads them.
-   * Null when it has none.
+   * (rows from when a comment left a card open and the pick was relayed), that pick. Null when it has none.
    */
   function answerOfRecord(id: string, rev: string): Reply | null {
     const replies = store.repliesAt(id, rev);
@@ -1137,7 +1138,7 @@ export function createApp(
     // The Reopen's notice waits for a bridge that takes one (events.ts `reopen`); the band says so until it lands.
     const refusal = bridge.changesRefusal();
     if (refusal) throw new HttpError(424, refusal);
-    // Media follows at most 1000 changes of one answer (store.cardAnswer).
+    // An answer changes at most 1000 times.
     if ((need.again?.n ?? 0) >= 1000) throw new HttpError(409, "this card's answer has been changed too many times");
     const at = now().toISOString();
     const next: Need = { ...need, again: { n: (need.again?.n ?? 0) + 1, after: first.id, at } };

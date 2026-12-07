@@ -42,7 +42,7 @@
   font-weight: 800;
 }
 
-/* In Chat, a reply of a thing's (every reply shows in Chat, 2026-11-16): one tap opens that topic's page. */
+/* In Chat, a reply of a thing's (every reply shows in Chat): one tap opens that topic's page. */
 .chat-topic-link {
   align-self: flex-start;
   margin-top: 8px;

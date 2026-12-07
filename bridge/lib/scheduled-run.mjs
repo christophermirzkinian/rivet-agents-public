@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { defaultRepo } from "../../src/shared/repos.ts";
 import { ExecError, formatLog, makeExec, resolveBin } from "./config.mjs";
-import { GhLoginUnread } from "./gh-login.mjs";
+import { GhLoginUnread, makeGh } from "./gh-login.mjs";
 import { endTransientStreak, transientStreak, whyOf } from "./github-classifier.mjs";
 import { isTransientExec } from "./transient-github.mjs";
 import { when } from "./when.mjs";
@@ -19,14 +19,18 @@ const STREAK_DIR = path.join(os.homedir(), ".rivet-agents", "readers");
 
 /**
  * When the spent REST budget comes back, in epoch ms, from the headers of a refused call: a refused call costs nothing.
- * Null when GitHub answered (the budget is back), sent no reset, or no repo is set.
- * @param {{ exec?: (file: string, args: string[], opts: { timeout: number }) => Promise<unknown>, ghBin?: string }} [deps]
+ * Null when GitHub answered (the budget is back), sent no reset, no repo is set, or gh's login could not be read.
+ * The call goes with gh's login read once through makeGh (gh-login.mjs): a keychain read that ran out of time sent it
+ * logged out, and the reset it logged was the logged-out budget's, not the account's.
+ * @param {{ exec?: import("./config.mjs").Exec, ghBin?: string, env?: NodeJS.ProcessEnv, pauseMs?: number }} [deps]
  */
-export async function restReset({ exec = makeExec(), ghBin = resolveBin("gh") } = {}) {
+export async function restReset({ exec = makeExec(), ghBin = resolveBin("gh"), env = process.env, pauseMs = 500 } = {}) {
   const repo = defaultRepo();
   if (!repo) return null;
   try {
-    await exec(ghBin, ["api", "-i", `repos/${repo}/actions/runs?per_page=1`, "--jq", ".total_count"], { timeout: 30_000 });
+    // Short pauses: only the logged reset time waits on it.
+    const gh = makeGh(exec, ghBin, { env, pauseMs });
+    await gh(["api", "-i", `repos/${repo}/actions/runs?per_page=1`, "--jq", ".total_count"], { timeout: 30_000 });
     return null;
   } catch (err) {
     const reset = /^x-ratelimit-reset:[ \t]*(\d{9,11})\s*$/im.exec(String(/** @type {any} */ (err)?.stdout ?? ""))?.[1];

@@ -145,7 +145,7 @@ const STORED = "EXISTS (SELECT 1 FROM media WHERE media.sha = ?)";
 
 /**
  * A count every write to what threadRows reads moves, whichever connection or statement makes it, so a thread list
- * read while it holds is still current (2026-10-05: re-reading every thread on each poll ran the machine out of CPU).
+ * read while it holds is still current (re-reading every thread on each poll once ran the machine out of CPU).
  */
 const CHAT_VERSION = `
 CREATE TABLE IF NOT EXISTS chat_version (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL);
@@ -197,7 +197,7 @@ function migrate(db: DatabaseSync): void {
   if (!chat.has("thread_id")) db.exec("ALTER TABLE chat_messages ADD COLUMN thread_id TEXT");
   // Rivet's own photos and video, as JSON { images?, video? }; your live on your chat action's request.
   if (!chat.has("media")) db.exec("ALTER TABLE chat_messages ADD COLUMN media TEXT");
-  // Rivet's ack on your message, { text, at } (say.mjs --ack, 2026-10-06).
+  // Rivet's ack on your message, { text, at } (say.mjs --ack).
   if (!chat.has("ack")) db.exec("ALTER TABLE chat_messages ADD COLUMN ack TEXT");
   db.exec("CREATE INDEX IF NOT EXISTS chat_messages_thread ON chat_messages (thread_id, seq)");
   // When a file was last stored or sent again, in ms (a-18): eviction keeps it MEDIA_KEEP_NEW_MS from then. A row
@@ -230,7 +230,7 @@ function migrate(db: DatabaseSync): void {
   // A PR is one link whatever its case (GitHub's repo names are case-insensitive).
   db.exec("CREATE TABLE IF NOT EXISTS conversation_prs (thread TEXT NOT NULL, pr TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY (thread, pr))");
   db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-  // The conversation each card was filed in (2026-10-09, one conversation per thing): `thread` is a message of it, so a
+  // The conversation each card was filed in (one conversation per thing): `thread` is a message of it, so a
   // merge needs no rewrite here; `posted` is Rivet's message that shows the card in it. The rest is what a later card
   // is matched on when its writer names no conversation.
   db.exec(`CREATE TABLE IF NOT EXISTS card_conversations (

@@ -52,7 +52,7 @@ export function doneCardText(asked: string, items: readonly string[], own = true
   return [`${own ? YOU_ASKED_LABEL : ASKED_LABEL} ${asked}`, ...done].join("\n");
 }
 
-/** A done card's text back in its parts, or null for text that is not one (a card from before 2026-11-24, say). */
+/** A done card's text back in its parts, or null for text that is not one (a card from before done cards, say). */
 export function doneCardParts(text: string): { asked: string; done: string[]; own: boolean } | null {
   const [first = "", ...rest] = text.split("\n");
   const label = [YOU_ASKED_LABEL, ASKED_LABEL].find((each) => first.startsWith(`${each} `));

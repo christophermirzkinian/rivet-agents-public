@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ASK, isTodo, isUpdate, MERGE_READY, PLAN, UPDATE } from "./answers.js";
 import { isRepo, NO_REPO, REPO_RE, setDefaultRepo } from "./repos.js";
 import { NEEDS_YOU } from "./words.js";
+import type { BoxPin } from "./workshops.js";
 
 export { NO_REPO, setDefaultRepo };
 
@@ -702,6 +703,8 @@ export interface BoardResponse {
   board: ServedBoard | null;
   /** Cards and Done rows you minimised, as [key, rev]: out of every count on every phone until the revision changes. */
   minimised?: [string, string][];
+  /** Each chat's box pin (your drag): the team text keeps a chat in its box by it. */
+  boxes?: BoxPin[];
 }
 
 /** A minimised key: a card id, or `reply:<id>` for a Done row. */

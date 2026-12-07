@@ -4,7 +4,7 @@ import type { CommandStore, RetentionCounts } from "./commandstore.js";
 // Retention: once an hour, on the Team room's minute tick.
 
 /**
- * Count-only until the counts and your window are agreed (monitor, 2026-10-28): the sweep logs what it would delete
+ * Count-only until the counts and your window are agreed (monitor): the sweep logs what it would delete
  * and deletes nothing. Turning it on is its own PR.
  */
 export const RETENTION_APPLY = false;

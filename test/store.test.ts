@@ -192,21 +192,8 @@ describe("store migration", () => {
 
 describe("a comment then a pick recorded at one revision", () => {
   const pick = { id: "pick-1", kind: "decision", title: "Which layout?", ask: "A or B?", options: [{ label: "A" }, { label: "B" }] } as Need;
-  const asked = { id: "ask-1", kind: "question", title: "What colour?", ask: "Say a colour." } as Need;
   const reply = (store: Store, need: Need, rev: string, decision: "comment" | "choice", extra: { text?: string; choice?: string }) =>
     store.addReply({ clientId: `client-${need.id}-${rev}-${decision}-${Math.random()}`, itemId: need.id, itemTitle: need.title, decision, rev, item: need, ...extra });
-
-  it("cardAnswer: a comment then a pick at one showing is answered by the pick; comments alone by the first", () => {
-    const store = new Store(mkdtempSync(join(tmpdir(), "rivet-store-")));
-    const since = new Date(Date.now() - 60_000).toISOString();
-    reply(store, pick, "r1", "comment", { text: "Why A?" });
-    reply(store, pick, "r1", "choice", { choice: "A" });
-    expect(store.cardAnswer(pick.id, pick.title, since)).toMatchObject({ decision: "choice", choice: "A" });
-    reply(store, asked, "r1", "comment", { text: "Blue" });
-    reply(store, asked, "r1", "comment", { text: "Or green" });
-    expect(store.cardAnswer(asked.id, asked.title, since)).toMatchObject({ decision: "comment", text: "Blue" });
-    store.close();
-  });
 
   it("answerTimes, answeredCards and handledCards count a comment as the card's answer", () => {
     const store = new Store(mkdtempSync(join(tmpdir(), "rivet-store-")));

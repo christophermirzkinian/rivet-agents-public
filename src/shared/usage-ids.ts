@@ -872,7 +872,7 @@ export function usageArea(entry: UsageId): UsageArea {
 /** The features the folds list: What you used's own, and the ones the app no longer shows. */
 export const FOLD_IDS: readonly UsageId[] = USAGE_IDS.filter((entry) => entry.kind !== "card" && !entry.meta && !entry.signedOut);
 
-/** Used a lot: this many uses (taps, or screens opened) on this many days or more, both devices together (the 2 Nov review). */
+/** Used a lot: this many uses (taps, or screens opened) on this many days or more, both devices together. */
 export const USAGE_LOT_TIMES = 10;
 export const USAGE_LOT_DAYS = 4;
 

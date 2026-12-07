@@ -1,6 +1,5 @@
 import "./media.css";
 
-import { answerText } from "../../../src/shared/conversations.js";
 import type { MediaItem, MediaPage } from "../../../src/shared/media.js";
 import { clock, dayDate } from "../../../src/shared/when.js";
 import { localDay } from "../day.js";
@@ -12,8 +11,6 @@ import { fetchDocument } from "./documents.js";
 import * as feed from "./feed.js";
 import { leaveOverlays } from "./navigation.js";
 import { openImages, openVideo, type LightboxAction } from "./lightbox.js";
-import { discussButton, discussPrefix } from "./discuss.js";
-import { openSheet } from "./sheet.js";
 
 // The Media tab: every photo and video Rivet sent him, on a card or in the chat, newest first and
 // grouped by local day, so a picture is still there after its card is answered or dropped. A tap shows it full size,
@@ -220,8 +217,8 @@ function view(entry: MediaEntry, item: MediaItem): void {
 }
 
 /**
- * Open card: the card itself while it is on the board, else what it asked and the owner's answer. Open chat: the message.
- * None for a file from a card shown before the record, as which card it was is not known.
+ * Open card: the card itself while it is on the board. Open chat: the message. None for a card that has left the
+ * board, or a file from a card shown before the record, as which card it was is not known.
  */
 /** Bumped by every Open card, so only the latest one's board read opens anything. */
 let opening = 0;
@@ -239,45 +236,22 @@ export function sourceAction(item: MediaItem): LightboxAction | undefined {
     };
   }
   const card = item.card;
-  if (!card) return undefined;
+  const onBoard = () => Boolean(card && app.board?.board?.needs.some((need) => need.id === card.id));
+  if (!card || (!card.onBoard && !onBoard())) return undefined;
   return {
     label: "Open card",
     run: () => leaveOverlays(() => {
       const mine = ++opening;
-      const onBoard = () => Boolean(app.board?.board?.needs.some((need) => need.id === card.id));
-      const answered = () =>
-        openSheet(
-          item.title,
-          { mount: (el) => el.replaceChildren(...answerLines(item)), unmount: () => {} },
-          "Close",
-          discussButton(discussPrefix(item.title, "card", [`id ${card.id}`])),
-          {},
-        );
       if (onBoard()) feed.showCard(card.id);
       // Media can know of a card before this app's board does (a card added since its last read): read it, then go.
-      // Nothing opens once the owner has moved on or opened another source meanwhile, or the read failed (signed out, offline).
+      // Nothing opens once the owner has moved on or opened another source meanwhile, the read failed (signed out,
+      // offline), or the card has left the board since.
       else if (card.onBoard) {
         const stamp = navStamp();
         void refreshBoard().then((ok) => {
-          if (!ok || navStamp() !== stamp || mine !== opening) return;
-          if (onBoard()) feed.showCard(card.id);
-          else answered();
+          if (ok && navStamp() === stamp && mine === opening && onBoard()) feed.showCard(card.id);
         });
       }
-      else answered();
     }),
   };
-}
-
-function answerLines(item: MediaItem): HTMLElement[] {
-  const { ask, answer } = item.card!;
-  const lines: HTMLElement[] = [];
-  if (ask) lines.push(h("p", { class: "media-tab-ask" }, ask));
-  if (answer) {
-    lines.push(
-      h("p", { class: "media-tab-answer" }, answerText({ ...answer, itemTitle: item.title })),
-      h("p", { class: "media-tab-answered" }, `You answered ${dayLabel(answer.at).replace(/^Today$/, "today").replace(/^Yesterday$/, "yesterday")} at ${clockLabel(answer.at)}.`),
-    );
-  } else lines.push(h("p", { class: "media-tab-answer" }, "This card has left the board. No answer from you is on record."));
-  return lines;
 }

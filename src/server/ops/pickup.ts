@@ -140,12 +140,15 @@ export function planPickups(input: {
     const repo = status.repo ?? (keyRepo === NO_REPO ? undefined : keyRepo);
     return repo ? chats.has(`${repo.toLowerCase()}\n${status.chat}`) : names.has(status.chat);
   };
+  // The monitor's own record under way, with no chat or one the crew does not list, is its own while its done-by is
+  // ahead: neither the orphan rule nor new trouble takes it; the late sweep does once that passes.
+  const monitorHeld = (status: OpsStatus): boolean => underWay(status) && status.by === input.monitorChat && Date.parse(status.dueAt ?? "") > at;
   const reds = new Map(input.red.map((item) => [itemId(item), item]));
   for (const status of input.statuses) {
     const id = itemId(status);
     if (!underWay(status) || status.kind === "coming" || input.held.has(id)) continue;
     const item = reds.get(id);
-    if (!input.workers.length || isLive(status)) continue;
+    if (!input.workers.length || isLive(status) || monitorHeld(status)) continue;
     const since = input.state.absent[id] ?? iso;
     if (age(since) >= ORPHAN_MS && age(status.updatedAt) >= ORPHAN_MS) orphans.push(status);
     else state.absent[id] = since;
@@ -171,7 +174,7 @@ export function planPickups(input: {
     // A record naming a live chat stays its owner when the item's trouble start moves on. A parked one has no owner,
     // whatever chat it still names: new trouble is past what was parked.
     const named = recordOf(item, input.statuses);
-    const record = named && named.state !== "parked" && isLive(named) ? named : recordOf(item, input.statuses, item.since);
+    const record = named && named.state !== "parked" && (isLive(named) || monitorHeld(named)) ? named : recordOf(item, input.statuses, item.since);
     if (input.held.has(id)) continue;
     const status = record && orphaned.has(id) ? { ...record, state: "backlog" as const } : record;
     if (isOwned(item, status, input.workers) || (underWay(status) && status?.by === HANDLER_BY) || inFlight.has(id)) continue;

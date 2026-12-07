@@ -36,7 +36,7 @@ describe("resolveConversation", () => {
   });
 
   it("an unknown id is refused; no mention or two mentions go to Updates; exactly one mention files it there", () => {
-    // 2026-11-16: a reply filed in Updates showed nowhere.
+    // A reply filed in Updates once showed nowhere.
     expect(resolveConversation({ id: "new", replyTo: "gone", text: "x" }, deps(["c1"]))).toEqual({ thread: "", via: "unknown" });
     // A card answer from before conversations has no message: a reply to it starts one, as it always did.
     expect(resolveConversation({ id: "new", replyTo: "old-reply", text: "x" }, deps(["c1"]))).toEqual({ thread: "new", via: "new" });
