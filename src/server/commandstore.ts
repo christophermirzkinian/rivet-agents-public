@@ -492,6 +492,8 @@ const STOP_LINE = /^Stop [^:\n]+: /;
  * from before it, when the 2026-10-20 rule made it a misfiled ask.
  */
 export const TOPIC_LINES_STAY_FROM = Date.parse("2026-11-17T00:00:00.000Z");
+/** Card filings that post no line of Rivet's: an answer filing its card where it is, and a say card's own line. */
+export const SILENT_FILINGS: readonly string[] = ["answer", "say"];
 
 /** One conversation splitting off: its root message, the conversation it leaves, and the messages and cards that move. */
 export interface SplitGroup {
@@ -1125,9 +1127,40 @@ export class CommandStore {
     );
   }
 
-  /** Records Rivet's message that shows the card in its conversation. */
+  /**
+   * Records Rivet's message that shows the card in its conversation. The filing follows that line, so one a split moved
+   * while its filing went unrecorded is filed where the line now is.
+   */
   setCardPosted(card: string, message: string): void {
-    this.db.prepare("UPDATE card_conversations SET posted = ? WHERE card = ?").run(message, card);
+    this.db
+      .prepare("UPDATE card_conversations SET posted = ?1, thread = COALESCE((SELECT COALESCE(thread_id, id) FROM chat_messages WHERE id = ?1), thread) WHERE card = ?2")
+      .run(message, card);
+  }
+
+  /**
+   * Cards filed by a board write whose line was never recorded: the write threw after the filing, so the next board
+   * write finishes it, after a restart too. An answer's or a say card's filing posts no line on purpose.
+   */
+  unpostedCards(): Set<string> {
+    const marks = SILENT_FILINGS.map(() => "?").join(", ");
+    const rows = this.db.prepare(`SELECT card FROM card_conversations WHERE posted IS NULL AND via NOT IN (${marks})`).all(...SILENT_FILINGS) as Row[];
+    return new Set(rows.map((row) => row.card as string));
+  }
+
+  /**
+   * Rivet's newest line showing `card` since its filing, in whichever conversation a split has since moved it to: one
+   * written though the filing never recorded it. A line from an earlier filing (the card dropped and added again) is not
+   * this one.
+   */
+  postedLine(card: string): { id: string; thread: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT m.id, COALESCE(m.thread_id, m.id) AS thread FROM chat_messages m JOIN card_conversations c ON c.card = ?1
+          WHERE m.sender = 'rivet' AND m.media IS NOT NULL AND json_extract(m.media, '$.posted.id') = ?1 AND m.at >= c.at
+          ORDER BY m.seq DESC LIMIT 1`,
+      )
+      .get(card) as Row | undefined;
+    return row ? { id: row.id as string, thread: row.thread as string } : null;
   }
 
   /**

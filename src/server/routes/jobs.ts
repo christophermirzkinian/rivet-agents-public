@@ -30,6 +30,7 @@ import { hasBearer, HttpError, json, readJson, requireBearer, requireSameOrigin 
 import { JOB_NOTE_PREFIX, type JobOutcome } from "../jobs.js";
 import { pushFailing } from "./schedules.js";
 import { redactBody, redactLog } from "../redact.js";
+import { guardedInterval } from "../timers.js";
 import type { Router } from "./router.js";
 
 // Your own jobs. Rivet sets one with the board token once you say Yes on its confirm card; the phone pauses, runs or
@@ -125,8 +126,8 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
     return null;
   });
 
-  const timer = setInterval(sweep, SWEEP_MS);
-  timer.unref();
+  // Guarded: a database error thrown in a timer would exit the server; the next minute sweeps again.
+  const timer = guardedInterval(sweep, SWEEP_MS, "jobs", logger);
   router.onClose(() => clearInterval(timer));
 
   /** An earlier try under this clientId: the same request gets its answer again, anything else a 409. */

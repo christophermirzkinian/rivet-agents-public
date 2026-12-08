@@ -15,6 +15,7 @@ import {
   BOARD_TOKEN,
   BRIDGE_TOKEN,
   browser,
+  deviceCodeFor,
   ENROLL_TOKEN,
   EXAMPLE_BOARD,
   ORIGIN,
@@ -909,7 +910,7 @@ describe("passkey boundary", () => {
     expect((await registerOptions(browser(""), { code: "ABCDEFGH" })).status).toBe(403);
   });
 
-  it("offers registration for the unspent enrol token, a session and a fresh device code", async () => {
+  it("offers registration for the unspent enrol token and a fresh device code, never a session alone", async () => {
     const enrol = await registerOptions(browser(""), { code: ENROLL_TOKEN });
     expect(enrol.status).toBe(200);
     const body = (await enrol.json()) as { flowId: string; options: { rp: { id: string }; authenticatorSelection: Record<string, string> } };
@@ -917,12 +918,10 @@ describe("passkey boundary", () => {
     expect(body.options.rp.id).toBe("localhost");
     expect(body.options.authenticatorSelection).toMatchObject({ residentKey: "required", userVerification: "required" });
 
-    expect((await registerOptions(browser(cookie))).status).toBe(200);
+    // A copied session cookie must not add a passkey that could then answer a remove's check.
+    expect((await registerOptions(browser(cookie))).status).toBe(401);
 
-    const device = await fetch(`${server.base}/api/auth/device-code`, { method: "POST", headers: browser(cookie), body: "{}" });
-    expect(device.status).toBe(200);
-    const { code } = (await device.json()) as { code: string };
-    expect(code).toMatch(/^[A-Z2-9]{8}$/);
+    const code = deviceCodeFor(server, cookie);
     expect((await registerOptions(browser(""), { code })).status).toBe(200);
     expect((await registerOptions(browser(""), { code: code.toLowerCase() })).status).toBe(200);
   });
@@ -933,8 +932,10 @@ describe("passkey boundary", () => {
   });
 
   it("device codes need a session", async () => {
-    const response = await fetch(`${server.base}/api/auth/device-code`, { method: "POST", headers: browser(""), body: "{}" });
-    expect(response.status).toBe(401);
+    for (const path of ["/api/auth/device-code/options", "/api/auth/device-code"]) {
+      const response = await fetch(`${server.base}${path}`, { method: "POST", headers: browser(""), body: path.endsWith("options") ? "{}" : JSON.stringify({ flowId: "x".repeat(24), response: { id: "abc" } }) });
+      expect(response.status).toBe(path.endsWith("options") ? 401 : 400);
+    }
   });
 
   it("login options require user verification and a verify needs a live flow", async () => {
@@ -961,8 +962,7 @@ describe("passkey boundary", () => {
 describe("device session", () => {
   const post = (to: TestServer, code: unknown, headers = browser("")) =>
     fetch(`${to.base}/api/auth/device-session`, { method: "POST", headers, body: JSON.stringify(code === undefined ? {} : { code }) });
-  const newCode = async (to: TestServer) =>
-    ((await (await fetch(`${to.base}/api/auth/device-code`, { method: "POST", headers: browser(to.cookie()), body: "{}" })).json()) as { code: string }).code;
+  const newCode = async (to: TestServer) => deviceCodeFor(to, to.cookie());
   const madeByCode = (to: TestServer): number => {
     const db = new DatabaseSync(join(to.dataDir, "rivet.sqlite"));
     const row = db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE via = 'device-code'").get() as { n: number };
@@ -1267,7 +1267,8 @@ describe("device session", () => {
 
   describe("a session a code made is the weaker one", () => {
     const byCode = async (to: TestServer) => (await post(to, await newCode(to))).headers.get("set-cookie")!.split(";")[0]!;
-    const mint = (to: TestServer, value: string) => fetch(`${to.base}/api/auth/device-code`, { method: "POST", headers: browser(value), body: "{}" });
+    // Add a device's first half, where a session is refused before any passkey is asked.
+    const mint = (to: TestServer, value: string) => fetch(`${to.base}/api/auth/device-code/options`, { method: "POST", headers: browser(value), body: "{}" });
     const options = (to: TestServer, value: string, body: unknown = {}) =>
       fetch(`${to.base}/api/auth/register/options`, { method: "POST", headers: browser(value), body: JSON.stringify(body) });
     const rows = (to: TestServer, sql: string): Record<string, unknown>[] => {
@@ -1315,15 +1316,15 @@ describe("device session", () => {
       }
     });
 
-    it("sets up no passkey on its own word, where a passkey's session still does", async () => {
+    it("sets up no passkey on its own word, nor does a passkey's session", async () => {
       const laptop = await byCode(on);
       const refused = await options(on, laptop);
       expect(refused.status).toBe(401);
       expect(await refused.json()).not.toHaveProperty("flowId");
       expect((await options(on, laptop, { code: "ZZZZ2222" })).status).toBe(403);
       expect(on.app.store.listCredentials()).toHaveLength(0);
-      expect((await options(on, on.cookie())).status).toBe(200);
-      // As a signed-out window would, it needs a code from a device signed in with a passkey.
+      expect((await options(on, on.cookie())).status).toBe(401);
+      // As a signed-out window would, each needs a code from a device signed in with a passkey.
       expect((await options(on, laptop, { code: await newCode(on) })).status).toBe(200);
     });
 

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { AuditEntry } from "../src/shared/command.js";
 import { defaultPicks, effortOnModel, effortsFor, jobOf, MODEL_JOBS, modelPicksSchema, type ModelSettingsResponse } from "../src/shared/models.js";
-import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, putBoard, startServer, type TestServer } from "./helpers.js";
+import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, deviceCodeFor, putBoard, startServer, type TestServer } from "./helpers.js";
 
 let server: TestServer;
 let cookie: string;
@@ -182,7 +182,7 @@ describe("saving the picks", () => {
       await server.close();
       server = await startServer({ RIVET_DEVICE_SESSION: "on" });
       cookie = server.cookie();
-      const { code } = (await (await fetch(`${server.base}/api/auth/device-code`, { method: "POST", headers: browser(cookie), body: "{}" })).json()) as { code: string };
+      const code = deviceCodeFor(server, cookie);
       const signedIn = await fetch(`${server.base}/api/auth/device-session`, { method: "POST", headers: browser(""), body: JSON.stringify({ code }) });
       expect(signedIn.status).toBe(200);
       const made = signedIn.headers.get("set-cookie")!.split(";")[0]!;

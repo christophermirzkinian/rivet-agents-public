@@ -8,6 +8,7 @@ import type { OpsDismissal } from "../../../src/shared/ops-dismiss.js";
 import { boardSchema, type PushConfigResponse, type Reply } from "../../../src/shared/board.js";
 import { DEFAULT_CHAT_SEND_DELAY, type AuditEntry } from "../../../src/shared/command.js";
 import type { ConversationsResponse } from "../../../src/shared/conversations.js";
+import type { PasskeysResponse } from "../../../src/shared/passkeys.js";
 import type { ClaudeUsageSnapshot, FlySnapshot, GithubSnapshot, Health, MacSnapshot, OpsResponse, TimelineResponse } from "../../../src/shared/ops.js";
 import { defaultPicks, MODEL_JOBS, picksFromFile, type ModelPicks, type ModelSettingsResponse } from "../../../src/shared/models.js";
 import { BEHAVIOURS, type BehaviourRow } from "../../../src/shared/behaviours.js";
@@ -667,6 +668,13 @@ const jobs: JobsResponse = {
   limits: { active: 2, maxActive: 10, tasksToday: 1, maxTasksToday: 6 },
 };
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+let removing: string | null = null;
+let passkeys: PasskeysResponse["passkeys"] = [
+  { key: "1".repeat(64), addedAt: new Date(now.getTime() - 36 * DAY_MS).toISOString(), lastUsedAt: new Date(now.getTime() - 9 * DAY_MS).toISOString(), current: false, addedFrom: null },
+  { key: "2".repeat(64), addedAt: new Date(now.getTime() - 12 * DAY_MS).toISOString(), lastUsedAt: null, current: false, addedFrom: "1".repeat(64) },
+  { key: "3".repeat(64), addedAt: new Date(now.getTime() - 3 * DAY_MS).toISOString(), lastUsedAt: new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString(), current: true, addedFrom: null },
+];
 const passThrough = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(input);
@@ -707,6 +715,21 @@ window.fetch = async (input, init) => {
   }
   else if (url.startsWith("/api/settings/push")) body = method === "PUT" ? { ...pushSettings, ...JSON.parse(String(init?.body)) } : pushSettings;
   else if (url === "/api/settings/chat-send-delay") body = method === "PUT" ? (sendDelay = JSON.parse(String(init?.body))) : sendDelay;
+  // Settings › Passkeys; &passkeys=one shows the only passkey, which has no Remove. One older sign-in names no passkey.
+  else if (url === "/api/passkeys") {
+    body = new URLSearchParams(location.search).get("passkeys") === "one"
+      ? { passkeys: [{ ...passkeys.at(-1)!, addedFrom: null }], lastRemovable: false, unlinked: 0 }
+      : { passkeys, lastRemovable: false, unlinked: 1 };
+  }
+  // The passkey check between the two halves is the browser's own; the preview's remove takes the key it was asked for.
+  else if (url === "/api/auth/passkeys/remove/options" && method === "POST") {
+    removing = (JSON.parse(String(init?.body)) as { key: string }).key;
+    body = { flowId: "preview-remove-flow-0000", options: { challenge: "cHJldmlldw", allowCredentials: [], userVerification: "required" } };
+  }
+  else if (url === "/api/auth/passkeys/remove" && method === "POST") {
+    passkeys = passkeys.filter((passkey) => passkey.key !== removing);
+    body = { ended: 1 };
+  }
   else if (url === "/api/behaviours") body = { behaviours: behaviourRows };
   else if (url.startsWith("/api/workers")) body = workers;
   else if (url.startsWith("/api/replies")) body = { replies };

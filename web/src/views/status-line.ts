@@ -32,7 +32,15 @@ export interface StatusPart {
 }
 
 let schedules: SchedulesResponse | null = null;
+/**
+ * Letting go of the line and taking it again starts a new read while an earlier one may be out: a read lands only when
+ * no read sent after it has landed, so an older list never replaces a newer one, and a failed newer read still lets an
+ * older list land. A session reset drops every read still out.
+ */
+let schedulesSent = 0;
+let schedulesLanded = 0;
 onSessionReset(() => {
+  schedulesLanded = schedulesSent;
   schedules = null;
 });
 
@@ -168,8 +176,12 @@ async function loadSchedules(): Promise<void> {
   const named = () => (countedSchedules() ?? []).map((schedule) => schedule.id).join("|");
   const was = schedulesOwned(count());
   const wasNamed = named();
+  const mine = ++schedulesSent;
   try {
-    schedules = await scheduleApi.get();
+    const next = await scheduleApi.get();
+    if (mine <= schedulesLanded) return;
+    schedulesLanded = mine;
+    schedules = next;
   } catch {
     // The line leaves the part out until a load works; the Schedules tab says why.
     return;

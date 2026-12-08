@@ -22,6 +22,9 @@ const SUBMIT_ENTER_AT = 2;
 const INTERRUPT_SETTLE_MS = 400;
 const RULE_RE = /^\s*─{10,}\s*$/;
 const PROMPT_RE = /^\s*[│|]?\s*[❯>]/;
+const MENU_RE = /^\s*[│|]?\s*[❯>]\s*\d+\.\s/;
+const CODEX_PROMPT_RE = /^›(\s|$)/;
+const CODEX_MENU_RE = /^›\s*\d+\.\s/;
 /** How much of a line's end the input is searched for: enough not to match by chance, short enough to fit a wrap. */
 const NEEDLE_CHARS = 24;
 
@@ -53,13 +56,29 @@ export function runnerTerminal(raw) {
   };
 }
 
+/** @typedef {"submitted" | "in-input" | "unknown"} SubmitState */
+
+/** The end of a line, as an input that holds it shows it. @param {string} line */
+const needleOf = (line) => line.replace(/\s+/g, "").slice(-NEEDLE_CHARS);
+
 /**
- * Whether a typed line left Claude's input box, read from the screen. The box is the rows between the last two full
- * width rules. "unknown" when there is no such box, so a screen not understood is never counted as submitted.
- * @param {string[]} screen @param {string} line
- * @returns {"submitted" | "in-input" | "unknown"}
+ * An input whose first row is a numbered choice: our own line only when the line starts with that row and the input
+ * ends with it. Anything else is a menu drawn there, which an Enter would answer, so it is never "in-input", even when
+ * a short line is part of a choice's text ("Yes", "No", "Quit").
+ * @param {string} first the first row, its prompt removed @param {string} box the input, whitespace removed
+ * @param {string} line @returns {SubmitState}
  */
-export function submitState(screen, line) {
+function numberedState(first, box, line) {
+  const head = first.replace(/\s+/g, "");
+  return head && line.replace(/\s+/g, "").startsWith(head) && box.endsWith(needleOf(line)) ? "in-input" : "unknown";
+}
+
+/**
+ * Claude's input box, which GitHub Copilot's CLI draws the same way (1.0.123): the rows between the last two full
+ * width rules, the first starting with its prompt. "unknown" when there is no such box.
+ * @param {string[]} screen @param {string} line @returns {SubmitState}
+ */
+function ruledBoxState(screen, line) {
   const rules = screen.flatMap((row, at) => (RULE_RE.test(row) ? [at] : []));
   if (rules.length < 2) return "unknown";
   const rows = screen.slice(rules[rules.length - 2] + 1, rules[rules.length - 1]);
@@ -67,8 +86,52 @@ export function submitState(screen, line) {
   if (!PROMPT_RE.test(rows[0] ?? "") || screen.slice(rules[rules.length - 1] + 1).some((row) => PROMPT_RE.test(row))) return "unknown";
   const box = rows.join("").replace(/\s+/g, "");
   if (box.includes("[Pastedtext")) return "in-input";
-  const needle = line.replace(/\s+/g, "").slice(-NEEDLE_CHARS);
+  if (MENU_RE.test(rows[0])) return numberedState(rows[0].replace(PROMPT_RE, ""), box, line);
+  const needle = needleOf(line);
   return needle && box.includes(needle) ? "in-input" : "submitted";
+}
+
+/**
+ * Codex's composer (0.162): no rules, a `›` at the row's start and the line's own wrap below it, then a blank row and
+ * the footer. The lines a chat already took are drawn with the same `›` above it, so the composer is the last such
+ * block, and only with a footer below it: a block at the screen's foot is history with the composer not drawn. A line
+ * shorter than the needle is read only at the composer's end, as an empty one shows a placeholder it could be part of.
+ * "unknown" when there is no composer.
+ * @param {string[]} screen @param {string} line @returns {SubmitState}
+ */
+function codexComposerState(screen, line) {
+  const top = screen.findLastIndex((row) => CODEX_PROMPT_RE.test(row));
+  if (top < 0) return "unknown";
+  const end = screen.findIndex((row, at) => at > top && row.trim() === "");
+  if (end < 0 || !screen.slice(end).some((row) => row.trim() !== "")) return "unknown";
+  const box = screen.slice(top, end).join("").replace(/^›/, "").replace(/\s+/g, "");
+  if (box.includes("[PastedContent")) return "in-input";
+  if (CODEX_MENU_RE.test(screen[top])) return numberedState(screen[top].replace(/^›/, ""), box, line);
+  const needle = needleOf(line);
+  const held = needle.length < NEEDLE_CHARS ? box.endsWith(needle) : box.includes(needle);
+  return needle && held ? "in-input" : "submitted";
+}
+
+/** Each provider's read of its own input, by the provider names the runners list. */
+const SUBMIT_READS = Object.freeze({ claude: ruledBoxState, copilot: ruledBoxState, codex: codexComposerState });
+
+/** Whether a chat on `provider` has a screen this can read a submit from. @param {unknown} provider */
+export const readsSubmit = (provider) => typeof provider === "string" && Object.hasOwn(SUBMIT_READS, provider);
+
+/** The provider the rows name, or null when they name none or more than one: then nobody knows which screen it is. @param {any[]} rows */
+const onlyProvider = (rows) => {
+  const providers = new Set(rows.map((chat) => chat.provider));
+  return providers.size === 1 ? [...providers][0] : null;
+};
+
+/**
+ * Whether a typed line left the input, read from the chat's screen as its provider draws it. "unknown" for a screen
+ * not understood or a provider with no read, so neither is ever counted as submitted.
+ * @param {string[]} screen @param {string} line @param {string} [provider]
+ * @returns {SubmitState}
+ */
+export function submitState(screen, line, provider = "claude") {
+  return readsSubmit(provider) ? SUBMIT_READS[/** @type {keyof typeof SUBMIT_READS} */ (provider)](screen, line) : "unknown";
 }
 
 /**
@@ -117,19 +180,20 @@ export function createChatRunner(deps) {
     /**
      * Types one line and presses Enter: taken input counts as delivered and is never typed again. Only a screen that
      * moved and shows the line gone from the input confirms it: one unchanged since before the line went in is an agent
-     * that has not read it. Only Claude's screen has the box this reads, so any other chat is typed to and left
-     * unconfirmed.
+     * that has not read it. Each provider's screen is read its own way (submitState); a chat on any other, or one the
+     * list cannot name, is typed to and left unconfirmed.
      * @param {string} name @param {string} line
      * @returns {Promise<{ confirmed: boolean, stages: string[] }>}
      */
     async send(name, line) {
-      const claude = await rows()
-        .then((doc) => doc.some((/** @type {any} */ chat) => chat?.name === name && chat.provider === "claude"))
-        .catch(() => false);
-      const before = claude ? await read(name, SUBMIT_READ_LINES).then((screen) => screen.join("\n")).catch(() => null) : null;
+      const provider = await rows()
+        .then((doc) => onlyProvider(doc.filter((/** @type {any} */ chat) => chat?.name === name)))
+        .catch(() => null);
+      const reads = readsSubmit(provider);
+      const before = reads ? await read(name, SUBMIT_READ_LINES).then((screen) => screen.join("\n")).catch(() => null) : null;
       // The line goes on stdin, never in the runner's arguments.
       await run(["send", name, "--text-file", "-"], SEND_TIMEOUT_MS, line);
-      if (!claude) return { confirmed: false, stages: ["accepted"] };
+      if (!reads) return { confirmed: false, stages: ["accepted"] };
       for (let poll = 0; poll < SUBMIT_POLLS; poll += 1) {
         await sleep(SUBMIT_POLL_MS);
         let screen;
@@ -138,7 +202,7 @@ export function createChatRunner(deps) {
         } catch {
           continue;
         }
-        const state = submitState(screen, line);
+        const state = submitState(screen, line, provider);
         if (state === "submitted" && before !== null && screen.join("\n") !== before) return { confirmed: true, stages: ["accepted", "submitted"] };
         if (state === "in-input" && poll === SUBMIT_ENTER_AT) await run(["send", name, "--text", ""], READ_TIMEOUT_MS).catch(() => {});
       }

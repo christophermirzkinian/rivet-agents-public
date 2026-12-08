@@ -54,7 +54,7 @@ beforeEach(() => {
       if (init.method === "POST") posts.push(url);
       if (url === "/api/me") return Promise.resolve(json(me, meStatus));
       if (url === "/api/settings/push") return Promise.resolve(json(DEFAULT_PUSH));
-      if (url === "/api/auth/device-code") return Promise.resolve(json({ error: "sign in with a passkey to add a device" }, 403));
+      if (url === "/api/auth/device-code/options") return Promise.resolve(json({ error: "sign in with a passkey to add a device" }, 403));
       if (url === "/api/auth/device-sessions/revoke") return Promise.resolve(revoke());
       return Promise.resolve(json({ error: "not found" }, 404));
     }),
@@ -126,7 +126,7 @@ describe("Sign out desktop apps", () => {
     const { root, named, unmount } = await mountSettings();
     named("Add a device")!.click();
     await flush();
-    expect(posts).toEqual(["/api/auth/device-code"]);
+    expect(posts).toEqual(["/api/auth/device-code/options"]);
     expect(named("Add a device")).toBeNull();
     expect(root.querySelector(".device")!.textContent).toContain("Add a device from a phone or computer signed in with a passkey.");
     expect(document.body.textContent).not.toMatch(/sign in with a passkey to add a device/i);

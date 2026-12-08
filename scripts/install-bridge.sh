@@ -63,13 +63,19 @@ NODE="$(command -v node || true)"
 
 case "$ACTION" in
   uninstall)
+    # Every step runs, and the uninstall fails if any did: a job left loaded never reads as removed.
+    STATUS=0
     for label in "$BRIDGE_LABEL" "$SERVER_LABEL"; do
-      unload "$label"
-      rm -f "$(plist_of "$label")"
-      echo "Removed $label."
+      if unload "$label" && rm -f "$(plist_of "$label")"; then
+        echo "Removed $label."
+      else
+        echo "$label is not fully removed." >&2
+        STATUS=1
+      fi
     done
     echo "The copy in $APP, your data in $DATA and the logs in $LOGS are left in place."
-    exit 0
+    [ "$STATUS" -eq 0 ] || echo "Run --uninstall again." >&2
+    exit "$STATUS"
     ;;
   status)
     for label in "$SERVER_LABEL" "$BRIDGE_LABEL"; do

@@ -848,6 +848,9 @@ function mergeUnresolved(command, commands) {
 // - one whole quoted word with nothing for the shell to expand, the value of --title, --body or --comment of a plain
 //   `gh pr|issue create|edit|comment|close|review`, or of -m of a plain `git commit`;
 // - the body of a quoted heredoc (`<<'EOF'`) of a data command, bar tee, a REST or GraphQL call and gh outside pr/issue;
+// - a message to a chat or for the owner to read, by messageValues() below: the value of --text of `rivet-chat.mjs send` and
+//   `say.mjs`, or of --prompt of `rivet-chat.mjs new`, and the quoted heredoc a plain `rivet-chat.mjs send … --text-file -`
+//   reads, with nothing chained after it;
 // and every other command is a data command or one of the fixed programs below, every file the line writes ends .md,
 // .txt or .log, and nothing on it copies or moves a file (the text must not land where a listed script is run or
 // imported from). With that text cut out, the rest must mention no merge at all. The lists are fixed by the owner's
@@ -944,8 +947,86 @@ function fixedProgram(record) {
   const [head, ...args] = words;
   if (head === "sleep") return args.length === 1 && /^\d+$/.test(args[0]);
   // node's own options come before the script; a `{` or `}` word is a function's body.
-  if (head === "node") return BESIDE_SCRIPTS.has((args[0] ?? "").replace(/^\.\//, "")) && !args.some((a) => a === "{" || a === "}");
+  if (head === "node") return (BESIDE_SCRIPTS.has((args[0] ?? "").replace(/^\.\//, "")) || sayPath(args[0] ?? "")) && !args.some((a) => a === "{" || a === "}");
   return plainAlone(record);
+}
+
+// The owner's message script joins the fixed programs on the monitor's word: only under the home folder, written
+// with `~` or in full.
+const SAY_SCRIPT = "rivet-rivet/scripts/say.mjs";
+function sayPath(word) {
+  const home = homedir().replace(/\/+$/, "");
+  return word === `~/${SAY_SCRIPT}` || (home !== "" && word === `${home}/${SAY_SCRIPT}`);
+}
+
+/** A plain message call (`node scripts/rivet-chat.mjs send|new …`, or the owner's message script): its verb and text option, or null. */
+function messageCall(record) {
+  const { words, spans, assigns, wrappers } = record;
+  if (words[0] !== "node" || !bareName(record) || assigns.length || wrappers.length || !spans || spans[1]) return null;
+  if (sayPath(words[1] ?? "")) return { verb: "say", from: 2, flag: "--text" };
+  // The verb typed out: rivet-chat reads it as the first word.
+  if ((words[1] ?? "").replace(/^\.\//, "") !== "scripts/rivet-chat.mjs" || spans[2]) return null;
+  // A Claude chat of this repo, whose own calls pass this hook: another repo's chat, or a Codex one, runs none of it.
+  // `new` names its repo and provider; `send` names a chat, found in rivet-chat's registry as rivet-chat finds it.
+  const value = (flag) => words.flatMap((w, k) => (k > 2 && words[k - 1] === flag ? [w] : []));
+  const repos = value("--repo");
+  if (words.some((w) => /^--(?:repo|provider)=/.test(w)) || repos.some((r) => r !== "example-repo")) return null;
+  if (words[2] === "send") return sentToThisRepo(words[3] ?? "", repos[0]) ? { verb: "send", from: 3, flag: "--text" } : null;
+  if (words[2] === "new" && repos.length === 1 && value("--provider").every((p) => p === "claude")) return { verb: "new", from: 3, flag: "--prompt" };
+  return null;
+}
+
+/** The chat `send` names (its worktree path, its session or its name, as findChat() in chat-runner.mjs reads it) is one
+ * Claude chat of this repo in rivet-chat's registry, whose worktree holds this hook: the registry's `repo` is the
+ * caller's word (`adopt --repo`). Only a plain file is read (a FIFO would hold the hook past its time), and capped;
+ * rivet-chat itself sends nothing through a link. Any doubt is no. */
+const REGISTRY_MAX = 16 * 1024 * 1024;
+function sentToThisRepo(ref, repo) {
+  if (!/^[\w./@:-]+$/.test(ref) || ref.startsWith("-")) return false;
+  const registry = join(homedir(), ".rivet", "chats", "registry.json");
+  let chats;
+  try {
+    const stat = statSync(registry);
+    if (!stat.isFile() || stat.size > REGISTRY_MAX) return false;
+    chats = Object.values(JSON.parse(readFileSync(registry, "utf8")).chats ?? {});
+  } catch {
+    return false;
+  }
+  const byPath = isAbsolute(ref) ? chats.filter((e) => e?.worktree === resolve(ref)) : [];
+  const bySession = chats.filter((e) => e?.session === ref);
+  const byName = chats.filter((e) => e?.name === ref && (!repo || String(e.repo).toLowerCase() === repo.toLowerCase()));
+  const entry = byPath.length ? byPath[0] : bySession.length === 1 ? bySession[0] : byName.length === 1 ? byName[0] : null;
+  if (entry?.repo !== "example-repo" || entry.provider !== "claude" || typeof entry.worktree !== "string" || !isAbsolute(entry.worktree)) return false;
+  try {
+    return statSync(join(entry.worktree, ".claude", "hooks", "hard-lines.mjs")).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// rivet-chat types the text into the chat's input, where a line that starts with `!` runs in the shell with no hook
+// at all, and one that starts with `/` is a command of the chat's own: such text is never cut, and nor is text with
+// a control key in it (Ctrl-A moves to the line's start, Escape and the rest edit the input), only tabs and newlines.
+const messageText = (text) => !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Zl}\p{Zp}]/u.test(text) && !/^[^\S\n]*[!/]/m.test(text);
+
+/** The text of a message call: each whole quoted word with nothing to expand after its typed-out text option. */
+function messageValues(record) {
+  const call = messageCall(record);
+  if (!call) return [];
+  const { words, spans } = record;
+  const out = [];
+  for (let k = call.from + 1; k < words.length; k += 1) {
+    if (spans[k] && !spans[k - 1] && words[k - 1] === call.flag && !/[$\u0000\u0001]/.test(words[k]) && messageText(words[k])) out.push({ k, ...spans[k] });
+  }
+  return out;
+}
+
+/** A plain `rivet-chat.mjs send … --text-file -`, whose stdin is the message it types into the chat. */
+function messageFromStdin(record) {
+  const call = messageCall(record);
+  if (call?.verb !== "send") return false;
+  const { words, spans } = record;
+  return words.some((w, k) => k > call.from && w === "-" && words[k - 1] === "--text-file" && !spans[k] && !spans[k - 1]);
 }
 
 /** Says which words of a plain gh pr/issue text call or git commit are the options that take text, or null. */
@@ -979,17 +1060,30 @@ function quotedTextOnly(command, commands) {
   if (!commands.every((record) => (isData(record) && quiet(record)) || fixedProgram(record))) return false;
   if (commands.some(({ words }) => MOVERS.has(words[0]) || (words[0] === "git" && gitWords(words.slice(1))[0] === "mv"))) return false;
   if (!writes.every((to) => to === "/dev/null" || TEXT_FILE.test(to))) return false;
+  // A `send` is judged by rivet-chat's registry as it is now: another rivet-chat call before it on the line (`new`,
+  // `adopt`) can change which chat its name finds, so with two on the line no send's text is cut.
+  const chatCalls = commands.filter(({ words }) => words[0] === "node" && (words[1] ?? "").replace(/^\.\//, "") === "scripts/rivet-chat.mjs").length;
   const cuts = [];
   const skipped = new Map(); // a record → the places of its words that are text
   for (const record of commands) {
-    const values = textValues(record).filter((value) => value.src === command);
+    const said = chatCalls < 2 || messageCall(record)?.verb !== "send" ? messageValues(record) : [];
+    const values = [...textValues(record), ...said].filter((value) => value.src === command);
     if (values.length) skipped.set(record, new Set(values.map(({ k }) => k)));
     cuts.push(...values);
   }
   const bodies = new Set(); // the places in `inputs` of the heredoc bodies that are text
   for (const doc of literal) {
     const owner = fed[doc.input];
-    if (doc.src !== command || !owner || "start" in owner || !isData(owner) || callsApi(owner) || !bareName(owner)) continue;
+    if (doc.src !== command || !owner || "start" in owner) continue;
+    // A message read from stdin: only the pipe from it may follow (`| tail -1`), never another command. A later read
+    // of the line may have made `fed` (another rule's), so the owner is found by its words, at its first place.
+    const at = commands.findIndex(({ words }) => words.length === owner.words.length && words.every((w, k) => w === owner.words[k]));
+    if (chatCalls < 2 && messageFromStdin(owner) && messageText(inputs[doc.input] ?? "!") && at >= 0 && commands.slice(at + 1).every((record) => record.piped)) {
+      bodies.add(doc.input);
+      cuts.push(doc);
+      continue;
+    }
+    if (!isData(owner) || callsApi(owner) || !bareName(owner)) continue;
     if (owner.words[0] === "gh" && !/^(?:pr|issue)$/.test(ghWords(owner.words.slice(1))[0] ?? "")) continue;
     bodies.add(doc.input);
     cuts.push(doc);

@@ -143,8 +143,48 @@ test("a line still in the input gets one more Enter", async () => {
   assert.equal(calls.filter((c) => c.args.join(" ") === "send site-fix --text ").length, 1);
 });
 
-test("a chat that is not Claude is typed to and left unconfirmed", async () => {
-  const { runner, calls } = harness({ rows: [{ ...ROW, provider: "codex" }] });
+/** Codex's screen: the lines it took above the composer with the same `›`. @param {string} input @param {string | null} [taken] */
+const CODEX_SCREEN = (input, taken = null) => [
+  "  >_ OpenAI Codex",
+  "",
+  ...(taken === null ? [] : [`› ${taken}`, "", "• ok", ""]),
+  input ? `› ${input}` : "› Ask Codex to do anything",
+  "",
+  "  ? for shortcuts",
+];
+/** GitHub Copilot CLI's screen: Claude's ruled box, the lines it took above it. @param {string} input @param {string | null} [taken] */
+const COPILOT_SCREEN = (input, taken = null) => [...(taken === null ? [] : [` ❯ ${taken}`, " ok"]), " /tmp/w", RULE, `❯ ${input}`, RULE, " / commands · ? help"];
+
+test("a Codex or Copilot chat is confirmed by its own screen, and a line left in its input is never typed twice", async () => {
+  const line = "hello there, a line long enough";
+  for (const [provider, screen] of /** @type {const} */ ([["codex", CODEX_SCREEN], ["copilot", COPILOT_SCREEN]])) {
+    const ok = harness({ rows: [{ ...ROW, provider }], screens: [screen(""), screen("", line)] });
+    assert.deepEqual(await ok.runner.send("site-fix", line), { confirmed: true, stages: ["accepted", "submitted"] }, provider);
+    const stuck = harness({ rows: [{ ...ROW, provider }], screens: [screen(""), screen(line)] });
+    assert.deepEqual(await stuck.runner.send("site-fix", line), { confirmed: false, stages: ["accepted"] }, provider);
+    assert.deepEqual(stuck.calls.filter((c) => c.args[0] === "send").map((c) => c.input ?? c.args.at(-1)), [line, ""], `${provider}: one more Enter, never the line again`);
+  }
+});
+
+test("submitState reads each provider's own input", () => {
+  const line = "From the owner: look at the board please";
+  assert.equal(submitState(CODEX_SCREEN(""), line, "codex"), "submitted");
+  assert.equal(submitState(CODEX_SCREEN("", line), line, "codex"), "submitted");
+  assert.equal(submitState(CODEX_SCREEN(line), line, "codex"), "in-input");
+  assert.equal(submitState(CODEX_SCREEN("[Pasted Content 1891 chars]"), line, "codex"), "in-input");
+  assert.equal(submitState(["› 1. Trust and continue", "", "  enter continue"], line, "codex"), "unknown", "a menu is not the composer");
+  assert.equal(submitState(COPILOT_SCREEN(""), line, "copilot"), "submitted");
+  assert.equal(submitState(COPILOT_SCREEN(line), line, "copilot"), "in-input");
+  assert.equal(submitState(SCREEN(""), line, "gemini"), "unknown");
+  assert.equal(submitState(CODEX_SCREEN("", "hi"), "hi", "codex"), "submitted", "not read back out of the placeholder");
+  assert.equal(submitState(CODEX_SCREEN("1. merge it then deploy"), "1. merge it then deploy", "codex"), "in-input");
+  assert.equal(submitState([RULE, "❯ 1. Yes", "  2. No (Esc)", RULE, " ↑/↓ to navigate"], line, "copilot"), "unknown", "a menu took the keys");
+  assert.equal(submitState([RULE, "❯ 1. Yes", "  2. No (Esc)", RULE, " ↑/↓ to navigate"], "No", "copilot"), "unknown", "an Enter would answer the menu");
+  assert.equal(submitState(["› 1. Trust and continue", "  2. Quit", "", "  enter continue"], "Quit", "codex"), "unknown");
+});
+
+test("a chat on a provider with no read is typed to and left unconfirmed", async () => {
+  const { runner, calls } = harness({ rows: [{ ...ROW, provider: "gemini" }] });
   assert.deepEqual(await runner.send("site-fix", "hi"), { confirmed: false, stages: ["accepted"] });
   assert.equal(calls.filter((c) => c.args[0] === "read").length, 0);
 });

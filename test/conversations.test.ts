@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BATCH_QUIET_MS, CommandStore, TOPIC_LINES_STAY_FROM } from "../src/server/commandstore.js";
-import { MAX_CARDS, openBoard } from "../src/server/http.js";
+import { loadConfig } from "../src/server/config.js";
+import { createApp, MAX_CARDS, openBoard } from "../src/server/http.js";
 import { conversationStage, conversationSummary, idle, isClosed, isDone, linkedPrs, resolveConversation } from "../src/server/conversations.js";
 import { rivetPayload } from "../src/server/push.js";
 import { wantsText } from "../src/shared/answers.js";
-import type { Reply } from "../src/shared/board.js";
+import { boardSchema, type Reply } from "../src/shared/board.js";
 import type { ChatMessage, ChatPage } from "../src/shared/command.js";
 import type { CardThreadsResponse } from "../src/shared/threads.js";
 import { answerText, IDLE_ARCHIVE_MS, linksChat, TEAM_ROOM_ID, UPDATES_ID, type ConversationDetail, type ConversationPage, type ConversationsResponse } from "../src/shared/conversations.js";
@@ -169,6 +173,264 @@ describe("conversation stage and done", () => {
     const longer = conversationSummary({ ...(thread as object), statusChat: undefined } as never, row, { ...links, chats: [...many.slice(0, 6), { repo: REPO, chat: "f" }, ...many.slice(6)], said: { refs: [], words: new Set<string>() } }, 0);
     expect(linksChat(longer.links, "f", REPO)).toBe(false);
     expect(linksChat(longer.links, "lab", markets)).toBe(true);
+  });
+});
+
+describe("conversation card retries", () => {
+  it("does not post a card filed via an answer without a card message", async () => {
+    const id = "filed-card";
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-filed-"));
+    const app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const add = vi.spyOn(CommandStore.prototype, "addChatMessage");
+    try {
+      const at = new Date(T0).toISOString();
+      commands.addChatMessage({ id: "filed-root", from: "owner", text: "Review cards", at });
+      commands.fileCard({ card: id, thread: "filed-root", via: "answer", stem: null, repo: REPO, pr: 4861, chat: null, at });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id, kind: "decision", title: "Already filed", ask: "Pick one", pr: 4861 }] });
+      add.mockClear();
+      app.store.putBoard(board, null);
+      app.store.putBoard(board, null);
+      expect(add).not.toHaveBeenCalled();
+      expect(commands.cardConversation(id)).toEqual({ thread: "filed-root", via: "answer", posted: null });
+      expect(commands.threadMessages("filed-root", 100).messages.map((message) => message.id)).toEqual(["filed-root"]);
+    } finally {
+      add.mockRestore();
+      commands.close();
+      await app.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries a card on the next board write when addChatMessage failed, then posts it only once", async () => {
+    const id = "retry-card";
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-retry-"));
+    const error = vi.fn();
+    const app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const add = vi.spyOn(CommandStore.prototype, "addChatMessage");
+    try {
+      commands.addChatMessage({ id: "retry-root", from: "owner", text: "Review cards", at: new Date(T0).toISOString() });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "retry-anchor", kind: "decision", title: "Review cards", ask: "Pick one", replyTo: "retry-root", pr: 4861 }] });
+      app.store.putBoard(board, null);
+      board.needs.push({ id, kind: "decision", title: "Try this card", ask: "Pick one", pr: 4861 });
+      add.mockClear().mockImplementationOnce(() => {
+        throw new Error("message write failed");
+      });
+      app.store.putBoard(board, null);
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(error).toHaveBeenCalledWith(`[conversations] card ${id} not filed: message write failed`);
+      const filed = commands.cardConversation(id)!;
+      expect(filed).toMatchObject({ posted: null });
+      app.store.putBoard(board, null);
+      expect(add).toHaveBeenCalledTimes(2);
+      expect(commands.threadMessages(filed.thread, 100).messages.filter((message) => message.posted?.id === id)).toHaveLength(1);
+      app.store.putBoard(board, null);
+      expect(add).toHaveBeenCalledTimes(2);
+      expect(commands.threadMessages(filed.thread, 100).messages.filter((message) => message.posted?.id === id)).toHaveLength(1);
+    } finally {
+      add.mockRestore();
+      commands.close();
+      await app.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("finishes a card after a restart between the failed message write and the next board write", async () => {
+    const id = "restart-card";
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-restart-"));
+    let app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const add = vi.spyOn(CommandStore.prototype, "addChatMessage");
+    try {
+      commands.addChatMessage({ id: "restart-root", from: "owner", text: "Review cards", at: new Date(T0).toISOString() });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "restart-anchor", kind: "decision", title: "Review cards", ask: "Pick one", replyTo: "restart-root", pr: 4861 }] });
+      app.store.putBoard(board, null);
+      board.needs.push({ id, kind: "decision", title: "Try this card", ask: "Pick one", pr: 4861 });
+      add.mockImplementationOnce(() => {
+        throw new Error("message write failed");
+      });
+      app.store.putBoard(board, null);
+      const filed = commands.cardConversation(id)!;
+      expect(filed).toMatchObject({ posted: null });
+      await app.close();
+      app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+      app.store.putBoard(board, null);
+      app.store.putBoard(board, null);
+      const lines = commands.threadMessages(filed.thread, 100).messages.filter((message) => message.posted?.id === id);
+      expect(lines).toHaveLength(1);
+      expect(commands.cardConversation(id)).toEqual({ ...filed, posted: lines[0]!.id });
+    } finally {
+      add.mockRestore();
+      commands.close();
+      await app.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("records a card line already written when only its recording failed, never posting it twice", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-recorded-"));
+    const error = vi.fn();
+    const app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const add = vi.spyOn(CommandStore.prototype, "addChatMessage");
+    const setPosted = vi.spyOn(CommandStore.prototype, "setCardPosted");
+    try {
+      commands.addChatMessage({ id: "recorded-root", from: "owner", text: "Review cards", at: new Date(T0).toISOString() });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "recorded-anchor", kind: "decision", title: "Review cards", ask: "Pick one", replyTo: "recorded-root", pr: 4861 }] });
+      app.store.putBoard(board, null);
+      board.needs.push({ id: "recorded-card", kind: "decision", title: "Try this card", ask: "Pick one", pr: 4861 });
+      setPosted.mockImplementationOnce(() => {
+        throw new Error("record failed");
+      });
+      add.mockClear();
+      app.store.putBoard(board, null);
+      expect(error).toHaveBeenCalledWith("[conversations] card recorded-card not filed: record failed");
+      const filed = commands.cardConversation("recorded-card")!;
+      const lines = () => commands.threadMessages(filed.thread, 100).messages.filter((message) => message.posted?.id === "recorded-card");
+      expect(lines()).toHaveLength(1);
+      expect(filed.posted).toBeNull();
+      app.store.putBoard(board, null);
+      app.store.putBoard(board, null);
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(lines()).toHaveLength(1);
+      expect(commands.cardConversation("recorded-card")?.posted).toBe(lines()[0]!.id);
+    } finally {
+      setPosted.mockRestore();
+      add.mockRestore();
+      commands.close();
+      await app.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("records an unrecorded card line where a split moved it, never posting it twice", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-split-"));
+    const app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const add = vi.spyOn(CommandStore.prototype, "addChatMessage");
+    const setPosted = vi.spyOn(CommandStore.prototype, "setCardPosted");
+    try {
+      commands.addChatMessage({ id: "split-root", from: "owner", text: "Review cards", at: new Date(T0).toISOString() });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "split-anchor", kind: "decision", title: "Review cards", ask: "Pick one", replyTo: "split-root", pr: 4862 }] });
+      app.store.putBoard(board, null);
+      board.needs.push({ id: "split-card", kind: "decision", title: "Try this card", ask: "Pick one", pr: 4862 });
+      setPosted.mockImplementationOnce(() => {
+        throw new Error("record failed");
+      });
+      add.mockClear();
+      app.store.putBoard(board, null);
+      const filed = commands.cardConversation("split-card")!;
+      const line = commands.threadMessages(filed.thread, 100).messages.find((message) => message.posted?.id === "split-card")!;
+      // A split moves the line to a conversation of its own before the next write; the unrecorded filing stays behind.
+      (commands as unknown as { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } }).db.prepare("UPDATE chat_messages SET thread_id = NULL WHERE id = ?").run(line.id);
+      app.store.putBoard(board, null);
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(commands.cardConversation("split-card")).toMatchObject({ thread: line.id, posted: line.id });
+    } finally {
+      setPosted.mockRestore();
+      add.mockRestore();
+      commands.close();
+      await app.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a new card you answered after its first filing threw where your answer filed it", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-retry-answered-"));
+    const app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const fileSpy = vi.spyOn(CommandStore.prototype, "fileCard");
+    try {
+      commands.addChatMessage({ id: "retry-root", from: "owner", text: "Cards please", at: new Date(T0).toISOString() });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "retry-answered", kind: "decision", title: "Answer me", ask: "Pick one", replyTo: "retry-root", pr: 4863 }] });
+      fileSpy.mockImplementationOnce(() => {
+        throw new Error("database busy");
+      });
+      app.store.putBoard(board, null);
+      expect(commands.cardConversation("retry-answered")).toBeNull();
+      // You answer the card in a conversation before the next write; the answer files it there.
+      commands.addChatMessage({ id: "retry-answer", from: "owner", text: "Option A", at: new Date(T0).toISOString() });
+      commands.fileCard({ card: "retry-answered", thread: "retry-answer", via: "answer", stem: null, repo: null, pr: 4863, chat: null, at: new Date(T0).toISOString() });
+      fileSpy.mockClear();
+      app.store.putBoard(board, null);
+      expect(fileSpy).not.toHaveBeenCalled();
+      expect(commands.cardConversation("retry-answered")).toMatchObject({ thread: "retry-answer", via: "answer" });
+    } finally {
+      fileSpy.mockRestore();
+      commands.close();
+      await app.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a posted card known when its write throws, so a failure never places or posts it again", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-known-"));
+    const error = vi.fn();
+    const app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const add = vi.spyOn(CommandStore.prototype, "addChatMessage");
+    const read = vi.spyOn(CommandStore.prototype, "cardConversation");
+    try {
+      const at = new Date(T0).toISOString();
+      commands.addChatMessage({ id: "known-a", from: "owner", text: "First", at });
+      commands.addChatMessage({ id: "known-b", from: "owner", text: "Second", at });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "known-card", kind: "decision", title: "Known card", ask: "Pick one", replyTo: "known-a" }] });
+      app.store.putBoard(board, null);
+      const filed = commands.cardConversation("known-card")!;
+      expect(filed.posted).not.toBeNull();
+      // The card now answers a line of another conversation, and the database fails on the write that says so.
+      board.needs = [{ ...board.needs[0]!, replyTo: "known-b" }];
+      read.mockImplementation(() => {
+        throw new Error("database busy");
+      });
+      add.mockClear();
+      app.store.putBoard(board, null);
+      expect(error).toHaveBeenCalledWith("[conversations] card known-card not filed: database busy");
+      read.mockRestore();
+      app.store.putBoard(board, null);
+      app.store.putBoard(board, null);
+      expect(add).not.toHaveBeenCalled();
+      expect(commands.cardConversation("known-card")).toEqual(filed);
+    } finally {
+      read.mockRestore();
+      add.mockRestore();
+      commands.close();
+      await app.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("finishes a card filed into another card's conversation there once it no longer answers one, leaving that conversation's first line alone", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-reply-to-"));
+    const app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const add = vi.spyOn(CommandStore.prototype, "addChatMessage");
+    try {
+      commands.addChatMessage({ id: "follow-root", from: "owner", text: "Review cards", at: new Date(T0).toISOString() });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "follow-anchor", kind: "decision", title: "Review cards", ask: "Pick one", replyTo: "follow-root", pr: 4861 }] });
+      app.store.putBoard(board, null);
+      const home = commands.cardConversation("follow-anchor")!.thread;
+      board.needs.push({ id: "follow-card", kind: "decision", title: "Follow up", ask: "Pick one", replyTo: "follow-anchor" });
+      add.mockImplementationOnce(() => {
+        throw new Error("message write failed");
+      });
+      app.store.putBoard(board, null);
+      expect(commands.cardConversation("follow-card")).toMatchObject({ thread: home, posted: null });
+      // The card no longer replies to a card: it is finished where it was filed, not placed again.
+      board.needs = board.needs.map((need) => (need.id === "follow-card" ? { ...need, replyTo: undefined } : need));
+      app.store.putBoard(board, null);
+      const lines = commands.threadMessages(home, 100).messages.filter((message) => message.posted?.id === "follow-card");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]!.id).not.toBe(home);
+      expect(commands.cardConversation("follow-card")).toMatchObject({ thread: home, posted: lines[0]!.id });
+      expect(commands.getChatMessage("follow-root")?.posted).toBeUndefined();
+    } finally {
+      add.mockRestore();
+      commands.close();
+      await app.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });
 

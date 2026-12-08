@@ -45,6 +45,8 @@ const REFUSALS: Record<string, string | ((screen: GateScreen) => string)> = {
   "this passkey is not registered here": (screen) => `That passkey is not set up here. ${OTHER_WAY[screen] ?? "Try again."}`,
   "too many attempts, wait a minute": "Too many tries. Wait a minute, then try again.",
   "sign in first": "Your session ended. Sign in again.",
+  "that passkey is already gone": "That passkey was already removed.",
+  "this is your only passkey: add another passkey first": "This is your only passkey. Make a passkey on another device first, then remove this one.",
 };
 
 function refusal(error: ApiError, screen: GateScreen): string {

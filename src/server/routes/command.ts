@@ -72,6 +72,7 @@ import { deriveWorkers } from "../workers.js";
 import type { RouteContext, Router } from "./router.js";
 import { registerThreads } from "./threads.js";
 import { mayActByCode } from "../answer-acts.js";
+import { guardedInterval } from "../timers.js";
 import { parseRedacted, redactFeed, redactLog, redactScreen, SAY_MEDIA } from "../redact.js";
 import { RIVET_NAME, hisOwnWords, searchNeedles } from "../../shared/names.js";
 
@@ -152,15 +153,21 @@ export function register(router: Router): void {
   const { schedules } = router.deps;
   /** Chat streams and the request that opened each, so its session is checked again on every write. */
   const streams = new Map<ServerResponse, IncomingMessage>();
-  const sweep = setInterval(() => leases.sweep(), SWEEP_MS);
-  sweep.unref();
+  // Each sweep below is guarded: a database error thrown in a timer would exit the server; the next run retries.
+  const sweep = guardedInterval(() => leases.sweep(), SWEEP_MS, "logs", logger);
+  /**
+   * A flush that threw part way can leave windows queued but never sent, and the next flush only reads collecting
+   * ones; so the next run that flushes whole sends every queued window, oldest first, as a bridge attach does (the
+   * bridge drops a line it already typed).
+   */
+  let flushCut = false;
+  /** Windows whose send threw: the next run sends them again, in their place among the new ones. */
+  const unsent = new Set<string>();
   // A window left open across a restart flushes at once; the bridge gets it on attach.
   flushDue();
-  const batchSweep = setInterval(flushDue, BATCH_SWEEP_MS);
-  batchSweep.unref();
+  const batchSweep = guardedInterval(flushDue, BATCH_SWEEP_MS, "chat windows", logger);
   media.sweepUploads();
-  const uploadSweep = setInterval(() => media.sweepUploads(), UPLOAD_SWEEP_MS);
-  uploadSweep.unref();
+  const uploadSweep = guardedInterval(() => media.sweepUploads(), UPLOAD_SWEEP_MS, "uploads", logger);
 
   router.onClose(() => {
     clearInterval(sweep);
@@ -267,9 +274,40 @@ export function register(router: Router): void {
     broadcastBatch(lead.id);
   }
 
+  /**
+   * Chat windows: see flushCut and unsent. Nothing is re-sent while flushes keep failing; after a cut, the new windows
+   * go out in order among the old ones; and each window is sent on its own, so one that fails holds up no other and
+   * alone goes again next run. A failure is thrown after the sends, for the timer's guard to log.
+   */
   function flushDue(): void {
     const time = now();
-    for (const lead of commands.flushDue(time.getTime(), time.toISOString())) sendBatch(lead);
+    const cut = flushCut;
+    flushCut = true;
+    const fresh = commands.flushDue(time.getTime(), time.toISOString());
+    const freshIds = new Set(fresh.map((lead) => lead.id));
+    let leads = fresh;
+    let failure: unknown;
+    if (cut || unsent.size) {
+      try {
+        leads = commands.queuedChat().filter((lead) => cut || unsent.has(lead.id) || freshIds.has(lead.id));
+        unsent.clear();
+      } catch (error) {
+        // The old windows wait for a run that can read them; the new ones still go now.
+        failure = error;
+      }
+    }
+    flushCut = failure === undefined ? false : cut;
+    for (const lead of leads) {
+      try {
+        // A Town tell or Team Chat post cut short before its ask, as on attach.
+        if (!freshIds.has(lead.id)) ensureAsk(store, lead);
+        sendBatch(lead);
+      } catch (error) {
+        unsent.add(lead.id);
+        failure ??= error;
+      }
+    }
+    if (failure !== undefined) throw failure;
   }
 
   function logsEvent(repo: string, chat: string, until: number) {

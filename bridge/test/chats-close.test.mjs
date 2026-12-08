@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { count, keptFromLog, readKnobCap, readRunner, report } from "../lib/chat-count.mjs";
-import { closePass, decide, GIT_STUCK_LIMIT, GIT_TIMEOUT_MS, HEARTBEAT_FRESH_MS, parseArgs, readHeartbeat, realIo, stance, takeLock, writeAtomic, writeHeartbeat } from "../lib/chats-close.mjs";
+import { appendLine, closePass, decide, GIT_STUCK_LIMIT, GIT_TIMEOUT_MS, HEARTBEAT_FRESH_MS, parseArgs, readHeartbeat, realIo, stance, takeLock, writeAtomic, writeHeartbeat } from "../lib/chats-close.mjs";
 
 const NOW = Date.parse("2026-11-22T10:00:00Z");
 const HOUR = 3600_000;
@@ -499,6 +499,23 @@ test("the bridge with its switch off, or before the mode flips, only counts", as
     assert.deepEqual([result.stance, result.open, result.closed], ["list", 2, []], mode);
     assert.deepEqual(h.closes(), []);
   }
+});
+
+test("a close run after a torn log line starts on its own line, and the count reads that run", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "close-log-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "out", "auto-close.log");
+  appendLine(file, "22/11/2026 08:00 +00 close a keep dirty\n");
+  fs.appendFileSync(file, "22/11/2026 08:00 +00 close b keep protec");
+  // The torn last line is not read: as `protec` it would count b as a finished kept chat.
+  assert.deepEqual(keptFromLog(fs.readFileSync(file, "utf8")), { at: "22/11/2026 08:00 +00", kept: [{ name: "a", reason: "dirty" }] });
+  appendLine(file, "22/11/2026 08:10 +00 close c keep dirty\n");
+  const text = fs.readFileSync(file, "utf8");
+  assert.equal(text.split("\n").at(-2), "22/11/2026 08:10 +00 close c keep dirty");
+  assert.deepEqual(keptFromLog(text), { at: "22/11/2026 08:10 +00", kept: [{ name: "c", reason: "dirty" }] });
+  // A fragment with a newer stamp is not the latest run.
+  fs.appendFileSync(file, "22/11/2026 08:20 +00 close d keep di");
+  assert.equal(keptFromLog(fs.readFileSync(file, "utf8")).at, "22/11/2026 08:10 +00");
 });
 
 test("the count, the kept list from the log, and the cap the bridge wrote", () => {

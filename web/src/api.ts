@@ -9,6 +9,7 @@ import type { ConnectorsResponse, SigninStart, SigninStatus } from "../../src/sh
 import type { BoardResponse, Decision, FileRef, FileType, PushConfigResponse, Reply, ServedNeed, StatusResponse } from "../../src/shared/board.js";
 import type { OpsDismissal, OpsDismissalsResponse } from "../../src/shared/ops-dismiss.js";
 import type { OpsStatusKind, OpsStatusResponse } from "../../src/shared/ops-status.js";
+import type { PasskeysResponse } from "../../src/shared/passkeys.js";
 import type { OwnerHoldsResponse } from "../../src/shared/owner-holds.js";
 import type { TicketsResponse } from "../../src/shared/ticket.js";
 import type { OpsResponse, TimelineResponse } from "../../src/shared/ops.js";
@@ -246,11 +247,47 @@ export const getStatus = () => call<StatusResponse>("GET", "/api/status");
 export const getReplies = () => call<{ replies: Reply[] }>("GET", "/api/replies?limit=200");
 export const getReply = (id: string) => call<Reply>("GET", `/api/replies/${encodeURIComponent(id)}`);
 export const logout = () => call<{ ok: true }>("POST", "/api/auth/logout", {});
-export const deviceCode = () => call<{ code: string; expiresAt: string }>("POST", "/api/auth/device-code", {});
+/**
+ * Settings › Add a device: a saved passkey answers a fresh check, then the server makes the code. A check that
+ * does not finish throws PasskeyCheckError.
+ */
+export async function deviceCode(): Promise<{ code: string; expiresAt: string }> {
+  const { flowId, options } = await call<Options<Parameters<typeof startAuthentication>[0]["optionsJSON"]>>("POST", "/api/auth/device-code/options", {});
+  return call<{ code: string; expiresAt: string }>("POST", "/api/auth/device-code", { flowId, response: await passkeyCheck(options) });
+}
 /** Signs this device in with a code from Settings › Add a device, where it cannot make a passkey. */
 export const deviceSession = (code: string) => call<{ ok: true }>("POST", "/api/auth/device-session", { code });
 /** Ends every session a device code alone made; `signedOut` when this device's was one of them. */
 export const revokeDeviceSessions = () => call<{ ended: number; signedOut?: true }>("POST", "/api/auth/device-sessions/revoke", {});
+/** Settings › Passkeys: a passkey's session only. */
+export const passkeys = () => call<PasskeysResponse>("GET", "/api/passkeys");
+/**
+ * Removes one passkey and ends the sessions it made, once a saved passkey answers a fresh check;
+ * `signedOut` when this window's own session was one. A check that does not finish throws PasskeyCheckError.
+ */
+export async function removePasskey(key: string): Promise<{ ended: number; signedOut?: true }> {
+  const { flowId, options } = await call<Options<Parameters<typeof startAuthentication>[0]["optionsJSON"]>>(
+    "POST",
+    "/api/auth/passkeys/remove/options",
+    { key },
+  );
+  const response = await passkeyCheck(options);
+  return call<{ ended: number; signedOut?: true }>("POST", "/api/auth/passkeys/remove", { flowId, response });
+}
+
+/**
+ * The browser's passkey check did not finish: closed, timed out, refused, no passkey here, or no passkeys in this
+ * browser. The browser does not say which, so nor does this; nothing was sent.
+ */
+export class PasskeyCheckError extends Error {}
+
+async function passkeyCheck(options: Parameters<typeof startAuthentication>[0]["optionsJSON"]) {
+  try {
+    return await startAuthentication({ optionsJSON: options });
+  } catch {
+    throw new PasskeyCheckError("the passkey check did not finish");
+  }
+}
 
 export interface ReplyInput {
   clientId: string;

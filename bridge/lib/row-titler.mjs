@@ -42,6 +42,19 @@ export function rowPrompt(text) {
   return ["Row:", text, "", "Answer with the JSON object only."].join("\n");
 }
 
+// The server's row filter, word for word (src/shared/unsaid-words.ts UNSAID_WORD and saysUnsaid; the bridge cannot
+// import it).
+export const ROW_UNSAID_WORD = /\blive\b/i;
+const HIDDEN = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+/** @param {string} s */
+const bare = (s) => s.normalize("NFKD").replace(/\p{M}/gu, "").normalize("NFKC");
+/** Whether any reading of `s` the server makes has a word it refuses. @param {string} s */
+export function saysUnsaid(s) {
+  const out = s.replace(HIDDEN, "");
+  const spaced = s.replace(HIDDEN, " ");
+  return [s, out, spaced, out.normalize("NFKC"), spaced.normalize("NFKC"), bare(out), bare(spaced)].some((reading) => ROW_UNSAID_WORD.test(reading));
+}
+
 /**
  * The title in the CLI's `--output-format json` answer.
  * @param {string} stdout
@@ -69,7 +82,8 @@ export function parseRowAnswer(stdout) {
   }
   const title = typeof answer?.title === "string" ? answer.title.replace(/\s+/g, " ").trim().replace(/^["“]|["”]$/g, "").replace(/\.+$/, "").trim() : "";
   if (!title || title.length > MAX_SHORT_TITLE || !ONE_LINE_RE.test(title)) throw new BadAnswer("the title is not one line within the limit");
-  if (/\blive\b/i.test(title)) throw new BadAnswer("the title says live");
+  // Every title the server's row filter refuses, in any reading, so the bridge never sends one the server would refuse.
+  if (saysUnsaid(title)) throw new BadAnswer("the title has a word the owner never reads");
   return title;
 }
 

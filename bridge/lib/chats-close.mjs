@@ -169,6 +169,28 @@ export function readHeartbeat(file = HEARTBEAT_FILE) {
   }
 }
 
+/**
+ * Appends to the close log, on a line of its own after a torn last line (a writer killed mid-append): joined
+ * on, the next run's first line would read as part of the old run. @param {string} file @param {string} text
+ */
+export function appendLine(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let torn = false;
+  try {
+    const fd = fs.openSync(file, "r");
+    try {
+      const { size } = fs.fstatSync(fd);
+      const last = Buffer.alloc(1);
+      torn = size > 0 && fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code !== "ENOENT") throw err;
+  }
+  fs.appendFileSync(file, `${torn ? "\n" : ""}${text}`);
+}
+
 let tmpCount = 0;
 
 /**
@@ -416,10 +438,7 @@ export const realIo = (home, bins = {}, { deadline = Infinity, onDeadline = () =
   exists: (/** @type {string} */ p) => fs.existsSync(p),
   write: (/** @type {string} */ p, /** @type {string} */ s) => writeAtomic(p, s),
   mtime: (/** @type {string} */ p) => fs.statSync(p).mtimeMs,
-  append: (/** @type {string} */ p, /** @type {string} */ s) => {
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.appendFileSync(p, s);
-  },
+  append: (/** @type {string} */ p, /** @type {string} */ s) => appendLine(p, s),
   kill: (/** @type {number} */ pid, /** @type {NodeJS.Signals | 0} */ signal) => process.kill(pid, signal),
   pause: (/** @type {number} */ ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   lastTurnAt: (/** @type {string} */ dir) => lastTurn(transcriptDir(home, dir)),
@@ -838,8 +857,7 @@ if (process.argv[1] && canon(process.argv[1]) === canon(fileURLToPath(import.met
   if (o.from === "cron") {
     const onDeadline = () => {
       try {
-        fs.mkdirSync(path.dirname(cfg.logFile), { recursive: true });
-        fs.appendFileSync(cfg.logFile, `${stampOf(Date.now())} close - none run stopped: past ten minutes\n`);
+        appendLine(cfg.logFile, `${stampOf(Date.now())} close - none run stopped: past ten minutes\n`);
       } catch {}
       process.exit(1);
     };

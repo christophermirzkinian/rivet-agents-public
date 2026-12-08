@@ -28,7 +28,7 @@ import { bareGotIt, DECISION, isGotIt, UPDATE } from "../../shared/answers.js";
 import { DONE_CARD, doneCardParts } from "../../shared/asks.js";
 import { ID_PATTERN, type Need, type Reply } from "../../shared/board.js";
 import { NO_REPO } from "../../shared/board.js";
-import { type CommandStore } from "../commandstore.js";
+import { SILENT_FILINGS, type CommandStore } from "../commandstore.js";
 import { rivetPayload } from "../push.js";
 import { cardKey, conversationSummary, idle, isClosed, linkedPrs, listOrder, MIXED_CHATS, prStageKey, uniquePrs, waitsOnYou } from "../conversations.js";
 import { decodeSegment, hasBearer, HttpError, json, readJson, requireSameOrigin } from "../httputil.js";
@@ -387,24 +387,55 @@ export function registerConversations(
    * one filed before (dropped, then added again) is placed again, and posted anew where it now belongs.
    */
   function fileCard(need: Need, at: string, fresh: boolean): void {
-    const before = commands.cardConversation(need.id);
+    const filing = commands.cardConversation(need.id);
+    // A filing whose line was never recorded (its write threw) is not `before`: it is finished below.
+    const before = filing && (filing.posted !== null || SILENT_FILINGS.includes(filing.via)) ? filing : null;
     if (before && !fresh) return relink(need);
     const id = randomUUID();
+    // An unrecorded filing is finished, never filed again: its line, once written, is recorded wherever it now is, and one
+    // never written is posted where it was filed, as line `id`. A card dropped and added again before any line was written
+    // is placed as new.
+    if (filing && !before) {
+      const written = commands.postedLine(need.id);
+      if (written || !fresh) return finishPost(need, filing, at, written, id);
+    }
     const place = placeCard(need);
     if (!place || (before && place.thread === before.thread)) return before ? relink(need) : undefined;
     const card = { id: need.id, ...(need.repo ? { repo: need.repo } : {}), ...(need.pr !== undefined ? { pr: need.pr } : {}), ...(need.chat ? { chat: need.chat } : {}) };
-    if (!commands.fileCard({ card: need.id, thread: place.thread, via: place.via, ...keyOf(card), at, ...(before ? { again: true } : {}) })) return;
+    if (!commands.fileCard({ card: need.id, thread: place.thread, via: place.via, ...keyOf(card), at, ...(filing ? { again: true } : {}) })) return;
+    filedThisWrite.add(need.id);
+    postCard(need, place, at, id);
+  }
+
+  /**
+   * Finishes a card filed in `filed` whose line was never recorded: a line already `written` is recorded in the
+   * conversation it is in now, else one is posted as `id`, the one fileCard minted for this card.
+   */
+  function finishPost(need: Need, filed: { thread: string; via: string }, at: string, written: { id: string; thread: string } | null, id: string): void {
+    if (written) {
+      finishLine(need, commands.getChatMessage(written.id)!);
+      return relink(need);
+    }
+    postCard(need, filed, at, id);
+  }
+
+  /** Puts a filed card in its conversation as Rivet's line `id`, and records it. */
+  function postCard(need: Need, place: { thread: string; via: string }, at: string, id: string): void {
     // A Done card's line here is what is done (its title already names the ask); with nothing said, what was asked.
     const parts = DONE_CARD.test(need.id) && need.ask ? doneCardParts(need.ask) : null;
     const ask = parts ? parts.done.join(" · ") || parts.asked : need.ask?.split("\n").find((line) => line.trim() !== "")?.trim();
     const posted: PostedCard = need.inChat ? inChatPosted(need) : { id: need.id, kind: need.kind, title: need.title, ...(ask ? { ask: ask.slice(0, POSTED_ASK_MAX) } : {}) };
     const answers = answersLine(need, place);
-    const message = commands.addChatMessage({ id, from: "rivet", text: need.title, at, thread: place.thread, posted, ...(answers ? { replyTo: answers } : {}) });
-    commands.setCardPosted(need.id, message.id);
-    if (place.via === "own") {
-      commands.patchThread(id, { title: need.title.slice(0, MAX_THREAD_TITLE) }, at);
-    }
+    finishLine(need, commands.addChatMessage({ id, from: "rivet", text: need.title, at, thread: place.thread, posted, ...(answers ? { replyTo: answers } : {}) }));
+  }
+
+  /**
+   * A card's line is sent, and only then recorded: a step that throws leaves it unrecorded, so the next board write
+   * finds the line and does the rest again.
+   */
+  function finishLine(need: Need, message: ChatMessage): void {
     out.broadcast(message);
+    commands.setCardPosted(need.id, message.id);
   }
 
   // An answer from before cards were filed files its card where it is, once (the newest answer wins), so a card made
@@ -422,6 +453,11 @@ export function registerConversations(
   // Each card new to the board, or newly naming its conversation, is filed as it is written. The cards on the board
   // when the server starts are known already: a restart never posts the board again.
   let known = new Set((store.getBoard()?.board.needs ?? []).map((need) => need.id));
+  // The cards the board write in hand has filed so far: one that throws after its filing is finished from it.
+  const filedThisWrite = new Set<string>();
+  // New cards whose filing threw before it landed: tried again on the next write, never as cards dropped and added again,
+  // so one you answered meanwhile stays where your answer filed it.
+  let retrying = new Set<string>();
   // An answer from before card titles were kept takes its reply's title once; later answers carry it.
   commands.backfillCardTitles((id) => store.getReply(id)?.itemTitle);
   router.onClose(
@@ -434,15 +470,32 @@ export function registerConversations(
         for (let up = need; typeof up.replyTo === "string" && byId.has(up.replyTo) && n < board.needs.length; n += 1) up = byId.get(up.replyTo)!;
         return n;
       };
+      const nextKnown = new Set(board.needs.map((need) => need.id));
+      const nextRetrying = new Set<string>();
+      filedThisWrite.clear();
+      // A filed card whose line was never recorded is finished on this write, after a restart too.
+      let unposted = new Set<string>();
+      try {
+        unposted = commands.unpostedCards();
+      } catch (error) {
+        logger.error(`[conversations] cards left unposted not read: ${error instanceof Error ? error.message : String(error)}`);
+      }
       for (const need of [...board.needs].sort((a, b) => depth(a) - depth(b))) {
-        if (known.has(need.id) && typeof need.replyTo !== "string" && !need.inChat) continue;
+        if (known.has(need.id) && !unposted.has(need.id) && typeof need.replyTo !== "string" && !need.inChat) continue;
         try {
-          fileCard(need, at, !known.has(need.id));
+          fileCard(need, at, !known.has(need.id) && !retrying.has(need.id));
         } catch (error) {
+          // A new card that threw before this write filed it is tried again on the next; one filed is finished from its
+          // filing, and a known card stays known, so a failure never places it again.
+          if (!known.has(need.id) && !filedThisWrite.has(need.id)) {
+            nextKnown.delete(need.id);
+            nextRetrying.add(need.id);
+          }
           logger.error(`[conversations] card ${need.id} not filed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      known = new Set(board.needs.map((need) => need.id));
+      known = nextKnown;
+      retrying = nextRetrying;
     }),
   );
   // The conversation a card was filed in, for the CLI to say so (or that its answer will start one).

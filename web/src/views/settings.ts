@@ -1,10 +1,11 @@
 import { APP_NAME, RIVET_NAME } from "../../../src/shared/names.js";
 import "./sheets.css";
 
-import { clock } from "../../../src/shared/when.js";
+import { clock, dayDate, dayHeading } from "../../../src/shared/when.js";
 import * as api from "../api.js";
 import { button, describe, h, keepFocus } from "../dom.js";
 import { loadPushHealth, onPushChanged, PUSH_NEEDS_PASSKEY, pushBanner, pushChanged } from "../push-health.js";
+import type { PasskeysResponse } from "../../../src/shared/passkeys.js";
 import { gateWords } from "../gate-words.js";
 import { disablePush, enablePush, pushState, type PushState } from "../push.js";
 import { onSessionReset, setSignedInByCode, signedInByCode } from "../session.js";
@@ -36,10 +37,21 @@ let desktopAsk = false;
 let desktopBusy = false;
 /** Reads of the desktop apps started: only the latest one's answer counts, so a slow older one, failed or not, never undoes a newer. */
 let desktopReads = 0;
+/** Settings › Passkeys: the list, or why it is not shown; null while it is being read. */
+let passkeyList: PasskeysResponse | null = null;
+let passkeyError: string | null = null;
+/** The passkey whose Remove is being confirmed, by its key. */
+let passkeyAsk: string | null = null;
+let passkeyBusy = false;
+/** Only the latest read's answer counts, as with the desktop apps. */
+let passkeyReads = 0;
 /** This window signed in with a code alone: such a session can add no device and turn on no notifications (the server refuses it). */
 const byCode = (): boolean => signedInByCode() === true;
 onSessionReset(() => {
   desktopApps = desktopAsk = desktopBusy = false;
+  passkeyList = passkeyError = passkeyAsk = null;
+  passkeyBusy = false;
+  passkeyReads++;
 });
 
 function readDesktopApps(): void {
@@ -58,6 +70,59 @@ function readDesktopApps(): void {
       if (!current() || !latest()) return;
       desktopApps = true;
       changed();
+    },
+  );
+}
+
+function readPasskeys(): void {
+  const current = sameSession();
+  const mine = ++passkeyReads;
+  const latest = () => current() && mine === passkeyReads;
+  void api.passkeys().then(
+    (list) => {
+      if (!latest()) return;
+      passkeyList = list;
+      passkeyError = null;
+      changed();
+    },
+    (error: unknown) => {
+      if (!latest()) return;
+      if (error instanceof api.ApiError && error.status === 401) return signedOut("Signed out.");
+      // A window a code alone signed in: it sees no passkeys, and the panel says where to look instead.
+      if (api.needsPasskey(error)) setSignedInByCode(true);
+      else passkeyError = gateWords(error, "devices");
+      changed();
+    },
+  );
+}
+
+function removePasskey(key: string): void {
+  const current = sameSession();
+  passkeyBusy = true;
+  changed();
+  void api.removePasskey(key).then(
+    ({ ended, signedOut: own }) => {
+      if (!current()) return;
+      if (own) return signedOut("Signed out.");
+      passkeyAsk = null;
+      passkeyBusy = false;
+      flash(ended === 0 ? "Passkey removed." : ended === 1 ? "Passkey removed. 1 sign-in ended." : `Passkey removed. ${ended} sign-ins ended.`, "ok");
+      readPasskeys();
+      readDesktopApps();
+    },
+    (error: unknown) => {
+      if (!current()) return;
+      if (error instanceof api.ApiError && error.status === 401) return signedOut("Signed out.");
+      passkeyAsk = null;
+      passkeyBusy = false;
+      // A window a code alone signed in: the panel goes, as when the list is read.
+      if (api.needsPasskey(error)) {
+        setSignedInByCode(true);
+        changed();
+        return;
+      }
+      flash(error instanceof api.PasskeyCheckError ? "Not removed: the passkey check didn't finish." : `Not removed: ${gateWords(error, "devices")}`, "error");
+      readPasskeys();
     },
   );
 }
@@ -114,6 +179,8 @@ export function mount(el: HTMLElement): void {
   readPushState();
   desktopAsk = false;
   readDesktopApps();
+  passkeyAsk = null;
+  if (!byCode()) readPasskeys();
 }
 
 export function unmount(): void {
@@ -193,6 +260,106 @@ function notifications(): HTMLElement {
   );
 }
 
+/** When a passkey was last used: `Today 2:14pm`, `Sat 24 Oct 9:00am`. */
+const usedAt = (at: string): string => `${dayHeading(at)} ${clock(at)}`;
+
+/** "Passkey 3", "Passkeys 3 and 4", "Passkeys 2, 3 and 4". */
+function passkeyNames(numbers: number[]): string {
+  if (numbers.length === 1) return `Passkey ${numbers[0]}`;
+  return `Passkeys ${numbers.slice(0, -1).join(", ")} and ${numbers.at(-1)}`;
+}
+
+/** What Remove does, said whole: only what the server ends is called ended, and what it leaves is named. */
+function removeWords(passkey: PasskeysResponse["passkeys"][number], list: PasskeysResponse): string[] {
+  const lines = [
+    list.passkeys.length === 1
+      ? "Remove your only passkey? After this, only your set-up link can sign in, and every device this passkey signed in is signed out."
+      : passkey.current
+        ? "Remove this passkey? It can't sign in again, and this device and every other it signed in are signed out."
+        : "Remove this passkey? It can't sign in again, and every device it signed in is signed out.",
+  ];
+  const made = list.passkeys.flatMap((other, index) => (other.addedFrom === passkey.key ? [index + 1] : []));
+  if (made.length === 1) lines.push(`${passkeyNames(made)} was made from its sign-in and stays. Remove it too if it isn't yours.`);
+  if (made.length > 1) lines.push(`${passkeyNames(made)} were made from its sign-ins and stay. Remove them too if they aren't yours.`);
+  if (list.unlinked === 1) lines.push("1 older sign-in isn't tied to any passkey. It stays signed in until it signs out or its 30 days end.");
+  if (list.unlinked > 1) lines.push(`${list.unlinked} older sign-ins aren't tied to any passkey. They stay signed in until they sign out or their 30 days end.`);
+  return lines;
+}
+
+function passkeyRow(passkey: PasskeysResponse["passkeys"][number], index: number, list: PasskeysResponse): HTMLElement {
+  const only = list.passkeys.length === 1;
+  const asking = passkeyAsk === passkey.key;
+  const from = passkey.addedFrom === null ? -1 : list.passkeys.findIndex((other) => other.key === passkey.addedFrom);
+  const fromWords = passkey.addedFrom === "removed" ? " from a removed passkey's sign-in" : from >= 0 ? ` from Passkey ${from + 1}'s sign-in` : "";
+  return h(
+    "div",
+    { class: "passkey" },
+    h("p", { class: "passkey-name" }, `Passkey ${index + 1}`, passkey.current ? h("span", { class: "passkey-here" }, "Signed in here") : null),
+    h("p", { class: "panel-text" }, `Added ${dayDate(passkey.addedAt, Date.now())}${fromWords}`),
+    h("p", { class: "panel-text" }, passkey.lastUsedAt ? `Last used ${usedAt(passkey.lastUsedAt)}` : "Not used to sign in since it was added"),
+    asking
+      ? h(
+          "div",
+          { class: "device-desktop" },
+          ...removeWords(passkey, list).map((line) => h("p", { class: "panel-text" }, line)),
+          h(
+            "div",
+            { class: "panel-actions" },
+            button("Remove it", () => removePasskey(passkey.key), "danger big", passkeyBusy, "settings.passkey.remove-yes"),
+            button(
+              "Cancel",
+              () => {
+                passkeyAsk = null;
+                changed();
+              },
+              "ghost big",
+              passkeyBusy,
+              "settings.passkey.remove-no",
+            ),
+          ),
+        )
+      : only && !list.lastRemovable
+        ? h("p", { class: "panel-text" }, "Your only passkey. To remove it, make a passkey on another device first.")
+        : button(
+            "Remove",
+            () => {
+              passkeyAsk = passkey.key;
+              changed();
+            },
+            "ghost big",
+            passkeyBusy,
+            "settings.passkey.remove",
+          ),
+  );
+}
+
+/** Settings › Passkeys: each saved passkey, when it was added and last used, and a Remove. A code alone's window sees none. */
+function passkeys(): HTMLElement | null {
+  if (byCode()) return null;
+  const list = passkeyList;
+  return h(
+    "section",
+    { class: "panel box device passkeys" },
+    h(
+      "h3",
+      { class: "panel-title" },
+      "Passkeys",
+      " ",
+      infoTip("passkeys", [
+        "Removing a passkey signs out the devices it signed in. Your passkey checks it's you first.",
+        "A sign-in from before passkeys were listed here isn't tied to any passkey. It stays until it signs out or its 30 days end.",
+      ]),
+    ),
+    ...(passkeyError
+      ? [h("p", { class: "panel-text" }, `Passkeys not read: ${passkeyError}`)]
+      : list === null
+        ? [h("p", { class: "panel-text" }, "Reading your passkeys…")]
+        : list.passkeys.length === 0
+          ? [h("p", { class: "panel-text" }, "No passkeys saved.")]
+          : list.passkeys.map((passkey, index) => passkeyRow(passkey, index, list))),
+  );
+}
+
 function device(): HTMLElement {
   const code = app.device;
   return h(
@@ -237,7 +404,7 @@ function device(): HTMLElement {
                     setSignedInByCode(true);
                     return changed();
                   }
-                  flash(gateWords(error, "devices"), "error");
+                  flash(error instanceof api.PasskeyCheckError ? "No code made: the passkey check didn't finish." : gateWords(error, "devices"), "error");
                 },
               );
             },
@@ -334,7 +501,7 @@ function renderSettings(el: HTMLElement): void {
     tabs(el),
     ...(tab === "behaviours"
       ? [behavioursPanel((section) => openSection(el, section))]
-      : [pushBanner(), marked(modelSettings(), "models"), marked(voiceSettings(), "voice"), marked(notifications(), "push"), device()]),
+      : [pushBanner(), marked(modelSettings(), "models"), marked(voiceSettings(), "voice"), marked(notifications(), "push"), passkeys(), device()]),
   );
   const refocus = keepFocus(el);
   el.replaceChildren(body);

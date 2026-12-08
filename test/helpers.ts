@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { loadConfig } from "../src/server/config.js";
+import { loadConfig, sha256 } from "../src/server/config.js";
 import { createApp, type App } from "../src/server/http.js";
 import type { PushSender } from "../src/server/push.js";
 import { DEFAULT_QUIET } from "../src/shared/quiet.js";
@@ -123,6 +123,24 @@ export async function waitForStatus(base: string, cookie: string, id: string, st
     last = ((await (await fetch(`${base}/api/actions/status?id=${id}`, { headers: { cookie } })).json()) as { status: string }).status;
   }
   if (last !== status) throw new Error(`${id} is ${last}, not ${status}`);
+}
+
+/**
+ * A device code as Settings › Add a device makes one for `cookie`'s session, carrying that session's passkey. Made in
+ * the store: the route asks a passkey's answer first, which passkeys.test.ts covers with a faked authenticator.
+ */
+let deviceCodes = 0;
+
+export function deviceCodeFor(to: TestServer, cookie: string): string {
+  // "TEST" and a counter in the code alphabet: a fixed, distinct code each call, no random source.
+  const alphabet = "ABCDEFGHJKMNPQRSTVWXYZ23456789";
+  deviceCodes += 1;
+  let code = "";
+  for (let n = deviceCodes, i = 0; i < 4; i += 1, n = Math.floor(n / alphabet.length)) code = alphabet[n % alphabet.length] + code;
+  code = `TEST${code}`;
+  const session = sha256(cookie.slice(cookie.indexOf("=") + 1)).toString("hex");
+  to.app.store.addDeviceCode(sha256(code).toString("hex"), 10 * 60 * 1000, to.app.store.sessionCredential(session));
+  return code;
 }
 
 /** Headers a same-origin browser request carries. */

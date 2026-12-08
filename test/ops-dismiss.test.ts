@@ -7,7 +7,7 @@ import { SchedulesStore } from "../src/server/schedules.js";
 import { writeOpsStatus } from "../src/server/routes/ops-status.js";
 import { createHash } from "node:crypto";
 import { pickupAsk } from "../src/server/asks/made.js";
-import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, fakeClock, startServer, type TestServer } from "./helpers.js";
+import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, deviceCodeFor, fakeClock, startServer, type TestServer } from "./helpers.js";
 
 // Sam's Dismiss on a red Ops item.
 
@@ -170,7 +170,7 @@ describe("ops dismissals", () => {
       await server.close();
       server = await startServer({ RIVET_DEVICE_SESSION: "on" }, { now: clock.now });
       cookie = server.cookie();
-      const { code } = (await (await send("POST", "/api/auth/device-code", {})).json()) as { code: string };
+      const code = deviceCodeFor(server, cookie);
       const signedIn = await send("POST", "/api/auth/device-session", { code }, browser(""));
       expect(signedIn.status).toBe(200);
       const made = signedIn.headers.get("set-cookie")!.split(";")[0]!;

@@ -24,7 +24,7 @@ const RAW = /enrol|grant|webauthn|w3\.org|https?:|cross-origin|internal error|re
 const authSource = readFileSync("src/server/auth.ts", "utf8");
 const sent = [...authSource.matchAll(/new HttpError\(\s*(\d+),\s*"([^"]+)"/g)].map(([, status, text]) => ({ status: Number(status), text: text! }));
 /** Sent only to a request the page never makes, or where the page says something else first (settings.ts, device-code). */
-const NO_WORDS = new Set(["invalid request", "method not allowed", "not found", "sign in with a passkey to add a device"]);
+const NO_WORDS = new Set(["invalid request", "method not allowed", "not found", "sign in with a passkey to add a device", "sign in with a passkey to see your passkeys"]);
 
 beforeEach(() => vi.stubGlobal("PublicKeyCredential", {}));
 afterEach(() => vi.unstubAllGlobals());

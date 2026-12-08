@@ -38,13 +38,15 @@ CREATE TABLE IF NOT EXISTS credentials (
   counter      INTEGER NOT NULL,
   transports   TEXT,
   created_at   INTEGER NOT NULL,
-  last_used_at INTEGER
+  last_used_at INTEGER,
+  added_by     TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
   hash       TEXT PRIMARY KEY,
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
-  via        TEXT
+  via        TEXT,
+  credential_id TEXT
 );
 CREATE TABLE IF NOT EXISTS spent_enroll_tokens (
   hash     TEXT PRIMARY KEY,
@@ -55,7 +57,8 @@ CREATE TABLE IF NOT EXISTS device_codes (
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   used       INTEGER NOT NULL DEFAULT 0,
-  misses     INTEGER NOT NULL DEFAULT 0
+  misses     INTEGER NOT NULL DEFAULT 0,
+  credential_id TEXT
 );
 CREATE TABLE IF NOT EXISTS board (
   id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -426,6 +429,12 @@ export class Store {
     if (!columns("sessions").has("via")) this.db.exec("ALTER TABLE sessions ADD COLUMN via TEXT");
     // Wrong guesses made while the code was live (missDeviceCodes): at DEVICE_CODE_MAX_MISSES it is void.
     if (!columns("device_codes").has("misses")) this.db.exec("ALTER TABLE device_codes ADD COLUMN misses INTEGER NOT NULL DEFAULT 0");
+    // The passkey behind a session or a device code, so removing a passkey ends what it made. Rows
+    // from before keep none: no remove ends them; Sign out and "Sign out desktop apps" still do.
+    if (!columns("sessions").has("credential_id")) this.db.exec("ALTER TABLE sessions ADD COLUMN credential_id TEXT");
+    if (!columns("device_codes").has("credential_id")) this.db.exec("ALTER TABLE device_codes ADD COLUMN credential_id TEXT");
+    // The passkey whose sign-in added this one: Settings names it, so a passkey a lost phone added is found.
+    if (!columns("credentials").has("added_by")) this.db.exec("ALTER TABLE credentials ADD COLUMN added_by TEXT");
     // Workers went by a name from a pool; they go by their chat name now.
     this.db.exec("DROP TABLE IF EXISTS worker_names");
     this.backfillAnswered();
@@ -507,20 +516,73 @@ export class Store {
     return row ? this.toCredential(row) : null;
   }
 
-  addCredential(credential: StoredCredential): void {
+  /** `addedBy` is the passkey whose sign-in (or device code) added this one; null for the enrolment link. */
+  addCredential(credential: StoredCredential, addedBy: string | null = null): void {
     this.db
-      .prepare("INSERT INTO credentials (id, public_key, counter, transports, created_at) VALUES (?, ?, ?, ?, ?)")
+      .prepare("INSERT INTO credentials (id, public_key, counter, transports, created_at, added_by) VALUES (?, ?, ?, ?, ?, ?)")
       .run(
         credential.id,
         credential.publicKey,
         credential.counter,
         credential.transports ? JSON.stringify(credential.transports) : null,
         Date.now(),
+        addedBy,
       );
   }
 
-  touchCredential(id: string, counter: number): void {
-    this.db.prepare("UPDATE credentials SET counter = ?, last_used_at = ? WHERE id = ?").run(counter, Date.now(), id);
+  /**
+   * False when the passkey is gone: one removed while its sign-in was being checked makes no session. Only a sign-in
+   * (`signIn`) moves last_used_at, which Settings shows as when it last signed in; a check inside a session does not.
+   */
+  touchCredential(id: string, counter: number, signIn = true): boolean {
+    const update = signIn
+      ? this.db.prepare("UPDATE credentials SET counter = ?, last_used_at = ? WHERE id = ?").run(counter, Date.now(), id)
+      : this.db.prepare("UPDATE credentials SET counter = ? WHERE id = ?").run(counter, id);
+    return Number(update.changes) === 1;
+  }
+
+  /** Settings' list: when each passkey was added, by which passkey's sign-in, and when last used, oldest first. */
+  listPasskeys(): { id: string; createdAt: number; lastUsedAt: number | null; addedBy: string | null }[] {
+    return (this.db.prepare("SELECT id, created_at, last_used_at, added_by FROM credentials ORDER BY created_at, rowid").all() as Row[]).map((row) => ({
+      id: row.id as string,
+      createdAt: row.created_at as number,
+      lastUsedAt: (row.last_used_at as number | null) ?? null,
+      addedBy: (row.added_by as string | null) ?? null,
+    }));
+  }
+
+  /** Live sessions that name no passkey (made before sessions named theirs, or from one that was): no remove ends them. */
+  countUnlinkedSessions(): number {
+    return Number((this.db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE credential_id IS NULL AND expires_at > ?").get(Date.now()) as { n: number }).n);
+  }
+
+  /**
+   * Removes a passkey, every session it made (its sign-ins, and the sessions of the device codes its sessions made) and
+   * every device code its sessions made that is not used yet, in one transaction. "last" when it is the only passkey and
+   * `lastAllowed` is false; "gone" when there is no such passkey. A session or code from before 8 Dec 2026 names no passkey
+   * and is left alone. Returns how many of the ended sessions were still live.
+   */
+  removeCredential(id: string, lastAllowed: boolean): { ended: number } | "last" | "gone" {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      let outcome: { ended: number } | "last" | "gone";
+      if (this.db.prepare("SELECT 1 FROM credentials WHERE id = ?").get(id) === undefined) outcome = "gone";
+      else if (!lastAllowed && Number((this.db.prepare("SELECT COUNT(*) AS n FROM credentials").get() as { n: number }).n) <= 1) outcome = "last";
+      else {
+        const ended = Number(
+          (this.db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE credential_id = ? AND expires_at > ?").get(id, Date.now()) as { n: number }).n,
+        );
+        this.db.prepare("DELETE FROM sessions WHERE credential_id = ?").run(id);
+        this.db.prepare("UPDATE device_codes SET used = 1 WHERE credential_id = ? AND used = 0").run(id);
+        this.db.prepare("DELETE FROM credentials WHERE id = ?").run(id);
+        outcome = { ended };
+      }
+      this.db.exec("COMMIT");
+      return outcome;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   private toCredential(row: Row): StoredCredential {
@@ -534,11 +596,23 @@ export class Store {
 
   // Sessions (hashes only)
 
-  /** `via` is how the session was made when not by a passkey: 'device-code' (POST /api/auth/device-session). */
-  addSession(hash: string, ttlMs: number, via: "device-code" | null = null): void {
+  /**
+   * `via` is how the session was made when not by a passkey: 'device-code' (POST /api/auth/device-session).
+   * `credentialId` is the passkey behind it, which removing ends it: the one signed in with or just made, or for a
+   * device code's session the passkey behind the session that made the code; null names none.
+   */
+  addSession(hash: string, ttlMs: number, via: "device-code" | null = null, credentialId: string | null = null): void {
     const now = Date.now();
     this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
-    this.db.prepare("INSERT INTO sessions (hash, created_at, expires_at, via) VALUES (?, ?, ?, ?)").run(hash, now, now + ttlMs, via);
+    this.db
+      .prepare("INSERT INTO sessions (hash, created_at, expires_at, via, credential_id) VALUES (?, ?, ?, ?, ?)")
+      .run(hash, now, now + ttlMs, via, credentialId);
+  }
+
+  /** The passkey behind this live session, or null when it names none or is not live. */
+  sessionCredential(hash: string): string | null {
+    const row = this.db.prepare("SELECT credential_id FROM sessions WHERE hash = ? AND expires_at > ?").get(hash, Date.now()) as { credential_id: string | null } | undefined;
+    return row?.credential_id ?? null;
   }
 
   hasSession(hash: string): boolean {
@@ -594,12 +668,13 @@ export class Store {
     return Number(result.changes) === 1;
   }
 
-  addDeviceCode(hash: string, ttlMs: number): number {
+  /** `credentialId` is the passkey behind the session that made the code: removing it voids the code. */
+  addDeviceCode(hash: string, ttlMs: number, credentialId: string | null = null): number {
     const now = Date.now();
     this.db.prepare("DELETE FROM device_codes WHERE expires_at <= ?").run(now);
     this.db
-      .prepare("INSERT INTO device_codes (hash, created_at, expires_at) VALUES (?, ?, ?)")
-      .run(hash, now, now + ttlMs);
+      .prepare("INSERT INTO device_codes (hash, created_at, expires_at, credential_id) VALUES (?, ?, ?, ?)")
+      .run(hash, now, now + ttlMs, credentialId);
     return now + ttlMs;
   }
 
@@ -613,11 +688,16 @@ export class Store {
 
   /** Returns false when the code is unknown, expired, already used, or void after too many wrong guesses. */
   useDeviceCode(hash: string): boolean {
+    return this.takeDeviceCode(hash) !== null;
+  }
+
+  /** Spends the code as useDeviceCode does; null when it could not, else the passkey behind the session that made it. */
+  takeDeviceCode(hash: string): { credentialId: string | null } | null {
     // Single use is this one UPDATE; no test can show it, as node:sqlite is synchronous and two posts never interleave.
-    const result = this.db
-      .prepare("UPDATE device_codes SET used = 1 WHERE hash = ? AND used = 0 AND misses < ? AND expires_at > ?")
-      .run(hash, DEVICE_CODE_MAX_MISSES, Date.now());
-    return Number(result.changes) === 1;
+    const row = this.db
+      .prepare("UPDATE device_codes SET used = 1 WHERE hash = ? AND used = 0 AND misses < ? AND expires_at > ? RETURNING credential_id")
+      .get(hash, DEVICE_CODE_MAX_MISSES, Date.now()) as { credential_id: string | null } | undefined;
+    return row === undefined ? null : { credentialId: row.credential_id ?? null };
   }
 
   /** A wrong guess names no code, so it counts against every code it could have been: each one live and unused. */

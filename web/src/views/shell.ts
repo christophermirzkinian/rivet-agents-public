@@ -196,10 +196,14 @@ const CHAT_POLL_MS = 20_000;
  * While chat is collapsed, checks now and then for a Rivet message newer than the last one on screen, so the strip
  * can show a dot. Opening chat clears it.
  */
-function chatWatcher(): { watch(on: boolean): void; fresh(): boolean } {
+export function chatWatcher(): { watch(on: boolean): void; fresh(): boolean } {
   let timer: ReturnType<typeof setInterval> | null = null;
   let seen: string | null | undefined;
   let fresh = false;
+  // A check lands only when no check sent after it has landed, so an older page landing last never sets the dot and a
+  // slow check still lands before a slower one; expanding chat drops every check still out.
+  let sent = 0;
+  let landed = 0;
   const newest = async () => {
     // Enough that a run of cards never hides the word before them.
     const page = await cmd.getChat(null, 30);
@@ -210,9 +214,11 @@ function chatWatcher(): { watch(on: boolean): void; fresh(): boolean } {
     return rivet.reduce((a, b) => (b.at > a.at ? b : a)).id;
   };
   const check = async () => {
+    const mine = ++sent;
     try {
       const id = await newest();
-      if (timer === null) return;
+      if (timer === null || mine <= landed) return;
+      landed = mine;
       if (seen === undefined) seen = id;
       else if (id !== seen && !fresh) {
         fresh = true;
@@ -235,6 +241,7 @@ function chatWatcher(): { watch(on: boolean): void; fresh(): boolean } {
         void check();
       } else {
         clearInterval(timer!);
+        landed = sent;
         document.removeEventListener("visibilitychange", back);
         timer = null;
         fresh = false;

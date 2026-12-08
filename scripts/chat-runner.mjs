@@ -210,10 +210,21 @@ const pidDead = (pid) => {
 
 const HOLDER_RE = /^(\d+)-[0-9a-f-]{36}$/i;
 
+/** When `pid`'s process started (ms, rounded down to the second as ps reads it), or null when it cannot be read. */
+const startOf = (pid) => {
+  // Read and parsed in UTC: ps renders in the zone it reads now, Node parses in the one it cached at its own start.
+  const r = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC0" }, stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 });
+  const text = r.stdout?.trim() ?? "";
+  const at = text ? Date.parse(`${text} UTC`) : Number.NaN;
+  return Number.isFinite(at) ? at : null;
+};
+
 /**
  * Runs `fn(mine)` holding the registry's lock: a dir holding one file named by its holder (`<pid>-<uuid>`), made aside
- * and renamed into place, so a held lock is never an empty dir. A lock whose holder is dead, or that names none and is
- * older than LOCK_STALE_MS, is freed file by file, then removed only while empty.
+ * and renamed into place, so a held lock is never an empty dir. A lock whose holder is dead, or whose holder's pid now
+ * runs a process started after the lock was made (the holder died holding it and its pid was reused), or that names
+ * none and is older than LOCK_STALE_MS, is freed file by file, then removed only while empty. A holder made its lock
+ * after it started, so a live one never reads as started later; a start that cannot be read keeps the holder.
  */
 function withLock(ctx, fn) {
   const lock = `${ctx.registry}.lock`;
@@ -221,6 +232,7 @@ function withLock(ctx, fn) {
   const mine = () => fs.existsSync(path.join(lock, token));
   fs.mkdirSync(path.dirname(ctx.registry), { recursive: true, mode: 0o700 });
   const start = Date.now();
+  const reused = new Map();
   for (;;) {
     const made = `${lock}.${token}`;
     fs.mkdirSync(made);
@@ -235,7 +247,12 @@ function withLock(ctx, fn) {
     try {
       const names = fs.readdirSync(lock);
       const holder = names.length === 1 ? HOLDER_RE.exec(names[0]) : null;
-      if (holder ? pidDead(Number(holder[1])) : Date.now() - fs.lstatSync(lock).mtimeMs > LOCK_STALE_MS) {
+      // One ps per live holder for this wait.
+      if (holder && !pidDead(Number(holder[1])) && !reused.has(names[0])) {
+        const started = startOf(Number(holder[1]));
+        reused.set(names[0], started !== null && started > fs.lstatSync(lock).mtimeMs);
+      }
+      if (holder ? pidDead(Number(holder[1])) || reused.get(names[0]) : Date.now() - fs.lstatSync(lock).mtimeMs > LOCK_STALE_MS) {
         for (const name of names) fs.unlinkSync(path.join(lock, name));
         fs.rmdirSync(lock);
       }

@@ -74,9 +74,13 @@ const LINE = /^(\d\d\/\d\d\/\d{4} \d\d:\d\d \S+) (\S+) (\S+) (keep|close) (.*)$/
 // Still in use, so not finished: a working agent or a recent turn, or a protected chat.
 const NOT_FINISHED = /^(active\b|protected$)/;
 
-/** The last close run's kept chats that are finished: `{ at, kept: [{ name, reason }] }`; at is null with no run. @param {string} text */
+/**
+ * The last close run's kept chats that are finished: `{ at, kept: [{ name, reason }] }`; at is null with no run. A last
+ * line with no newline is a write cut short and is left out: a torn `protec…` would read as finished.
+ * @param {string} text
+ */
 export function keptFromLog(text) {
-  const lines = /** @type {RegExpExecArray[]} */ (text.split("\n").map((l) => LINE.exec(l)).filter(Boolean));
+  const lines = /** @type {RegExpExecArray[]} */ (text.split("\n").slice(0, -1).map((l) => LINE.exec(l)).filter(Boolean));
   if (!lines.length) return { at: null, kept: [] };
   const at = lines[lines.length - 1][1];
   const kept = lines.filter((m) => m[1] === at && m[4] === "keep" && !NOT_FINISHED.test(m[5])).map((m) => ({ name: m[3], reason: m[5] }));
