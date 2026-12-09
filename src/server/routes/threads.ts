@@ -171,11 +171,13 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     const said = threadMentions(needles, known, keep, new Date(now().getTime() - THREAD_WINDOW_MS.week).toISOString());
     // A card's owner weighs what each thread's messages name below its ask's and Rivet's links (cardMatch). Only a
     // thread active this week has its messages read for it, so the list, an opened thread and /api/card-threads agree.
-    // A card filed in a conversation is that conversation's alone: another's ask naming it, or its askId naming
-    // another's ask, no longer counts.
-    const filed = commands.filedCards();
+    // A card filed in a conversation, a say outcome card too, is that conversation's alone: its home counts it as its
+    // own (strength 5), so another's ask naming it, its askId naming another's ask, or its ask's PR or chat no longer
+    // counts. Rivet's question card keeps its line's rule (Needs you for 3 days), as before.
+    const filed = commands.filedCards({ sayOutcomes: true });
     const filedIn = new Map([...filed].flatMap(([thread, cards]) => cards.map((card) => [card, thread] as const)));
-    // Where a card naming an ask is filed, a say card too (filedCards leaves those out): read only for an askId match.
+    // Where a card is filed, a say question card too, kept as filed when its message is gone: read only for an ask's card
+    // or an askId match.
     const homes = new Map<string, string | null>();
     const homeOf = (card: string): string | null => {
       if (!homes.has(card)) homes.set(card, filedIn.get(card) ?? commands.cardConversation(card)?.thread ?? null);
@@ -184,7 +186,9 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     const links = new Map(
       rows.map((row) => {
         const linked = threadLinks(allAsks.get(row.id) ?? [], steps.get(row.id) ?? [], said.get(row.id));
-        const ids = [...new Set([...linked.ids.filter((id) => (filedIn.get(id) ?? row.id) === row.id), ...(filed.get(row.id) ?? [])])];
+        // An ask's card filed in another conversation is none of this one's, a say question card too (its home does not
+        // count it, so only homeOf knows where it is).
+        const ids = [...new Set([...linked.ids.filter((id) => (homeOf(id) ?? row.id) === row.id), ...(filed.get(row.id) ?? [])])];
         return [row.id, { ...linked, ids, filedElsewhere: (card: string) => (homeOf(card) ?? row.id) !== row.id }];
       }),
     );

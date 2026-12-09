@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { PAD_GREY, SIDE } from "../lib/clip-check.mjs";
 import { makeExec, resolveBin } from "../lib/config.mjs";
-import { blankFrame, blankImage, composite, displayedSize, EDGE_WIDTH, edgeStripe, frameSpread, parseViewport, preflight } from "../lib/media-preflight.mjs";
+import { blankFrame, blankImage, composite, countStretch, displayedSize, EDGE_WIDTH, edgeStripe, frameSpread, parseRate, parseStretch, parseViewport, preflight, steadyReport, stretchWarning } from "../lib/media-preflight.mjs";
 import { run } from "../../scripts/rivet.mjs";
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "rivet-preflight-test-"));
@@ -44,7 +44,7 @@ function opaque(rgb) {
  * ffprobe and ffmpeg as one fake exec: `probe` answers per file name, `frames` gives the decoded frame
  * (rgb24 frames are decoded opaque).
  * @param {Record<string, { codec?: string, width?: number, height?: number, pix?: string, duration?: string, format?: string,
- *   rotation?: number, rotate?: string }>} probe
+ *   rotation?: number, rotate?: string, fps?: string }>} probe
  * @param {Record<string, Buffer>} [frames]
  */
 function fakeExec(probe, frames = {}) {
@@ -66,6 +66,7 @@ function fakeExec(probe, frames = {}) {
               width: p.width ?? 780,
               height: p.height ?? 1688,
               pix_fmt: p.pix ?? (video ? "yuv420p" : "rgb24"),
+              avg_frame_rate: p.fps ?? (video ? "25/1" : "0/0"),
               tags: p.rotate === undefined ? {} : { rotate: p.rotate },
               ...(p.rotation === undefined ? {} : { side_data_list: [{ rotation: p.rotation }] }),
             },
@@ -101,7 +102,7 @@ test("an H.264 mp4 and a png pass", async () => {
   const fake = fakeExec({ "a.mp4": {}, "s.png": {} });
   const r = await check([{ role: "after", file: file("a.mp4") }, { role: "still", file: file("s.png") }], fake);
   assert.deepEqual(r, { ok: true, problems: [], warnings: [] });
-  assert.ok(fake.calls.some((c) => c.includes("stream=codec_name,width,height,pix_fmt:stream_side_data=rotation:stream_tags=rotate:format=duration,format_name")));
+  assert.ok(fake.calls.some((c) => c.includes("stream=codec_name,width,height,pix_fmt,avg_frame_rate:stream_side_data=rotation:stream_tags=rotate:format=duration,format_name")));
   const decodes = fake.calls.filter((c) => c[0] === "/fake/ffmpeg");
   assert.equal(decodes.length, 4, "each file decoded once for the checks and once for the edge");
   for (const c of decodes) assert.equal(c[c.indexOf("-map") + 1], "0:v:0", "decodes the stream ffprobe probed");
@@ -357,7 +358,7 @@ test("a real testsrc clip passes and a flat grey one is blank", { skip: !ffmpeg 
   /** @param {string} name @param {string} src */
   const make = async (name, src) => {
     const out = path.join(TMP, name);
-    await exec(ffmpeg, ["-v", "error", "-nostdin", "-f", "lavfi", "-i", `${src}:size=160x320:rate=10:duration=1`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", out], { timeout: 60_000 });
+    await exec(ffmpeg, ["-v", "error", "-nostdin", "-f", "lavfi", "-i", `${src}:size=160x320:rate=25:duration=1`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", out], { timeout: 60_000 });
     return out;
   };
   const busy = await make("busy.mp4", "testsrc=decimals=0");
@@ -394,6 +395,94 @@ test("a real testsrc clip passes and a flat grey one is blank", { skip: !ffmpeg 
   const boxed = path.join(TMP, "boxed.jpg");
   await exec(ffmpeg, ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=1", "-t", "1", "-c:v", "mjpeg", "-f", "avi", "-y", boxed], { timeout: 60_000 });
   assert.deepEqual((await preflight([{ role: "still", file: boxed }], opts)).problems, ["boxed.jpg: a avi file, not a single jpg image"]);
+});
+
+test("rates and stretches parse; a short stretch warns and a steady one does not", () => {
+  assert.equal(parseRate("25/1"), 25);
+  assert.ok(Math.abs(/** @type {number} */ (parseRate("30000/1001")) - 29.97) < 0.01);
+  assert.equal(parseRate("0/0"), null);
+  assert.equal(parseRate(undefined), null);
+  assert.deepEqual(parseStretch("2.5+3"), { start: 2.5, secs: 3 });
+  assert.deepEqual(parseStretch("0+1"), { start: 0, secs: 1 });
+  for (const bad of ["2+0.5", "-1+2", "2", "2+", "a+b", "2+3+4"]) assert.equal(parseStretch(bad), null, bad);
+  const at = { start: 1, secs: 2 };
+  assert.equal(stretchWarning("v.mp4", at, { frames: 50, fresh: 48 }), null, "25 fps, 96 in 100 new");
+  assert.match(/** @type {string} */ (stretchWarning("v.mp4", at, { frames: 50, fresh: 40 })), /^v\.mp4 1\+2 s: 40 of 50 frames new \(80\.0%\), under 95 in 100; looks choppy/);
+  assert.match(/** @type {string} */ (stretchWarning("v.mp4", at, { frames: 40, fresh: 40 })), /20\.00 fps, under 24/);
+  assert.match(/** @type {string} */ (stretchWarning("v.mp4", at, { frames: 0, fresh: 0 })), /no frames in that stretch/);
+  assert.match(/** @type {string} */ (stretchWarning("v.mp4", at, { frames: 1000, fresh: 947 })), /\(94\.7%\)/, "94.7 in 100 is not printed as 95");
+  // A 24 fps clip cut at 1.3 s holds 31 frames, not 31.2: one frame of rounding is not a short stretch.
+  assert.equal(stretchWarning("v.mp4", { start: 0, secs: 1.3 }, { frames: 31, fresh: 31 }), null);
+  // 23.976 fps (24000/1001) passes the file-rate check, so a long stretch of it is not short either: 45 s holds 1078.
+  assert.equal(stretchWarning("v.mp4", { start: 0, secs: 45 }, { frames: 1078, fresh: 1078 }), null);
+  assert.match(/** @type {string} */ (stretchWarning("v.mp4", { start: 0, secs: 45 }, { frames: 1060, fresh: 1060 })), /23\.56 fps, under 24/);
+});
+
+test("steadyReport counts showinfo's frame lines only, over the video stream's length", async () => {
+  /** @param {number} n @param {string} [tag] */
+  const showinfo = (n, tag = "") =>
+    `  Metadata:\n    comment         : [Parsed_showinfo_0 @ 0x1] n:   9 pts:9 pts_time:9 ${tag}\n` +
+    Array.from({ length: n }, (_, i) => `[Parsed_showinfo_0 @ 0x600001] n:${String(i).padStart(4)} pts:${i} pts_time:${i / 25} duration:1\n`).join("");
+  /** @type {string[][]} */
+  const calls = [];
+  /** @param {{ stream?: string, format?: string, fail?: boolean }} o */
+  const fake = (o) => ({
+    exec: async (/** @type {string} */ cmd, /** @type {string[]} */ args) => {
+      calls.push(args);
+      if (cmd === "ffprobe") return { stdout: JSON.stringify({ streams: [{ duration: o.stream }], format: { duration: o.format } }), stderr: "" };
+      if (o.fail) throw new Error("ffmpeg exited 1");
+      return { stdout: "", stderr: showinfo(args.includes("mpdecimate,showinfo") ? 60 : 75) };
+    },
+    ffprobe: "ffprobe",
+    ffmpeg: "ffmpeg",
+  });
+  const r = await steadyReport("/x/v.mp4", [{ start: 1, secs: 3 }, { start: 4, secs: 2 }], fake({ stream: "4.5", format: "9.0" }));
+  assert.deepEqual(r.lines, ["steady v.mp4 1+3 s: 75 frames (25.00 fps), 60 new"]);
+  assert.equal(r.warnings.length, 2);
+  assert.match(r.warnings[0], /^v\.mp4 1\+3 s: 60 of 75 frames new \(80\.0%\)/);
+  assert.equal(r.warnings[1], "v.mp4 4+2 s runs past the video's end (4.5 s); not counted");
+  assert.deepEqual(calls[1], ["-hide_banner", "-nostats", "-nostdin", "-ss", "1", "-t", "3", "-i", "/x/v.mp4", "-map", "0:v:0", "-vf", "showinfo", "-f", "null", "-"]);
+  assert.equal(calls[2][12], "mpdecimate,showinfo");
+  assert.deepEqual(await countStretch("/x/v.mp4", { start: 0, secs: 1 }, fake({})), { frames: 75, fresh: 60 }, "a tag holding showinfo's words is not a frame");
+  const failed = await steadyReport("/x/v.mp4", [{ start: 0, secs: 1 }], fake({ format: "5", fail: true }));
+  assert.deepEqual(failed, { lines: [], warnings: ["v.mp4 0+1 s: ffmpeg could not count it (ffmpeg exited 1)"] });
+});
+
+test("a file under 24 fps is a warning, never a refusal", async () => {
+  const fake = fakeExec({ "slow.mp4": { fps: "15/1" }, "ntsc.mp4": { fps: "30000/1001" } });
+  const r = await check([{ role: "video", file: file("slow.mp4") }, { role: "video", file: file("ntsc.mp4") }], fake);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.warnings, ["slow.mp4: the file runs at 15.00 fps, under 24; it will play choppy (record at 25 fps or more)"]);
+});
+
+test("media check --steady takes START+SECS with exactly one video", async () => {
+  const fake = fakeExec({ "a.mp4": {}, "b.mp4": {} });
+  assert.equal((await cli(["media", "check", file("a.mp4"), "--steady", "1+0.5"], { exec: fake.exec })).code, 2);
+  assert.equal((await cli(["media", "check", file("a.mp4"), file("b.mp4"), "--steady", "0+1"], { exec: fake.exec })).code, 2);
+  assert.equal((await cli(["media", "check", file("s.png"), "--steady", "0+1"], { exec: fake.exec })).code, 2);
+});
+
+test("a real clip of repeated frames warns on its steady stretch; a smooth one does not", { skip: !ffmpeg || !ffprobe ? "ffmpeg not installed" : false }, async () => {
+  const exec = makeExec();
+  /** @param {string} name @param {string} vf */
+  const make = async (name, vf) => {
+    const out = path.join(TMP, name);
+    await exec(ffmpeg, ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=decimals=2:size=160x320:rate=30:duration=3", ...vf.split(" "), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", out], { timeout: 60_000 });
+    return out;
+  };
+  const smooth = await make("smooth.mp4", "-vf null");
+  // Every other frame repeated: still 30 fps in the file, 15 a second new, as a capture that skipped frames.
+  const choppy = await make("choppy.mp4", "-vf fps=15,fps=30");
+  const deps = { exec, bin: (/** @type {string} */ name) => (name === "ffmpeg" ? ffmpeg : ffprobe) };
+  const good = await cli(["media", "check", smooth, "--steady", "0.5+2"], deps);
+  assert.equal(good.code, 0, good.stderr);
+  assert.match(good.stdout, /^steady smooth\.mp4 0\.5\+2 s: (5[89]|6[01]) frames \(\d+\.\d{2} fps\), (5[89]|6[01]) new$/m);
+  assert.doesNotMatch(good.stderr, /warning/);
+  const bad = await cli(["media", "check", choppy, "--steady", "0.5+2"], deps);
+  assert.equal(bad.code, 0, "a choppy stretch warns, it does not refuse");
+  assert.match(bad.stderr, /rivet: warning: choppy\.mp4 0\.5\+2 s: 3\d of \d+ frames new \(\d+\.\d%\), under 95 in 100/);
+  const past = await cli(["media", "check", smooth, "--steady", "2.5+2"], deps);
+  assert.match(past.stderr, /runs past the video's end/);
 });
 
 test.after(() => fs.rmSync(TMP, { recursive: true, force: true }));

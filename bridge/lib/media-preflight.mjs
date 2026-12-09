@@ -20,6 +20,12 @@ const PIXEL_FORMATS = ["yuv420p", "yuvj420p"];
 /** ffprobe format names for a single png or jpg image. */
 const STILL_FORMATS = ["png_pipe", "jpeg_pipe", "image2"];
 const MIN_SECONDS = 0.5;
+/** The frame rate a clip for the owner runs at or above (AGENTS.md: the worker `video` job writes 25). */
+export const MIN_FPS = 24;
+/** Over a stretch where the scene moves steadily, at least this share of frames are new (AGENTS.md). */
+export const MIN_NEW = 0.95;
+/** A steady stretch is a second or more (AGENTS.md). */
+export const MIN_STRETCH_SECONDS = 1;
 const MAX_DPR = 4;
 const VIDEO_RE = /\.(mp4|webm)$/i;
 const STILL_RE = /\.(png|jpe?g)$/i;
@@ -171,6 +177,117 @@ export function displayedSize(stream, frame) {
   return Math.abs(rotation) % 180 === 90 ? { width: height, height: width } : { width, height };
 }
 
+/**
+ * An ffprobe rate such as "30000/1001" or "25/1" in frames a second; null when it is not one ("0/0").
+ * @param {unknown} text
+ */
+export function parseRate(text) {
+  const m = /^(\d+(?:\.\d+)?)(?:\/(\d+(?:\.\d+)?))?$/.exec(String(text ?? ""));
+  if (!m) return null;
+  const rate = Number(m[1]) / (m[2] === undefined ? 1 : Number(m[2]));
+  return Number.isFinite(rate) && rate > 0 ? rate : null;
+}
+
+/**
+ * "START+SECS" in seconds, e.g. "2.5+3"; null unless START is 0 or more and SECS at least MIN_STRETCH_SECONDS.
+ * @param {string} text
+ * @returns {{ start: number, secs: number } | null}
+ */
+export function parseStretch(text) {
+  const m = /^(\d{1,5}(?:\.\d{1,3})?)\+(\d{1,5}(?:\.\d{1,3})?)$/.exec(text);
+  if (!m) return null;
+  const start = Number(m[1]);
+  const secs = Number(m[2]);
+  return secs >= MIN_STRETCH_SECONDS ? { start, secs } : null;
+}
+
+/**
+ * Counts one stretch of a clip the way AGENTS.md does: every frame (`showinfo`) and the new ones
+ * (`mpdecimate,showinfo`, which drops a frame that repeats the one before it).
+ * @param {string} file
+ * @param {{ start: number, secs: number }} stretch
+ * @param {{ exec: import("./config.mjs").Exec, ffmpeg: string }} opts
+ * @returns {Promise<{ frames: number, fresh: number }>}
+ */
+export async function countStretch(file, { start, secs }, { exec, ffmpeg }) {
+  /** @param {string} filter */
+  const count = async (filter) => {
+    const { stderr } = await exec(
+      ffmpeg,
+      ["-hide_banner", "-nostats", "-nostdin", "-ss", String(start), "-t", String(secs), "-i", file, "-map", "0:v:0", "-vf", filter, "-f", "null", "-"],
+      { timeout: 300_000, maxBuffer: 256 * 1024 * 1024 },
+    );
+    // Only showinfo's own frame lines: the input dump above them can carry a tag holding any text.
+    return (String(stderr).match(SHOWINFO_FRAME) ?? []).length;
+  };
+  return { frames: await count("showinfo"), fresh: await count("mpdecimate,showinfo") };
+}
+
+/** One frame line of the showinfo filter: `[Parsed_showinfo_1 @ 0x…] n:   0 pts: … pts_time:0 …`. */
+const SHOWINFO_FRAME = /^\[Parsed_showinfo_\d+ @ [^\]\n]+\] n: *\d+ .*pts_time:/gm;
+
+/**
+ * Counts each given stretch of one clip and says what the counts mean: a line per stretch with both counts, and the
+ * warnings (a short stretch, one past the video's end, one ffmpeg could not count). Never a refusal.
+ * @param {string} file
+ * @param {{ start: number, secs: number }[]} stretches
+ * @param {{ exec: import("./config.mjs").Exec, ffprobe: string, ffmpeg: string }} opts
+ * @returns {Promise<{ lines: string[], warnings: string[] }>}
+ */
+export async function steadyReport(file, stretches, { exec, ffprobe, ffmpeg }) {
+  const name = path.basename(file);
+  /** @type {string[]} */
+  const lines = [];
+  /** @type {string[]} */
+  const warnings = [];
+  // The video stream's own length: the container's can run on with a longer audio track.
+  const length = await exec(ffprobe, ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration:format=duration", "-of", "json", file], { timeout: 30_000 }).then(
+    (r) => {
+      const probe = JSON.parse(r.stdout);
+      const stream = Number(probe?.streams?.[0]?.duration);
+      return Number.isFinite(stream) && stream > 0 ? stream : Number(probe?.format?.duration);
+    },
+    () => NaN,
+  );
+  for (const stretch of stretches) {
+    const at = `${name} ${stretch.start}+${stretch.secs} s`;
+    if (Number.isFinite(length) && stretch.start + stretch.secs > length + 0.05) {
+      warnings.push(`${at} runs past the video's end (${length} s); not counted`);
+      continue;
+    }
+    let counts;
+    try {
+      counts = await countStretch(file, stretch, { exec, ffmpeg });
+    } catch (err) {
+      warnings.push(`${at}: ffmpeg could not count it (${String(/** @type {any} */ (err)?.message ?? "failed").slice(0, 200)})`);
+      continue;
+    }
+    lines.push(`steady ${at}: ${counts.frames} frames (${(counts.frames / stretch.secs).toFixed(2)} fps), ${counts.fresh} new`);
+    const warning = stretchWarning(name, stretch, counts);
+    if (warning) warnings.push(warning);
+  }
+  return { lines, warnings };
+}
+
+/**
+ * What a stretch's counts say: a warning when the stretch runs under MIN_FPS or keeps fewer than MIN_NEW new frames,
+ * else null. Only ever a warning: slow, low-contrast motion can fall under mpdecimate's thresholds and count short.
+ * @param {string} name
+ * @param {{ start: number, secs: number }} stretch
+ * @param {{ frames: number, fresh: number }} counts
+ */
+export function stretchWarning(name, { start, secs }, { frames, fresh }) {
+  const at = `${name} ${start}+${secs} s`;
+  if (frames === 0) return `${at}: no frames in that stretch; is it inside the clip?`;
+  const short = [];
+  // A stretch holds a whole number of frames, so one frame short of MIN_FPS × SECS is rounding, not a low rate.
+  // 24000/1001 (23.976) counts as 24, as in the file-rate check; one frame of rounding is not short either.
+  if (frames + 1 < (MIN_FPS / 1.001) * secs) short.push(`${(frames / secs).toFixed(2)} fps, under ${MIN_FPS}`);
+  if (fresh / frames < MIN_NEW) short.push(`${fresh} of ${frames} frames new (${((fresh / frames) * 100).toFixed(1)}%), under ${Math.round(MIN_NEW * 100)} in 100`);
+  if (!short.length) return null;
+  return `${at}: ${short.join("; ")}; looks choppy (or a hold or slow motion mpdecimate cannot see): watch it, re-record once, and if still short send the monitor both counts`;
+}
+
 /** @param {number} w @param {number} h @param {Viewport} v */
 function fitsViewport(w, h, v) {
   const k = w / v.width;
@@ -235,7 +352,7 @@ export async function preflight(files, { exec, ffprobe, ffmpeg, viewport, allowW
 
       let probe;
       try {
-        const entries = "stream=codec_name,width,height,pix_fmt:stream_side_data=rotation:stream_tags=rotate:format=duration,format_name";
+        const entries = "stream=codec_name,width,height,pix_fmt,avg_frame_rate:stream_side_data=rotation:stream_tags=rotate:format=duration,format_name";
         // A still's first frame carries its EXIF orientation.
         const frames = video ? [] : ["-read_intervals", "%+#1", "-show_entries", "frame_side_data=rotation"];
         const out = await exec(/** @type {string} */ (ffprobe), ["-v", "error", "-select_streams", "v:0", "-show_entries", entries, ...frames, "-of", "json", file], { timeout: 30_000 });
@@ -262,6 +379,11 @@ export async function preflight(files, { exec, ffprobe, ffmpeg, viewport, allowW
         if (!PIXEL_FORMATS.includes(pix)) problems.push(`${name}: pixel format ${pix}, not yuv420p; phones may not play it (re-encode with -pix_fmt yuv420p)`);
         const seconds = Number(probe.format?.duration);
         if (!(seconds > MIN_SECONDS)) problems.push(`${name}: ${Number.isFinite(seconds) ? `${seconds} s` : "no duration"}; a clip runs longer than ${MIN_SECONDS} s`);
+        // A warning: the file's own rate says nothing of skipped captures (count a steady stretch for that).
+        const rate = parseRate(stream.avg_frame_rate);
+        // 24000/1001 (23.976) is film's "24p" and passes.
+        if (rate !== null && rate < MIN_FPS / 1.001 - 1e-9)
+          warnings.push(`${name}: the file runs at ${rate.toFixed(2)} fps, under ${MIN_FPS}; it will play choppy (record at 25 fps or more)`);
       } else {
         const want = /\.png$/i.test(file) ? "png" : "mjpeg";
         const codec = String(stream.codec_name ?? "unknown");

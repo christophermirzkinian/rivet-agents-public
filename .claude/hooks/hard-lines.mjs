@@ -780,6 +780,11 @@ function isData(record) {
       if (globals[k] === "-C") k += 1;
       else if (globals[k] !== "-P" && globals[k] !== "--no-pager") return false;
     }
+    // A local merge: only these options, typed out, and literal refs. A strategy runs a program
+    // (`-s`, `-X`), and `-e`, `-F`, `--continue` or a message could put the line's text in an editor or a commit.
+    if (sub[0] === "merge") {
+      return sub.slice(1).every((a) => (a.startsWith("-") ? /^(?:-q|--quiet|-v|--verbose|--ff|--ff-only|--no-ff|--no-edit|--no-commit|--squash|--no-squash|--stat|--no-stat|-n|--no-verify|--progress|--no-progress|--abort|--quit)$/.test(a) : /^[A-Za-z0-9][A-Za-z0-9._\/@^~-]*$/.test(a)));
+    }
     return GIT_DATA.has(sub[0]);
   }
   // A REST or GraphQL call is data only when the merge rule sees all of it: every word literal (`-X "${M:-PUT}"`

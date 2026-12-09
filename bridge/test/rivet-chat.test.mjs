@@ -204,6 +204,17 @@ test("new refuses a missing directory and a bad name, and leaves no entry", { sk
   assert.equal(runner.readRegistry(ctx).chats.nodir, undefined);
 });
 
+test("create refuses a one-word Claude prompt, footer or none, and starts nothing; more words start the chat", { skip }, async () => {
+  for (const [name, prompt] of [["one-1", "update"], ["one-2", " doctor\n"]]) {
+    assert.throws(() => runner.create(ctx, { name, cwd: workdir, provider: "claude", prompt, report: false }), /one-word prompt could name a claude subcommand/);
+    assert.equal(runner.readRegistry(ctx).chats[name], undefined, `${name} has no registry entry`);
+    assert.equal(runner.sessions(ctx).has(name), false, `${name} has no tmux session`);
+  }
+  assert.equal(runner.create(ctx, { name: "one-3", cwd: workdir, provider: "claude", prompt: "update the readme", report: false }).status, "running");
+  assert.ok(await waitFor(() => runner.read(ctx, "one-3").includes("agent up as one-3: -- update the readme")), runner.read(ctx, "one-3"));
+  runner.close(ctx, "one-3");
+});
+
 test("a registry that cannot be parsed refuses every write", { skip }, async () => {
   const c = runner.context({ env: ctx.env, home: path.join(root, "home2"), socket: "rivet-chat-test" });
   fs.mkdirSync(path.dirname(c.registry), { recursive: true });

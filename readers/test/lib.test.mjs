@@ -7,7 +7,10 @@ import { shapeText } from "../../bridge/lib/redact-cut.mjs";
 import { redactLines } from "../../bridge/lib/redact.mjs";
 import { zoneDay } from "../../bridge/lib/spend.mjs";
 import { claudeArgs } from "../../bridge/lib/threads-titler.mjs";
-import { BadAnswer, CeilingReached, CliError, READER_MAX_OUTPUT_TOKENS, READER_MODEL, ReadersOff, Spend, appendJsonl, ask, failedCallUsd, oneLine, parseCliOutput, plainText, redact, redactLog, takeLock, writeJsonAtomic, makeReaderRun, makeRivetCli, readersOn } from "../lib.mjs";
+import { ExecError } from "../../bridge/lib/config.mjs";
+import { isTransientExec } from "../../bridge/lib/transient-github.mjs";
+import { BadAnswer, CeilingReached, CliError, READER_MAX_OUTPUT_TOKENS, READER_MODEL, ReadersOff, Spend, appendJsonl, ask, failedCallUsd, oneLine, parseCliOutput, plainText, readOpenIssues, redact, redactLog, takeLock, writeJsonAtomic, makeReaderRun, makeRivetCli, readersOn } from "../lib.mjs";
+import { issuesPage } from "./graphql-issues.mjs";
 
 // The linear-time guards below time CPU, not the wall clock: a loaded runner stalls a run until its CPU quota
 // refills, while a quadratic or backtracking parse still costs the CPU it always did.
@@ -450,6 +453,61 @@ test("a home path's name before a label, and markup inside a word, hide no secre
   assert.ok(!plainText("pa<ss>word=qzvtkfake").includes("password"));
   assert.ok(!plainText("api<->key=qzvtkfake").includes("qzvtkfake"));
   assert.equal(plainText("**bold** and `code` and snake_case"), "bold and code and snake case");
+});
+
+// Open issues `total`..1, newest first, 100 a page, as `gh api graphql` prints openIssuesQuery's pages; every call is logged.
+function openIssuesGh(total, { failAt = new Map() } = {}) {
+  const calls = [];
+  const gh = async (args) => {
+    calls.push(args);
+    const after = args.find((arg) => arg.startsWith("after="))?.slice("after=".length) ?? null;
+    const left = failAt.get(after) ?? 0;
+    if (left > 0) {
+      failAt.set(after, left - 1);
+      throw new Error("gh api graphql failed: HTTP 502");
+    }
+    const start = after === null ? total : Number(after);
+    const numbers = Array.from({ length: Math.min(100, start) }, (_, i) => start - i);
+    const next = start > 100 ? String(start - 100) : null;
+    return issuesPage(numbers.map((number) => ({ number, title: `T${number}`, body: "b", createdAt: "2026-10-01T00:00:00Z", labels: [{ id: "L", name: "bug", description: null, color: "f00" }] })), next);
+  };
+  return { gh, calls };
+}
+
+test("readOpenIssues reads every open issue past 2,000 a page at a time, with no -R and each page's cursor", async () => {
+  const { gh, calls } = openIssuesGh(2050);
+  const issues = await readOpenIssues(gh, ["number", "title", "labels"], "o/r");
+  assert.equal(issues.length, 2050);
+  assert.deepEqual([issues[0].number, issues.at(-1).number], [2050, 1]);
+  assert.deepEqual(issues[0], { number: 2050, title: "T2050", labels: [{ id: "L", name: "bug", description: "", color: "f00" }] });
+  assert.equal(calls.length, 21);
+  for (const args of calls) {
+    assert.deepEqual(args.slice(0, 2), ["api", "graphql"]);
+    assert.ok(!args.includes("-R"));
+    assert.ok(args.includes("owner=o") && args.includes("name=r"));
+  }
+  assert.ok(!calls[0].some((arg) => arg.startsWith("after=")));
+  assert.ok(calls[1].includes("after=1950"));
+});
+
+test("readOpenIssues retries a failed page once; a page that fails twice throws with no partial list", async () => {
+  assert.equal((await readOpenIssues(openIssuesGh(250, { failAt: new Map([["150", 1]]) }).gh, ["number"], "o/r")).length, 250);
+  const failed = openIssuesGh(250, { failAt: new Map([["150", 2]]) });
+  await assert.rejects(readOpenIssues(failed.gh, ["number"], "o/r"), /^Error: gh api graphql failed: HTTP 502$/);
+  assert.equal(failed.calls.length, 3);
+  await assert.rejects(readOpenIssues(async () => "not json", ["number"], "o/r"), /open issues unread past the first 0/);
+});
+
+test("readOpenIssues lets gh's own error through after the last try, so an outage stays a transient skip", async () => {
+  let calls = 0;
+  const outage = new ExecError("/bin/gh", { code: 1 }, "HTTP 502: Bad Gateway (https://api.github.com/graphql)\n");
+  const rejected = await readOpenIssues(async () => {
+    calls += 1;
+    throw outage;
+  }, ["number"], "o/r").catch((err) => err);
+  assert.equal(calls, 2);
+  assert.equal(rejected, outage);
+  assert.equal(isTransientExec(rejected), true);
 });
 
 test("readersOn: only RIVET_READERS=on with the marker on disk", () => {

@@ -321,9 +321,18 @@ export function launchFor(ctx, provider, prompt = null, dirs = []) {
   const base = provider === "codex" && plansOn(ctx.env) ? [...codexChatArgs(ctx.env), ...extra] : extra;
   // A Claude chat may write in `dirs` (its report folder) as in its own folder, with no prompt outside it.
   const args = provider === "claude" ? [...base, ...dirs.flatMap((dir) => ["--add-dir", dir])] : base;
-  // `--`: a prompt that names a subcommand (`logout`) or a flag must never run as one.
+  // `--`: a prompt that starts with `-` is never read as a flag. It does not stop a first operand that names a Claude
+  // subcommand (`update`), so create refuses a one-word Claude prompt.
   return { command: ctx.bins[provider], args: prompt ? [...args, "--", prompt] : args };
 }
+
+/**
+ * A Claude prompt on the command line that is one word: claude's CLI (commander) runs a first operand that names one of
+ * its subcommands (`update`, `install`, `doctor`, `mcp`, `setup-token`…) in place of the chat, `--` or not, and a name
+ * holds no space. Refused rather than matched against a list that changes with claude's versions.
+ */
+export const oneWord = (prompt) => !/\s/.test(prompt.trim());
+export const ONE_WORD = "a one-word prompt could name a claude subcommand, which would run in place of the chat; say it in more words";
 
 const launchDir = (ctx) => path.join(path.dirname(ctx.registry), "launch");
 
@@ -460,6 +469,7 @@ function refuseSignedOut(ctx, provider) {
 export function create(ctx, { name, cwd, provider = plansOn(ctx.env) ? firstProvider(ctx.env) : "claude", prompt = null, repo = null, forceProject = null, forceLogged = false, report = true }) {
   if (!NAME_RE.test(name ?? "")) throw new Error(`rivet-chat: bad chat name ${JSON.stringify(name)}`);
   if (prompt != null && typeof prompt !== "string") throw new Error("rivet-chat: a prompt is text");
+  if (prompt && provider === "claude" && oneWord(prompt)) throw new Error(`rivet-chat: ${ONE_WORD}`);
   if (forceProject !== null && (typeof forceProject !== "string" || !forceProject.trim())) throw new Error("rivet-chat: --force-project needs a reason");
   let dir;
   try {

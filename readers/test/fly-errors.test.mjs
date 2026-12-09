@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { dated } from "../../bridge/lib/when.mjs";
 import { Spend, plainText } from "../lib.mjs";
+import { issuesPage } from "./graphql-issues.mjs";
 import {
   LABEL,
   MARKER,
@@ -170,6 +171,7 @@ function world({ issues = [], closed = [], answer, logs }) {
       const d = {
         gh: async (args, input) => {
           calls.gh.push(args);
+          if (args[0] === "api" && args[1] === "graphql") return issuesPage(issues);
           if (args[0] === "issue" && args[1] === "list") return JSON.stringify(args.includes("all") ? [...issues, ...closed] : issues);
           if (args[0] === "api" && args.includes("POST")) {
             // The issue goes on stdin as one JSON body, kept on its args as `.issue`: no text in the arguments.

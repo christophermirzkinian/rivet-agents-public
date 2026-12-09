@@ -7,7 +7,8 @@ import { formatLog, makeExec, resolveBin } from "../bridge/lib/config.mjs";
 import { NO_RUN } from "../bridge/lib/scheduled-run.mjs";
 import { zoneDay } from "../bridge/lib/spend.mjs";
 import { defaultRepo } from "../src/shared/repos.ts";
-import { BadAnswer, CeilingReached, CliError, READERS_DIR, Spend, ask, makeReaderRun, oneLine, readerClone, redact, runReader, takeLock, writeTextAtomic } from "./lib.mjs";
+import { PAGE_TIMEOUT_MS } from "../bridge/lib/gh-open-issues.mjs";
+import { BadAnswer, CeilingReached, CliError, READERS_DIR, Spend, ask, makeReaderRun, oneLine, readOpenIssues, readerClone, redact, runReader, takeLock, writeTextAtomic } from "./lib.mjs";
 
 // The nightly issue re-check (launchd at 23:00 local time). Every open issue of the default repo is checked against its
 // default branch, called main below: commits on main since it was opened that name it, and the files it names (still
@@ -229,9 +230,7 @@ export async function recheckPass(deps) {
     log("issue-recheck-pass", { stopped: "ceiling", usd: spend.today.usd.toFixed(4) });
     return { file: null, md: "", verdicts: new Map(), capped: true };
   }
-  const raw = JSON.parse(await gh(["issue", "list", "--state", "open", "--limit", "2000", "--json", "number,title,body,labels,createdAt"]));
-  if (!Array.isArray(raw)) throw new Error("unexpected gh issue list output");
-  const issues = raw
+  const issues = (await readOpenIssues(gh, ["number", "title", "body", "labels", "createdAt"], defaultRepo() ?? ""))
     .filter((i) => Number.isInteger(i?.number) && typeof i.title === "string" && typeof i.createdAt === "string")
     .map((i) => ({
       number: i.number,
@@ -332,7 +331,8 @@ async function pass(repo, dryRun, log) {
   // Through the run's login (gh-login.mjs), so a slow keychain cannot send the first clone logged out.
   const clone = await readerClone(repo, (args) => ghExec(args, { timeout: 600_000 }));
   const result = await recheckPass({
-    gh: async (args) => (await ghExec(["-R", repo, ...args], { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 })).stdout,
+    // Its one gh read is `gh api graphql`, which takes no -R: the query names the repository. One page per call.
+    gh: async (args) => (await ghExec(args, { timeout: PAGE_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 })).stdout,
     git: async (args) => (await exec(gitBin, ["-C", clone, ...args], { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 })).stdout,
     run: makeReaderRun(resolveBin("claude"), { effort: "medium", system: SYSTEM_PROMPT, timeoutMs: 240_000 }),
     spend: new Spend(JOB, CEILING_USD, { log }),

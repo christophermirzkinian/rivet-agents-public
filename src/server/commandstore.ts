@@ -494,6 +494,11 @@ const STOP_LINE = /^Stop [^:\n]+: /;
 export const TOPIC_LINES_STAY_FROM = Date.parse("2026-11-17T00:00:00.000Z");
 /** Card filings that post no line of Rivet's: an answer filing its card where it is, and a say card's own line. */
 export const SILENT_FILINGS: readonly string[] = ["answer", "say"];
+/**
+ * A say outcome card's id prefix (an answer to the owner's line, for them to confirm), as against a say question card's
+ * `ask-`: sayCard (routes/command.ts) mints both; a conversations test fails if they part.
+ */
+export const SAY_OUTCOME_PREFIX = "out-";
 
 /** One conversation splitting off: its root message, the conversation it leaves, and the messages and cards that move. */
 export interface SplitGroup {
@@ -1083,13 +1088,20 @@ export class CommandStore {
       .all() as { id: string; card: string; at: string }[];
   }
 
-  /** Every filed card's id, by the conversation it is in now; a say card's own line and rules speak for it already. */
-  filedCards(): Map<string, string[]> {
+  /**
+   * Every filed card's id, by the conversation it is in now. A say card's own line and rules speak for it already, so
+   * it is left out, but for an outcome card with `sayOutcomes`: card ownership counts one in its home, so its ask's card
+   * id, PR or chat never makes it another conversation's. A say question card keeps its line's rule, answered or not.
+   */
+  filedCards(options: { sayOutcomes?: true } = {}): Map<string, string[]> {
     const rows = this.db
-      .prepare("SELECT c.card, COALESCE(m.thread_id, m.id) AS thread FROM card_conversations c JOIN chat_messages m ON m.id = c.thread WHERE c.via <> 'say'")
+      .prepare("SELECT c.card, c.via, COALESCE(m.thread_id, m.id) AS thread FROM card_conversations c JOIN chat_messages m ON m.id = c.thread")
       .all() as Row[];
     const filed = new Map<string, string[]>();
-    for (const row of rows) filed.set(row.thread as string, [...(filed.get(row.thread as string) ?? []), row.card as string]);
+    for (const row of rows) {
+      if (row.via === "say" && !(options.sayOutcomes && (row.card as string).startsWith(SAY_OUTCOME_PREFIX))) continue;
+      filed.set(row.thread as string, [...(filed.get(row.thread as string) ?? []), row.card as string]);
+    }
     return filed;
   }
 

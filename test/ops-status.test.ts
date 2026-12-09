@@ -342,7 +342,7 @@ describe("Feed's Fix it", () => {
   });
 
   it("Chat's Cancel never takes a Fix it back: its record is already set, so it goes as it is", async () => {
-    const entry = (await (await fix({ clientId: "fix-tap-0101", ...ci })).json()) as { id: string; fixIt?: unknown };
+    const entry = (await (await fix({ clientId: "fix-tap-0016", ...ci })).json()) as { id: string; fixIt?: unknown };
     expect(entry).not.toHaveProperty("fixIt");
     const page = (await (await send("GET", "/api/chat", undefined, { cookie })).json()) as { messages: { id: string; keeps?: boolean }[] };
     // The app offers no Cancel for it.

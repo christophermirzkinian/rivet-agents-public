@@ -45,6 +45,8 @@ export function readerCli(reader, args, { repo = true, behaviours = [], director
       else if (bin === "gh" && args.includes("-i")) {
         const body = args.some((a) => a.includes("actions/runs?")) ? { workflow_runs: [] } : [];
         stdout = "HTTP/2.0 200 OK\\r\\nEtag: fixture\\r\\n\\r\\n" + JSON.stringify(body);
+      } else if (bin === "gh" && args[0] === "api" && args[1] === "graphql" && args.some((a) => a.startsWith("query=") && a.includes("issues(states:OPEN"))) {
+        stdout = JSON.stringify({ data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } });
       } else if (bin === "gh" && (args.includes("list") || args.includes("--paginate"))) stdout = "[]";
       else if (bin === "git") stdout = args.includes("rev-parse") ? "a".repeat(40) : "";
       else if (Object.hasOwn(commands, bin) && commands[bin].args.every((arg, i) => args[i] === arg)) stdout = commands[bin].stdout;

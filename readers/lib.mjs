@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { openIssuesPage, openIssuesQuery, PAGE_TRIES } from "../bridge/lib/gh-open-issues.mjs";
 import { fileURLToPath } from "node:url";
 import { formatLog } from "../bridge/lib/config.mjs";
 import { holdLines } from "../bridge/lib/pr-holds.mjs";
@@ -849,4 +850,42 @@ export function plainText(text) {
     .trim();
   // Redacted once more: taking markup out can still make a label (`api<->key=` reads `api-key=`).
   return redact(shown).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Every open issue of `repo` with `fields` (`gh issue list --json` names), newest first, read a page at a time through
+ * gh-open-issues.mjs: a `gh issue list --limit` read drops the oldest issues past its cap without a word. A page is tried
+ * PAGE_TRIES times and one it still cannot read throws: never a partial list.
+ * @param {(args: string[]) => Promise<string>} gh runs gh with these arguments (an `api` call, so no -R) and gives stdout
+ * @param {string[]} fields @param {string} repo owner/name
+ */
+export async function readOpenIssues(gh, fields, repo) {
+  const [owner, name] = repo.split("/");
+  const query = openIssuesQuery(fields);
+  /** @type {Record<string, any>[]} */
+  const issues = [];
+  const seen = new Set();
+  /** @type {string | null} */
+  let after = null;
+  do {
+    let page = null;
+    for (let n = 1; !page; n += 1) {
+      let stdout;
+      try {
+        stdout = await gh(["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`, ...(after ? ["-f", `after=${after}`] : [])]);
+      } catch (err) {
+        // gh's own error goes up as it is, so scheduledRun still reads an outage or rate limit as a skip.
+        if (n >= PAGE_TRIES) throw err;
+        continue;
+      }
+      try {
+        page = openIssuesPage(JSON.parse(stdout), fields, after, seen);
+      } catch (err) {
+        if (n >= PAGE_TRIES) throw new Error(`open issues unread past the first ${issues.length}: ${String(/** @type {any} */ (err)?.message ?? err).slice(0, 200)}`);
+      }
+    }
+    issues.push(...page.rows);
+    after = page.after;
+  } while (after);
+  return issues;
 }

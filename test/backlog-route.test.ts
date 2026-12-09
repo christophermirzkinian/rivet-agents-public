@@ -89,10 +89,10 @@ describe("Backlog routes", () => {
 
   it("serves the box an ask's chat is pinned to, by its chat or a chat numbering it", async () => {
     const pin = (chat: string, place: string) => fetch(`${server.base}/api/workers/pin`, { method: "PUT", headers: browser(server.cookie()), body: JSON.stringify({ repo: MS, chat, place }) });
-    expect((await ask({ id: "a-1", words: "Play: today's charts by app", chat: "tidy-cards-1123" })).status).toBe(201);
+    expect((await ask({ id: "a-1", words: "Play: today's charts by app", chat: "tidy-cards" })).status).toBe(201);
     expect((await ask({ id: "a-2", words: "Clip views by app" })).status).toBe(201);
     expect((await ask({ id: "a-3", words: "Start the owner's new apps" })).status).toBe(201);
-    expect((await pin("tidy-cards-1123", "home")).status).toBe(200);
+    expect((await pin("tidy-cards", "home")).status).toBe(200);
     expect((await pin("a2-clip-views", "rivet")).status).toBe(200);
     const body = (await (await read()).json()) as BacklogResponse;
     expect(Object.fromEntries(body.asks.map((one) => [one.id, one.pin]))).toEqual({ "a-1": "home", "a-2": "rivet", "a-3": undefined });

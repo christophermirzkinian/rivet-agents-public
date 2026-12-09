@@ -22,6 +22,7 @@ import {
   oneLine,
   plainText,
   readJson,
+  readOpenIssues,
   redactLog,
   runReader,
   takeLock,
@@ -376,8 +377,7 @@ export async function errorsPass(deps) {
   let capped = false;
   let askFailed = false;
   if (now - state.lastAsk >= HOUR_MS - 5 * 60 * 1000) {
-    const issues = JSON.parse(await gh(["issue", "list", "--state", "open", "--limit", "2000", "--json", "number,title,body,createdAt"]));
-    if (!Array.isArray(issues)) throw new Error("unexpected gh issue list output");
+    const issues = await readOpenIssues(gh, ["number", "title", "body", "createdAt"], repo);
     const open = new Set(issues.filter((i) => Number.isInteger(i?.number)).map((i) => i.number));
     // An issue this job filed but whose number the state lost still names its signature. Every issue it filed in the
     // last hour, closed ones too (the latest issues with its label, newest first), counts toward the hour's limit.

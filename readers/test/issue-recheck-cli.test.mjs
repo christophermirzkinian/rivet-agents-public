@@ -22,7 +22,7 @@ test("issue-recheck accepts live and dry-run invocations", () => {
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.equal(result.stderr, "");
     assert.match(result.stdout, /issue-recheck-pass/);
-    assert.ok(result.calls.some((call) => call.kind === "execFile" && call.bin === "gh" && call.args.includes("issue") && call.args.includes("list")), "reaches the stubbed issue list");
+    assert.ok(result.calls.some((call) => call.kind === "execFile" && call.bin === "gh" && call.args[0] === "api" && call.args[1] === "graphql" && !call.args.includes("-R")), "reaches the stubbed open-issue page");
     assert.equal(result.files.some((file) => /^asks\/reports\/issue-recheck-.*\.md$/.test(file)), args.length === 0);
   }
 });

@@ -12,7 +12,7 @@ import { chatDir, makeExec, readToken, resolveBin, serverOrigin } from "../bridg
 import { cardHoldPrs, definitiveRefusal, dropCardHold, holdForCard, isVideoCard, sameVideo } from "../bridge/lib/card-holds.mjs";
 import { HOLDS_FILE, readHolds, updateHolds } from "../bridge/lib/holds-file.mjs";
 import { isMergeHoldLabel, readMergeHolds } from "../bridge/lib/merge-holds.mjs";
-import { parseViewport, preflight } from "../bridge/lib/media-preflight.mjs";
+import { MIN_STRETCH_SECONDS, parseStretch, parseViewport, preflight, steadyReport } from "../bridge/lib/media-preflight.mjs";
 import { MAX_OPS_STATUS_CAUSE, MAX_OPS_STATUS_ETA, MAX_OPS_STATUS_NOTE, MAX_OPS_STATUS_PREVENT, MAX_OPS_STATUS_WHY, OPS_STATUS_KEY_RE, OPS_STATUS_KINDS, OPS_STATUS_STATES, opsStatusKey } from "../bridge/lib/ops-status.mjs";
 import { holdLine } from "../bridge/lib/pr-holds.mjs";
 import { logForced, mismatch, refusal, strong } from "../bridge/lib/chat-guard.mjs";
@@ -73,7 +73,9 @@ export const USAGE = `Rivet's board, asks, replies and chats from the command li
                                              card shows as new again, a card you already answered does not come back
                                              to Decide
   rivet media check <file>... [--before a --after b] [--viewport WxH] [--allow-webm] [--skip-corner-check]
-                                             the card media checks alone (exit 5 on a problem)
+                    [--steady START+SECS]... the card media checks alone (exit 5 on a problem); --steady counts all
+                                             and new frames over a stretch of the one video where the scene moves
+                                             steadily, and warns under 24 fps or 95 in 100 new (a warning: watch it)
   rivet ask open ["<your words>"] [--from <message id>] [--who ${ASK_WHO.join("|")}] [--stage s] [--due <when>] [--why "<one line>"]
                   [--reply <id>] [--card <id>] [--chat c] [--pr N]... [--repo owner/name] [--id <id>] [--force]
                                              record one of your asks; prints its id (default a-<next number>). --from
@@ -233,7 +235,7 @@ export function swallowedFlag(flag, value) {
  *   options: Option[], links: Link[], steps: string[], media: MediaFlags, json?: string, jsonOut?: boolean, replace?: boolean, force?: boolean,
  *   ifMatch?: string, repo?: string, askFile?: string, out?: string, all?: boolean, prs: number[], into?: string,
  *   unacted?: boolean, evidence: Record<string, unknown>, viewport?: import("../bridge/lib/media-preflight.mjs").Viewport, allowWebm?: boolean,
- *   skipPreflight?: boolean, doneItems?: string[], doneMedia?: string, threadSteps: ThreadStepFlags[], clearSteps?: boolean, open?: boolean, text?: string, textFile?: string }} Parsed
+ *   skipPreflight?: boolean, steady: { start: number, secs: number }[], doneItems?: string[], doneMedia?: string, threadSteps: ThreadStepFlags[], clearSteps?: boolean, open?: boolean, text?: string, textFile?: string }} Parsed
  * @typedef {{ kind?: string, label: string, url?: string, at?: string }} ThreadStepFlags
  * @typedef {{ id: string, words: string, stage: string, chat?: string, issue?: number, dueAt?: string, dueHistory?: unknown[],
  *   createdAt: string, version: number }} Ask
@@ -271,6 +273,8 @@ const MAX_COMMENT = 1000;
 const MAX_CHAT_TEXT = 100_000;
 const PUSH_LEVELS = ["needs-you", "fyi"];
 const MAX_STEPS = 12;
+/** The most `--steady` stretches one media check counts. */
+const MAX_STRETCHES = 10;
 const FIX_FLAGS = { "--brief": "brief", "--title": "title", "--by": "by", "--eta": "eta", "--why": "why", "--force-project": "force" };
 const MAX_FIX_BRIEF = 2000;
 const MAX_FIX_TITLE = 300;
@@ -338,7 +342,7 @@ export function stdinArgs(argv, readStdin) {
  */
 export function parseArgs(argv) {
   /** @type {Parsed} */
-  const o = { cmd: "", args: [], fields: {}, unset: [], options: [], links: [], steps: [], evidence: {}, media: { stills: [], audio: [], files: [] }, prs: [], threadSteps: [] };
+  const o = { cmd: "", args: [], fields: {}, unset: [], options: [], links: [], steps: [], evidence: {}, media: { stills: [], audio: [], files: [] }, prs: [], threadSteps: [], steady: [] };
   const words = [];
   let i = 0;
   while (i < argv.length && !argv[i].startsWith("-") && words.length < 2) words.push(argv[i++]);
@@ -445,6 +449,12 @@ export function parseArgs(argv) {
     else if (isCard && a === "--skip-preflight") o.skipPreflight = true;
     else if (o.cmd === "media" && a === "--skip-corner-check") o.media.skipCorner = true;
     else if (o.cmd === "media" && (a === "--before" || a === "--after")) o.media[a === "--before" ? "before" : "after"] = take();
+    else if (o.cmd === "media" && a === "--steady") {
+      const stretch = parseStretch(take());
+      if (!stretch) throw new UsageError(`--steady is START+SECS in seconds, SECS ${MIN_STRETCH_SECONDS} or more, e.g. 2.5+3`);
+      if (o.steady.length === MAX_STRETCHES) throw new UsageError(`at most ${MAX_STRETCHES} --steady`);
+      o.steady.push(stretch);
+    }
     else if (isCard && a === "--step") {
       const step = take();
       if (!step.trim() || step.length > 300) throw new UsageError("a step is 1 to 300 characters");
@@ -673,6 +683,8 @@ function check(o) {
   if (o.cmd === "media") {
     count(0, 100, "up to 100 files");
     if (!o.args.length && !o.media.before && !o.media.after) throw new UsageError("media check takes one or more files, or --before and --after");
+    const videos = [...o.args, o.media.before, o.media.after].filter((f) => f !== undefined && /\.(mp4|webm)$/i.test(f));
+    if (o.steady.length && videos.length !== 1) throw new UsageError("--steady goes with exactly one video in the check");
   }
   if (o.cmd === "ask") checkAsk(o, count);
   if (o.cmd === "thread") checkThread(o, count);
@@ -1618,6 +1630,12 @@ async function media(o, d) {
   if (o.media.before !== undefined) files.push({ role: "before", file: o.media.before });
   if (o.media.after !== undefined) files.push({ role: "after", file: o.media.after });
   if (!(await mediaPassed(o, d, files))) return 5;
+  const clip = files.find(({ file }) => /\.(mp4|webm)$/i.test(file));
+  if (o.steady.length && clip) {
+    const { lines, warnings } = await steadyReport(clip.file, o.steady, { exec: d.exec, ffprobe: d.bin("ffprobe"), ffmpeg: d.bin("ffmpeg") });
+    for (const line of lines) d.stdout(`${line}\n`);
+    for (const warning of warnings) d.stderr(`rivet: warning: ${warning}\n`);
+  }
   d.stdout(`media ok: ${files.length} file${files.length === 1 ? "" : "s"} checked\n`);
   return 0;
 }

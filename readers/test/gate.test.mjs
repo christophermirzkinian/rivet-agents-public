@@ -53,6 +53,8 @@ function answers(name, args) {
     return "";
   }
   if (at[0] === "issue") return JSON.stringify([{ number: 1, title: "Sync drops rows", body: "", labels: [], createdAt: "2026-01-01T00:00:00Z" }]);
+  // The readers page through open issues with `gh api graphql`: one page, the same issue, no next cursor.
+  if (at[0] === "api" && at[1] === "graphql") return JSON.stringify({ data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ number: 1, title: "Sync drops rows", body: "", labels: { pageInfo: { hasNextPage: false }, nodes: [] }, createdAt: "2026-01-01T00:00:00Z" }] } } } });
   if (at.includes("--jq")) return "main\n";
   if (at.includes("-i")) {
     const runs = { workflow_runs: [{ id: 7, name: "Build", created_at: "2026-01-01T00:00:00Z", head_sha: head, run_attempt: 1, status: "completed", conclusion: "failure" }] };

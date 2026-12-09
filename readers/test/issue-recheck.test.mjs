@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { zoneDay } from "../../bridge/lib/spend.mjs";
 import { Spend } from "../lib.mjs";
+import { issuesPage } from "./graphql-issues.mjs";
 import { batchPrompt, clusters, mentions, namedPaths, parseLog, parseVerdicts, recheckPass, report } from "../issue-recheck.mjs";
 
 const TOKEN = `${"gh"}p_${"Q1w2E3r4T5".repeat(4)}`;
@@ -18,7 +19,7 @@ test("recheckPass sends whole emoji within the body UTF-16 budget without a suff
     const issues = texts.map((text, i) => ({ number: i + 1, title: "Boundary", body: `${text}😀tail`, labels: [], createdAt: "2026-10-01T00:00:00Z" }));
     const prompts = [];
     await recheckPass({
-      gh: async () => JSON.stringify(issues),
+      gh: async () => issuesPage(issues),
       git: async (args) => args[0] === "rev-parse" ? `${"e".repeat(40)}\n` : "",
       run: async (input) => {
         prompts.push(input);
@@ -118,7 +119,7 @@ test("recheckPass redacts what it sends, writes the dated report and closes noth
   const result = await recheckPass({
     gh: async (args) => {
       ghCalls.push(args);
-      return JSON.stringify(issues);
+      return issuesPage(issues);
     },
     git: async (args) => {
       if (args[0] === "rev-parse") return `${sha}\n`;
@@ -144,7 +145,7 @@ test("recheckPass redacts what it sends, writes the dated report and closes noth
   const md = fs.readFileSync(result.file, "utf8");
   assert.match(md, /## Likely already fixed\n\n- #10 Sync drops a row — Commit eeeeeeeee names it/);
   assert.match(md, /#11 Same sync row drop → duplicate of #10/);
-  assert.deepEqual(ghCalls.map((a) => a.slice(0, 2)), [["issue", "list"]], "reads issues only");
+  assert.deepEqual(ghCalls.map((a) => a.slice(0, 2)), [["api", "graphql"]], "reads issues only");
 });
 
 test("batchPrompt fences each issue and lists the numbers to answer", () => {
@@ -165,7 +166,7 @@ test("recheckPass stops at the ceiling: nothing read at its start, no report onc
   const calls = [];
   const issues = Array.from({ length: 30 }, (_, i) => ({ number: i + 1, title: `Issue ${i + 1}`, body: "", labels: [], createdAt: "2026-10-01T00:00:00Z" }));
   const base = {
-    gh: async (args) => void calls.push(args) || JSON.stringify(issues),
+    gh: async (args) => void calls.push(args) || issuesPage(issues),
     git: async (args) => void calls.push(args) || (args[0] === "rev-parse" ? `${"e".repeat(40)}\n` : ""),
     run: async () => JSON.stringify({ is_error: false, result: '{"issues": []}', usage: { input_tokens: 900000, output_tokens: 40 } }),
     now: () => new Date("2026-10-08T12:30:00Z"),
@@ -187,7 +188,7 @@ test("recheckPass reads one pinned commit, leaves FETCH_HEAD alone and redacts l
   const sha = "c".repeat(40);
   const issues = [{ number: 14, title: "T", body: "See app/sync/src/mirror.ts", labels: [{ name: `bug ${TOKEN}` }], createdAt: "2026-10-01T00:00:00Z" }];
   const result = await recheckPass({
-    gh: async () => JSON.stringify(issues),
+    gh: async () => issuesPage(issues),
     git: async (args) => {
       gitCalls.push(args);
       return args[0] === "rev-parse" ? `${sha}\n` : "";
@@ -214,7 +215,7 @@ test("recheckPass reads the last fetched main when the fetch fails, and redacts 
   const events = [];
   const issues = [{ number: 12, title: `Leaked ${TOKEN} in a title`, body: "", labels: [], createdAt: "2026-10-01T00:00:00Z" }];
   const result = await recheckPass({
-    gh: async () => JSON.stringify(issues),
+    gh: async () => issuesPage(issues),
     git: async (args) => {
       if (args[0] === "fetch") throw new Error("cannot lock ref 'refs/remotes/origin/main'");
       return args[0] === "rev-parse" ? `${"e".repeat(40)}\n` : "";
