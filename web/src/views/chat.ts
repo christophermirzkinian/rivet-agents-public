@@ -38,7 +38,7 @@ function moodOf(text: string): Mood {
 }
 import { APP_ONLY_PROJECTS, type ThreadProject } from "../../../src/shared/threads.js";
 import { ApiError, NoPlan, serverClockSkew } from "../api.js";
-import { agentName, needsPlan } from "../cloud-agent.js";
+import { agentName, needsPlan, paintAiTag } from "../cloud-agent.js";
 import { lockedLine, lockMark } from "./plan-lock.js";
 import * as cmd from "../command-api.js";
 import type { ChatMessage } from "../command-api.js";
@@ -96,6 +96,7 @@ import { stopText, thingFacts } from "./thing.js";
 import { useTap, watchDepth } from "../usage.js";
 import { fellAsleep, onCap, onWake } from "../rivet-sleep.js";
 import { TYPED, typedEnd } from "../rivet-words.js";
+import { holdsWrites } from "../held-writes.js";
 
 // The Chat tab: one conversation with Rivet, like messaging one
 // person. Every send from Chat starts a server conversation of its own, so a card Rivet files for it makes that one a
@@ -584,7 +585,31 @@ function forgetRetired(): void {
   } catch {}
 }
 
+/** A stored value, or null when it is not there or storage will not read. */
+function stored(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The last draft write the phone would not store (full or blocked), held for the page's life so leaving the chat and
+ * coming back still finds it; null once a write is stored. `rev` is null for a cleared draft; `over` is the stored
+ * revision it was written over.
+ */
+let heldDraft: { value: string; rev: string | null; long: boolean; over: string | null } | null = null;
+
+/** The held draft, while storage still holds the revision it was written over: a draft another tab stored since wins. */
+function draftHeld(): typeof heldDraft {
+  if (heldDraft && stored(DRAFT_REV_KEY) !== heldDraft.over) heldDraft = null;
+  return heldDraft;
+}
+
 function readDraft(): string {
+  const held = draftHeld();
+  if (held) return held.long ? held.value : held.value.slice(0, MAX_CHAT_TEXT);
   try {
     const draft = localStorage.getItem(DRAFT_KEY) ?? "";
     // Words Cancel put back are his own, whatever their length (a window's raw lines, two put-backs in a row): kept
@@ -598,6 +623,8 @@ function readDraft(): string {
 const draftLineage = createDraftLineage();
 
 function readDraftRev(): string | null {
+  const held = draftHeld();
+  if (held) return held.rev;
   try {
     return localStorage.getItem(DRAFT_REV_KEY);
   } catch {
@@ -606,23 +633,39 @@ function readDraftRev(): string | null {
 }
 
 /** `fresh`: words no send owns (put back by Cancel), so a send still out never clears them as its own. */
+function readDraftLong(): boolean {
+  const held = draftHeld();
+  if (held) return held.long;
+  try {
+    return localStorage.getItem(DRAFT_LONG_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
 function writeDraft(value: string, fresh = false): void {
+  const over = stored(DRAFT_REV_KEY);
+  // Held first, so storage full or blocked leaves the draft (or its clear) held here, under the same revision, and a
+  // send still owns what it sent; once stored, the held copy goes.
   try {
     if (value.trim()) {
       const previous = fresh ? null : readDraftRev();
       const revision = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
       // Put back over a draft and over the limit together, it is kept whole while he trims it; any other stays capped.
-      const long = value.length > MAX_CHAT_TEXT && (fresh || localStorage.getItem(DRAFT_LONG_KEY) !== null);
+      const long = value.length > MAX_CHAT_TEXT && (fresh || readDraftLong());
+      heldDraft = { value, rev: revision, long, over };
+      draftLineage.saved(previous, revision);
       localStorage.setItem(DRAFT_KEY, value);
       localStorage.setItem(DRAFT_REV_KEY, revision);
       if (long) localStorage.setItem(DRAFT_LONG_KEY, "1");
       else localStorage.removeItem(DRAFT_LONG_KEY);
-      draftLineage.saved(previous, revision);
     } else {
+      heldDraft = { value: "", rev: null, long: false, over };
       localStorage.removeItem(DRAFT_KEY);
       localStorage.removeItem(DRAFT_REV_KEY);
       localStorage.removeItem(DRAFT_LONG_KEY);
     }
+    heldDraft = null;
   } catch {}
 }
 
@@ -639,7 +682,23 @@ interface ReplyTarget {
   owner?: string;
 }
 
+/**
+ * The last reply write the phone would not store, held like the draft; null once a write is stored. `over` is the
+ * stored reply it was written over: one another tab stored since wins.
+ */
+let heldReply: { target: ReplyTarget | null; over: string | null } | null = null;
+
+function replyHeld(): typeof heldReply {
+  if (heldReply && stored(REPLY_KEY) !== heldReply.over) heldReply = null;
+  return heldReply;
+}
+
+// A reload would lose a held draft or reply, so the page's reload for a new build waits for them; a held clear loses nothing.
+holdsWrites(() => !!draftHeld()?.value.trim() || !!replyHeld()?.target);
+
 function readReply(): ReplyTarget | null {
+  const held = replyHeld();
+  if (held) return held.target;
   try {
     const saved = JSON.parse(
       localStorage.getItem(REPLY_KEY) ?? "null",
@@ -670,10 +729,14 @@ function readReply(): ReplyTarget | null {
 }
 
 function writeReply(target: ReplyTarget | null): void {
+  const over = stored(REPLY_KEY);
   try {
     if (target) localStorage.setItem(REPLY_KEY, JSON.stringify(target));
     else localStorage.removeItem(REPLY_KEY);
-  } catch {}
+    heldReply = null;
+  } catch {
+    heldReply = { target, over };
+  }
 }
 
 let teardown: (() => void) | null = null;
@@ -1399,7 +1462,9 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     signedOut: () => signedOut("Your session ended. Sign in again."),
   });
   const dueSlot = h("span", { class: "chat-due-slot" });
-  const chatTitle = h("h1", { class: "chat-title" }, agentName());
+  const titleName = h("span", { class: "chat-name" }, agentName());
+  const chatTitle = h("h1", { class: "chat-title" }, titleName);
+  paintAiTag(chatTitle);
   const chatHead = h(
     "div",
     { class: "chat-head" },
@@ -1408,8 +1473,9 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
   );
   // A hosted agent's name can come after Chat has mounted (cloud-agent.ts).
   const paintName = () => {
-    if (chatTitle.textContent === agentName()) return;
-    chatTitle.textContent = agentName();
+    paintAiTag(chatTitle);
+    if (titleName.textContent === agentName()) return;
+    titleName.textContent = agentName();
     text.setAttribute("aria-label", `Message ${agentName()}`);
     if (alive) render(false);
   };

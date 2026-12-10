@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_CHAT_TEXT } from "../src/shared/command.js";
 import { AWAY_MS, hasUnsent, mainScript, watchNewBuild } from "../web/src/new-build.js";
+import { forget, remember } from "../web/src/outbox.js";
 
 const shell = (entry: string) => `<!doctype html><link rel="stylesheet" href="/assets/index-a1.css"><script type="module" crossorigin src="${entry}"></script>`;
 
@@ -76,6 +77,36 @@ describe("new build on return", () => {
     document.querySelector("[contenteditable]")!.textContent = "";
     await away(check, AWAY_MS);
     expect(reloads).toBe(1);
+  });
+
+  it("never reloads while the page holds an answer the phone's storage refused", async () => {
+    document.body.innerHTML = "";
+    const check = watch();
+    served = shell("/assets/index-NEW67890.js");
+    expect(hasUnsent(document, null, () => false, () => true)).toBe(true);
+    const refuse = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    remember({ clientId: "held-1", itemId: "a", decision: "approve", rev: "r-a", title: "Card a", parked: true });
+    refuse.mockRestore();
+    expect(hasUnsent(document)).toBe(true);
+    await away(check, AWAY_MS);
+    expect(reloads).toBe(0);
+    forget("held-1");
+    expect(hasUnsent(document)).toBe(false);
+    await away(check, AWAY_MS);
+    expect(reloads).toBe(1);
+  });
+
+  it("does not wait on a held answer that failed to send, as its card is back on top to answer again", () => {
+    document.body.innerHTML = "";
+    const refuse = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    remember({ clientId: "held-2", itemId: "b", decision: "approve", rev: "r-b", title: "Card b" });
+    refuse.mockRestore();
+    expect(hasUnsent(document)).toBe(false);
+    forget("held-2");
   });
 
   describe("Chat's saved draft (a-12)", () => {

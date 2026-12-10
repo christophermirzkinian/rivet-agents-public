@@ -316,7 +316,10 @@
 /* In the Rivet sheet the head is the sheet's own row, between his face and Close. */
 .home-sheet-head > .chat-head {
   flex: 1;
-  flex-wrap: nowrap;
+  /* A name and its AI tag that leave the buttons no room beside them (a hosted agent's long name, or Pip's tag at 320)
+     take the first line and the buttons the second, so nothing runs past Close. */
+  flex-wrap: wrap;
+  row-gap: 6px;
   min-width: 0;
   margin-bottom: 0;
 }

@@ -2,6 +2,7 @@
 // confirms them, so a page closed mid-send can say so on the next load.
 
 import type { Answer } from "./feed-logic.js";
+import { holdsWrites } from "./held-writes.js";
 
 export interface OutboxEntry extends Answer {
   clientId: string;
@@ -75,34 +76,62 @@ function keyed(store: Store): Stored[] {
   return all.sort((a, b) => a.savedAt - b.savedAt);
 }
 
+/**
+ * Entries the phone would not store (full or blocked), by store, newest last: held in memory instead, so recovery
+ * within the page's life (a sign-in again after an answer parked at sign-out) still has them. A held entry is the
+ * latest write of its clientId, so it stands over a stored copy; a stored write or forget of it drops it.
+ */
+const heldBy = new WeakMap<object, Map<string, OutboxEntry>>();
+const NO_STORE = {};
+
+function heldFor(store: Store | null): Map<string, OutboxEntry> {
+  const key = store ?? NO_STORE;
+  let held = heldBy.get(key);
+  if (!held) heldBy.set(key, (held = new Map()));
+  return held;
+}
+
+// Only a parked answer waits on the next sign-in alone; one that failed to send is back on top of its card, to answer again.
+holdsWrites(() => [...heldFor(defaultStore()).values()].some((entry) => entry.parked));
+
 export function readOutbox(store: Store | null = defaultStore()): OutboxEntry[] {
+  const held = heldFor(store);
   try {
-    if (!store) return [];
-    const entries = keyed(store).map((item) => item.entry);
-    const ids = new Set(entries.map((entry) => entry.clientId));
-    return [...legacy(store).filter((entry) => !ids.has(entry.clientId)), ...entries];
+    if (!store) return [...held.values()];
+    const entries = keyed(store).map((item) => item.entry).filter((entry) => !held.has(entry.clientId));
+    const ids = new Set([...entries.map((entry) => entry.clientId), ...held.keys()]);
+    return [...legacy(store).filter((entry) => !ids.has(entry.clientId)), ...entries, ...held.values()];
   } catch {
-    return [];
+    return [...held.values()];
   }
 }
 
 export function remember(entry: OutboxEntry, store: Store | null = defaultStore()): void {
+  const held = heldFor(store);
   try {
-    if (!store) return;
+    if (!store) throw new Error("no storage");
     const newest = keyed(store).at(-1)?.savedAt ?? 0;
     store.setItem(PREFIX + entry.clientId, JSON.stringify({ savedAt: Math.max(Date.now(), newest + 1), entry }));
+    held.delete(entry.clientId);
+  } catch {
+    // Storage full or blocked: the send itself still goes ahead, and the entry is held here until the page goes.
+    held.delete(entry.clientId);
+    held.set(entry.clientId, entry);
+    for (const clientId of [...held.keys()].slice(0, Math.max(0, held.size - MAX_ENTRIES))) held.delete(clientId);
+    return;
+  }
+  try {
     // Past the cap, drop the oldest, each only if no tab has saved it again since it was read.
     const all = keyed(store);
     for (const old of all.slice(0, Math.max(0, all.length - MAX_ENTRIES))) {
       const key = PREFIX + old.entry.clientId;
       if (parse(store.getItem(key))?.savedAt === old.savedAt) store.removeItem(key);
     }
-  } catch {
-    // Storage full or blocked: the send itself still goes ahead.
-  }
+  } catch {}
 }
 
 export function forget(clientId: string, store: Store | null = defaultStore()): void {
+  heldFor(store).delete(clientId);
   try {
     if (!store) return;
     store.removeItem(PREFIX + clientId);

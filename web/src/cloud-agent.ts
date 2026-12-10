@@ -2,7 +2,7 @@
 // for the signed-in owner only, is the one test of a hosted build. Its JSON 404 means the owner's own machine, and nothing here
 // changes what it shows; any other miss (a network error, a 5xx, a redirect, a page in place of JSON) is asked again.
 import { fellAsleep, heardAnswer, isAsleep, isBackground, onWake } from "./rivet-sleep.js";
-import { APP_NAME, appName, checkedAgentName, checkedAppName, RIVET_NAME, nameHostedAgent, UNNAMED_AGENT } from "../../src/shared/names.js";
+import { APP_NAME, appName, checkedAgentName, checkedAppName, RIVET_NAME, nameHostedAgent, onRename, UNNAMED_AGENT } from "../../src/shared/names.js";
 
 export interface CloudAgent {
   name: string | null;
@@ -194,6 +194,29 @@ export async function ownMachineAfterEnrol(): Promise<boolean> {
 export const hostedPage = (): boolean => servedHosted || hosted !== null;
 
 export const agentName = (): string => (hostedPage() ? (hosted?.name ?? UNNAMED_AGENT) : RIVET_NAME);
+
+/** The tag beside a hosted agent's name in a heading: its users must know they talk to an AI (Anthropic's usage policy). */
+export const AI_TAG = "AI agent";
+
+/** Marks a heading paintAiTag has painted, so a rename paints it again (below). */
+const AI_TAG_AT = "data-ai-tag";
+
+/**
+ * Puts the AI tag at the end of `into` on a hosted machine and takes it out on the owner's own, which runs Rivet itself.
+ * A page learns it is hosted after its first draw: the probe that finds out names the agent, and every heading painted
+ * here is painted again at that rename, so the tag comes with the name, not at the next redraw.
+ */
+export function paintAiTag(into: HTMLElement): void {
+  into.setAttribute(AI_TAG_AT, "");
+  const tag = into.querySelector(":scope > .ai-tag");
+  if (hostedPage() === (tag !== null)) return;
+  if (tag) tag.remove();
+  else into.append(Object.assign(document.createElement("span"), { className: "ai-tag", textContent: AI_TAG }));
+}
+
+onRename(() => {
+  for (const heading of document.querySelectorAll<HTMLElement>(`[${AI_TAG_AT}]`)) paintAiTag(heading);
+});
 
 /** After "your": "your agent" on a hosted machine, "your Rivet" on the owner's own. */
 export const agentNoun = (): string => (hostedPage() ? "agent" : RIVET_NAME);

@@ -364,6 +364,35 @@ describe("reply in chat", () => {
     expect(bar().hidden).toBe(true);
   });
 
+  it("a tab switch keeps the reply and the draft the phone will not store, and a send clears both", async () => {
+    vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    chat.mount(root);
+    await settle();
+    replyOn("h2").click();
+    box().value = "Send it";
+    box().dispatchEvent(new Event("input"));
+    chat.unmount();
+    root.replaceChildren();
+
+    chat.mount(root);
+    await settle();
+    expect(localStorage.getItem("rivet.chat.reply")).toBeNull();
+    expect(box().value).toBe("Send it");
+    expect(bar().hidden).toBe(false);
+    root.querySelector<HTMLButtonElement>(".chat-send")!.click();
+    await settle();
+    expect(posted[0]).toMatchObject({ text: "Send it", replyTo: "h2" });
+
+    chat.unmount();
+    root.replaceChildren();
+    chat.mount(root);
+    await settle();
+    expect(box().value).toBe("");
+    expect(bar().hidden).toBe(true);
+  });
+
   it("a failed send keeps the reply for the next try", async () => {
     vi.stubGlobal(
       "fetch",

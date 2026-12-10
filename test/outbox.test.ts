@@ -43,6 +43,52 @@ describe("outbox", () => {
     expect(() => forget("c1", null)).not.toThrow();
   });
 
+  it("holds an entry the phone will not store in memory, until it is stored or forgotten", () => {
+    const s = store();
+    let refuse = true;
+    const full = {
+      getItem: s.getItem,
+      setItem: (key: string, value: string) => {
+        if (refuse) throw new Error("QuotaExceededError");
+        s.setItem(key, value);
+      },
+      removeItem: s.removeItem,
+      key: s.key,
+      get length() {
+        return s.length;
+      },
+    };
+    remember(entry("c1", "a"), full);
+    expect(s.data.size).toBe(0);
+    expect(readOutbox(full)).toEqual([entry("c1", "a")]);
+    forget("c1", full);
+    expect(readOutbox(full)).toEqual([]);
+    // The held write is the latest, so it stands over the copy stored before it, until a stored write takes over.
+    refuse = false;
+    remember(entry("c2", "b"), full);
+    refuse = true;
+    remember(entry("c2", "b", { parked: true }), full);
+    expect(readOutbox(full)).toEqual([entry("c2", "b", { parked: true })]);
+    refuse = false;
+    remember(entry("c2", "b", { text: "stored" }), full);
+    refuse = true;
+    expect(readOutbox(full)).toEqual([entry("c2", "b", { text: "stored" })]);
+    // With no storage at all, the same.
+    remember(entry("c3", "c"), null);
+    expect(readOutbox(null)).toEqual([entry("c3", "c")]);
+    forget("c3", null);
+    expect(readOutbox(null)).toEqual([]);
+  });
+
+  it("holds at most MAX_ENTRIES refused entries, dropping the oldest", () => {
+    const full = { ...store(), setItem: () => { throw new Error("QuotaExceededError"); } };
+    for (let i = 0; i <= MAX_ENTRIES; i++) remember(entry(`c${i}`, `i${i}`), full);
+    const held = readOutbox(full).map((e) => e.clientId);
+    expect(held).toHaveLength(MAX_ENTRIES);
+    expect(held[0]).toBe("c1");
+    expect(held.at(-1)).toBe(`c${MAX_ENTRIES}`);
+  });
+
   it("a delete in one tab never drops an entry another tab stored meanwhile", () => {
     const s = store();
     remember(entry("a", "x"), s);

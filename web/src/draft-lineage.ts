@@ -11,7 +11,7 @@ export function createDraftLineage() {
         finish: () => { pending.delete(revisions); },
       };
     },
-    /** Call only after saving both the draft and its new revision successfully. */
+    /** Call only after saving both the draft and its new revision: stored, or held in memory when storage refuses them. */
     saved(previous: string | null, next: string) {
       // Missing storage is not an identity from which to adopt a new draft.
       if (previous === null) return;

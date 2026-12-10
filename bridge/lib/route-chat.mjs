@@ -30,17 +30,25 @@ const expand = (p) => (p === "~" || p.startsWith("~/") ? path.join(os.homedir(),
 const within = (child, parent) => child === parent || child.startsWith(`${parent.replace(/\/+$/, "")}/`);
 
 /**
- * Where the text holds each of `terms`, with a match inside a longer match dropped ("Acme" inside "Acme Shop").
- * @param {string} text @param {{ id: string, term: string }[]} terms
+ * Where the text holds each of `terms`, with a match inside a longer match dropped ("Acme" inside "Acme Shop"), and a
+ * loose match dropped where another term matches the same words as spelt: "Rivet Agents" is the project of that name,
+ * "rivet-agents" the repo of that name, though each pattern matches both. `spelling: false` keeps both (a product
+ * card offers every match).
+ * @param {string} text @param {{ id: string, term: string }[]} terms @param {{ spelling?: boolean }} [opts]
  */
-function findTerms(text, terms) {
-  /** @type {{ id: string, term: string, start: number, end: number }[]} */
+function findTerms(text, terms, { spelling = true } = {}) {
+  /** @type {{ id: string, term: string, start: number, end: number, exact: boolean }[]} */
   const found = [];
   for (const { id, term } of terms) {
     if (!/[a-z0-9]/i.test(term)) continue;
-    for (const m of text.matchAll(termRe(term))) found.push({ id, term: m[0], start: m.index, end: m.index + m[0].length });
+    for (const m of text.matchAll(termRe(term))) {
+      // Case does not count: "rivet agents" in any case is Rivet's name and routes there as it did before the repo
+      // was listed; only the dashed "rivet-agents" (or "Rivet Agents Cloud") is the repo.
+      found.push({ id, term: m[0], start: m.index, end: m.index + m[0].length, exact: m[0].toLowerCase() === term.trim().toLowerCase() });
+    }
   }
-  return found.filter((f) => !found.some((g) => g !== f && g.start <= f.start && g.end >= f.end && g.end - g.start > f.end - f.start));
+  return found.filter((f) => !found.some((g) => g !== f && g.start <= f.start && g.end >= f.end &&
+    (g.end - g.start > f.end - f.start || (spelling && g.start === f.start && g.end === f.end && g.exact && !f.exact))));
 }
 
 /** @param {{ id: string, term: string }[]} found */
@@ -51,8 +59,8 @@ function toHits(found) {
   return hits;
 }
 
-/** The terms of `terms` the text holds. @param {string} text @param {{ id: string, term: string }[]} terms */
-const matchTerms = (text, terms) => toHits(findTerms(text, terms));
+/** The terms of `terms` the text holds. @param {string} text @param {{ id: string, term: string }[]} terms @param {{ spelling?: boolean }} [opts] */
+const matchTerms = (text, terms, opts) => toHits(findTerms(text, terms, opts));
 
 /** A project's own name, id and repo names. @param {Project} p @param {Project[]} projects */
 const nameTerms = (p, projects) =>
@@ -182,7 +190,7 @@ function byProducts(ask, projects, products) {
     const packages = product.packages.flatMap((pkg) => [pkg, pkg.replace(/^@[^/]+\//, "")]);
     return [product.id, product.name, product.folder, path.basename(product.folder), ...packages].map((term) => ({ id, term }));
   });
-  return matchTerms(ask, terms);
+  return matchTerms(ask, terms, { spelling: false });
 }
 
 /** Steps 1b and 4: a project's own name, id and repo names; with `words`, its words too. @param {string} ask @param {Project[]} projects @param {boolean} words */

@@ -1,4 +1,4 @@
-import { agentName } from "../cloud-agent.js";
+import { agentName, paintAiTag } from "../cloud-agent.js";
 import { h } from "../dom.js";
 import { copyButtons } from "./agents.js";
 import { showRivetChat } from "./chat.js";
@@ -22,4 +22,7 @@ export function openRivetSummary(): void {
     `${agentName()}'s chat`,
   );
   openSheet(agentName(), { mount: (el) => el.append(copyButtons()), unmount: () => {} }, "Close", chat, { className: "rivet-sum", use: "rivet-summary" });
+  // The desk's sheet is headed by the agent's name: on a hosted machine with its AI tag, as the band and Chat are.
+  const heading = document.querySelector<HTMLElement>(".rivet-sum .sheet-title");
+  if (heading) paintAiTag(heading);
 }

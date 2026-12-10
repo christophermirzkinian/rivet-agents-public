@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MAX_CHAT_TEXT } from "../src/shared/command.js";
 import { createDraftLineage } from "../web/src/draft-lineage.js";
+import { writesHeld } from "../web/src/held-writes.js";
 import { detailBody, EMPTY_LIST } from "./conversations-fake.js";
 
 vi.mock("../web/src/voice.js", async (original) => ({
@@ -64,6 +65,7 @@ beforeEach(() => {
 
 afterEach(() => {
   chat.unmount();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -418,6 +420,8 @@ describe("chat draft", () => {
     await settle();
     expect(box().value).toBe("Re ask a-1: ");
     vi.restoreAllMocks();
+    // A stored write lets go of the draft held in memory.
+    type("");
   });
 
   it("still works when storage is blocked", async () => {
@@ -433,6 +437,63 @@ describe("chat draft", () => {
     type("still typing");
     expect(box().value).toBe("still typing");
     vi.restoreAllMocks();
+    type("");
+  });
+
+  it("keeps a draft the phone will not store across leaving the chat, and a send still clears it", async () => {
+    localStorage.setItem(KEY, "older stored words");
+    vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    chat.mount(root);
+    await settle();
+    type("typed with storage full");
+    chat.unmount();
+    root.replaceChildren();
+    // Only the page holds it, so the page's own reload for a new build waits.
+    expect(writesHeld()).toBe(true);
+    chat.mount(root);
+    await settle();
+    expect(box().value).toBe("typed with storage full");
+    expect(localStorage.getItem(KEY)).toBe("older stored words");
+    send();
+    await settle();
+    expect(posted).toHaveLength(1);
+    expect(box().value).toBe("");
+    chat.unmount();
+    root.replaceChildren();
+    chat.mount(root);
+    await settle();
+    // A full phone still removes: the older stored words this page opened on went with the clear and do not come back.
+    expect(box().value).toBe("");
+    expect(localStorage.getItem(KEY)).toBeNull();
+    expect(writesHeld()).toBe(false);
+    vi.restoreAllMocks();
+    type("");
+  });
+
+  it("a draft another tab stores after one the phone refused here wins, and a send here never clears it", async () => {
+    const refuse = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    chat.mount(root);
+    await settle();
+    type("hi");
+    expect(writesHeld()).toBe(true);
+    // Room frees up and another tab stores its own draft.
+    refuse.mockRestore();
+    localStorage.setItem(KEY, "yo");
+    localStorage.setItem(`${KEY}.rev`, "another-tab");
+    expect(writesHeld()).toBe(false);
+    send();
+    await settle();
+    expect(posted).toHaveLength(1);
+    expect(localStorage.getItem(KEY)).toBe("yo");
+    chat.unmount();
+    root.replaceChildren();
+    chat.mount(root);
+    await settle();
+    expect(box().value).toBe("yo");
   });
 });
 

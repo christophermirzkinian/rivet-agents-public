@@ -32,6 +32,8 @@ const SETUP = {
 };
 
 const on = new URLSearchParams(location.search).get("mind") === "setup";
+// &agent=<name>: the hosted agent's name, for stills of a long one (rivet-agents names take up to 24 characters).
+const agent = new URLSearchParams(location.search).get("agent") ?? "Pip";
 const picked = new Map<string, string>();
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 
@@ -39,7 +41,7 @@ const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 
 export function mindSetupPreview(url: string, body: unknown): Response | null {
   if (!on) return null;
   if (url === "/api/mind") return json({ graph: null, receivedAt: null });
-  if (url === "/cloud/agent") return json({ name: "Pip", setupDone: true, firstPlan: "claude" });
+  if (url === "/cloud/agent") return json({ name: agent, setupDone: true, firstPlan: "claude" });
   if (url === "/cloud/mind/set" && body instanceof URLSearchParams) {
     picked.set(String(body.get("id")), String(body.get("value")));
     return json({ result: "set", codex: true });

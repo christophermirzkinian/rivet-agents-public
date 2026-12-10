@@ -15,7 +15,8 @@
    stays in the middle whether the pill is there or not. */
 .topbar.home-band {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  /* Each side at least as wide as what it holds (the menu button, the offline pill), so a long name gives way to them. */
+  grid-template-columns: minmax(min-content, 1fr) auto minmax(min-content, 1fr);
   align-items: center;
   gap: 0 6px;
   padding-bottom: 4px;
@@ -27,10 +28,37 @@
   align-items: center;
   gap: 8px;
   margin: 0;
-  font-size: 26px;
+  font-size: calc(26px * var(--text-scale));
   font-weight: 900;
   line-height: 1;
   white-space: nowrap;
+  /* Never wider than the band leaves between the menu button and its twin on the far side (48px and the gap each), so a
+     hosted agent's long name never runs over the menu button. */
+  max-width: calc(100cqi - 2 * (48px + 6px));
+}
+
+/* The name, and on a hosted machine the "AI agent" tag (cloud-agent.ts paintAiTag): beside a name it fits beside,
+   under a longer one, so a short name keeps the band one line high. */
+.home-names {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+  min-width: 0;
+}
+
+/* A hosted name wider than the band leaves at 26px (home.ts nameEm; up to 24 characters): smaller, and on two lines
+   when it needs them, never cut. */
+.home-name.is-long {
+  font-size: calc(17px * var(--text-scale));
+  line-height: 1.05;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.home-names > .ai-tag {
+  font-size: var(--fs-xs);
 }
 
 .home-band > .topbar-end {
@@ -39,7 +67,7 @@
 
 .home-band .pill {
   padding: 6px 9px;
-  font-size: 14px;
+  font-size: calc(14px * var(--text-scale));
 }
 
 /* The pill's dot and "offline" say it at 320, where "Mac" would meet the name. */
@@ -91,7 +119,7 @@
   background: var(--panel);
   color: var(--text);
   font: inherit;
-  font-size: 16px;
+  font-size: calc(16px * var(--text-scale));
   font-weight: 800;
   white-space: nowrap;
 }
@@ -188,6 +216,28 @@
   font-weight: 900;
 }
 
+/* A long hosted name in the dock: no face, a smaller size on as many lines as it takes, broken between words, and the
+   unread dot in the corner clear of it. */
+.home-rivet.is-long {
+  padding: 0 20px 0 10px;
+}
+
+.home-rivet.is-long > .home-rivet-face {
+  display: none;
+}
+
+.home-rivet.is-long > .home-rivet-name {
+  min-width: 0;
+  font-size: calc(15px * var(--text-scale));
+  line-height: 1.1;
+  overflow-wrap: break-word;
+}
+
+.home-rivet.is-long > .home-dot {
+  top: 6px;
+  right: 6px;
+}
+
 .home-decide.has-cards {
   border-color: transparent;
   background: #ffc23d;
@@ -195,7 +245,7 @@
 }
 
 .home-decide-n {
-  font-size: 20px;
+  font-size: calc(20px * var(--text-scale));
 }
 
 .home-dot {

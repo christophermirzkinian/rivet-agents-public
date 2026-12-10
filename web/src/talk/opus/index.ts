@@ -7,6 +7,7 @@ import "./talk.css";
 import { MAX_TALK_LINES, MAX_TALK_TEXT, TALK_ASK, TALK_NOT_NOW, TALK_OFFLINE, TALK_USE, TALK_VOICE_KEY, type Talk, type TalkAnswer, type TalkCard, type TalkLine } from "../../../../src/shared/talk.js";
 import { ApiError } from "../../api.js";
 import { describe } from "../../dom.js";
+import { holdsWrites } from "../../held-writes.js";
 import { answerTalkCard, getTalk, sendTalkLine, startTalk, talkState, talkStream, wrapTalk } from "../api.js";
 import type { TalkDeps, TalkUnmount } from "../index.js";
 
@@ -49,6 +50,8 @@ const isId = (value: unknown): value is string => typeof value === "string" && I
  */
 const keptStore = <T>(key: string, valid: (id: string, entry: unknown) => entry is T, cap = Infinity) => {
   let held: Record<string, T> | null = null;
+  // The page's own reload for a new build waits while anything is held (../../held-writes.ts).
+  holdsWrites(() => !!held && Object.keys(held).length > 0);
   const read = (): Record<string, T> => {
     if (held) return { ...held };
     try {

@@ -1,11 +1,13 @@
 // An installed app a phone kept suspended can wake on the build it loaded days ago. Back on screen after AWAY_MS
 // hidden, it reads the app shell again and reloads when the shell names another main script, unless a reload would
-// lose something that lives only in the page: text typed and unsent, or a photo or file picked and unsent. The chat
-// box's draft is saved as it is typed and is back in the box after the reload, so it holds no reload up (a-12: a
+// lose something that lives only in the page: text typed and unsent, a photo or file picked and unsent, or a write the
+// phone's storage refused. The chat box's draft is saved as it is typed and is back in the box after the reload, so
+// once stored it holds no reload up (a-12: a
 // draft left in the box would keep a phone on a days-old build, without the fixes shipped since).
 
 import { MAX_CHAT_TEXT } from "../../src/shared/command.js";
 import { chatSendOut } from "./command-api.js";
+import { writesHeld } from "./held-writes.js";
 
 export const AWAY_MS = 5 * 60_000;
 
@@ -51,13 +53,19 @@ function pageStorage(): Kept | null {
 }
 
 /**
- * Anything a reload would lose: a text field or editable area holding more than whitespace, or a picked photo or file.
- * Chat's box does not count while it holds exactly its saved draft, which the reload brings back, unless a send of
- * those words is out or went unanswered: the page alone knows that send, and after a reload the same words in the
- * box would go as a second message.
+ * Anything a reload would lose: a text field or editable area holding more than whitespace, a picked photo or file,
+ * or a write the phone's storage refused and the page holds in memory (held-writes.ts: an answer on its way, the chat
+ * draft or reply). Chat's box does not count while it holds exactly its saved draft, which the reload brings back,
+ * unless a send of those words is out or went unanswered: the page alone knows that send, and after a reload the
+ * same words in the box would go as a second message.
  */
-export function hasUnsent(doc: Pick<Document, "querySelectorAll">, storage: Kept | null = pageStorage(), sendOut: (words: string) => boolean = chatSendOut): boolean {
-  if (doc.querySelectorAll(PICKED).length) return true;
+export function hasUnsent(
+  doc: Pick<Document, "querySelectorAll">,
+  storage: Kept | null = pageStorage(),
+  sendOut: (words: string) => boolean = chatSendOut,
+  held: () => boolean = writesHeld,
+): boolean {
+  if (doc.querySelectorAll(PICKED).length || held()) return true;
   for (const field of doc.querySelectorAll<HTMLElement>("textarea, input:not([type]), input[type='text'], input[type='search'], [contenteditable='true'], [contenteditable='']")) {
     const text = "value" in field ? String(field.value) : field.textContent;
     if (!(text ?? "").trim()) continue;

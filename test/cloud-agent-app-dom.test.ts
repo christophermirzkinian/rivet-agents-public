@@ -68,8 +68,16 @@ afterEach(async () => {
 describe("the agent's name", () => {
   const host = (name: string | null) => (cloud = { "/cloud/agent": { name, setupDone: true, firstPlan: "claude" } });
 
+  /** On a hosted machine each heading with the name carries the "AI agent" tag after it; the owner's own carries none. */
+  const tagged = (heading: Element, hosted: boolean): void => {
+    expect(heading.querySelector(".ai-tag")?.textContent ?? null).toBe(hosted ? "AI agent" : null);
+  };
+
   async function expectNamed(shown: string): Promise<void> {
-    expect(document.querySelector(".home-title")!.textContent!.trim()).toBe(shown);
+    const hosted = shown !== "Rivet";
+    expect(document.querySelector(".home-title .home-name")!.textContent).toBe(shown);
+    expect(document.querySelector(".home-title")!.textContent!.trim()).toBe(hosted ? `${shown}AI agent` : shown);
+    tagged(document.querySelector(".home-title .home-names")!, hosted);
     const dock = document.querySelector<HTMLElement>('.home-dock [data-key="rivet"]')!;
     expect(dock.textContent!.trim()).toBe(shown);
     expect(dock.getAttribute("aria-label")).toBe(shown);
@@ -80,12 +88,14 @@ describe("the agent's name", () => {
     await settle();
     const sheet = document.querySelector(".rivet-sheet")!;
     expect(sheet.getAttribute("aria-label")).toBe(shown);
-    expect(sheet.querySelector(".chat-title")!.textContent).toBe(shown);
+    expect(sheet.querySelector(".chat-title .chat-name")!.textContent).toBe(shown);
+    tagged(sheet.querySelector(".chat-title")!, hosted);
     expect(sheet.querySelector(".chat-text")!.getAttribute("aria-label")).toBe(`Message ${shown}`);
     (await import("../web/src/views/sheet.js")).closeTallSheet();
 
     (await import("../web/src/views/rivet-summary.js")).openRivetSummary();
-    expect(document.querySelector(".rivet-sum .sheet-title")!.textContent).toBe(shown);
+    expect(document.querySelector(".rivet-sum .sheet-title")!.firstChild!.textContent).toBe(shown);
+    tagged(document.querySelector(".rivet-sum .sheet-title")!, hosted);
     expect(document.querySelector(".rivet-sum")!.getAttribute("aria-label")).toBe(shown);
     expect(document.querySelector('[data-use="desks.rivet.chat"]')!.textContent).toBe(`${shown}'s chat`);
   }
@@ -101,6 +111,21 @@ describe("the agent's name", () => {
     await expectNamed("Pip");
   });
 
+  it("sets a hosted name too wide for the band smaller there and in the dock, so 24 characters fit at 320 (home.css)", async () => {
+    host("Wilhelmina Fitzgerald-Jo");
+    await start();
+    expect(document.querySelector(".home-name")!.classList.contains("is-long")).toBe(true);
+    expect(document.querySelector(".home-rivet")!.classList.contains("is-long")).toBe(true);
+    await expectNamed("Wilhelmina Fitzgerald-Jo");
+  });
+
+  it("judges a name's width by its letters, not their count: ten Ws are long, Pip is not", async () => {
+    const { nameEm } = await import("../web/src/views/home.js");
+    expect(nameEm("WWWWWWWWWW") * 26 > 130).toBe(true);
+    expect(nameEm("Pip") * 26 > 130).toBe(false);
+    expect(nameEm("Juno") * 20 > 72).toBe(false);
+  });
+
   it("is Agent for a hosted agent with no name yet", async () => {
     host(null);
     await start();
@@ -112,7 +137,9 @@ describe("the agent's name", () => {
     await start(true);
     const pane = document.querySelector("aside.side")!;
     expect(pane.getAttribute("aria-label")).toBe("Chat with Pip");
-    expect(pane.querySelector(".chat-title")!.textContent).toBe("Pip");
+    // The tag comes with the supervisor's answer, after the chat mounted.
+    expect(pane.querySelector(".chat-title")!.textContent).toBe("PipAI agent");
+    expect(pane.querySelector(".chat-title .ai-tag")!.textContent).toBe("AI agent");
     expect(pane.querySelector(".chat-text")!.getAttribute("aria-label")).toBe("Message Pip");
     expect(pane.querySelector(".chat-empty")!.textContent).toBe("Say anything to Pip.");
   });
@@ -121,6 +148,7 @@ describe("the agent's name", () => {
     await start(true);
     const pane = document.querySelector("aside.side")!;
     expect(pane.querySelector(".chat-title")!.textContent).toBe("Rivet");
+    expect(pane.querySelector(".ai-tag")).toBeNull();
     expect(pane.querySelector(".chat-empty")!.textContent).toBe("Say anything to Rivet.");
   });
 });

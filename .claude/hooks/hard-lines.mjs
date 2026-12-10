@@ -17,8 +17,61 @@ const CHAT_NAME = /^(?!\.+$)[A-Za-z0-9._-]{1,100}$/;
 // Words that only wrap the command after them, with the options of theirs that take a value.
 const WRAPPERS = new Map([
   ["sudo", /^-[ugCDhpRrtTU]$/], ["command", null], ["exec", /^-a$/], ["nohup", null], ["time", null], ["nice", /^-n$/],
-  ["env", /^-[uCS]$/], ["caffeinate", /^-[tw]$/], ["timeout", /^-[sk]$/], ["xargs", /^-[ILnPsdEaJR]$/], ["stdbuf", null],
+  // A cluster ending in a letter that takes a value takes the next word (`env -iu FOO`, `xargs -0I CMD`), as does
+  // xargs's BSD `-S replsize` and a GNU long option that needs a value, or any prefix of one (`--max-args 1`).
+  ["env", /^-[^-uCS]*[uCS]$/], ["caffeinate", /^-[tw]$/], ["timeout", /^-[sk]$/], ["stdbuf", null],
+  ["xargs", { test: (flag) => /^-[0oprtx]*[ILnPsdEaJRS]$/.test(flag) || (/^--[a-z-]+$/.test(flag) && XARGS_VALUES.some((o) => o.startsWith(flag.slice(2)))) }],
 ]);
+const XARGS_VALUES = ["arg-file", "delimiter", "max-args", "max-chars", "max-procs", "process-slot-var"];
+// env's `-S` string in `flag` (`-S`, `-S…`, in a cluster `-iS…`, `--split-string[=…]` or a prefix such as `--split`):
+// { value, used }, `used` the words it takes; else null. In a cluster a `-u` or `-C` before the S takes the rest.
+function splitString(flag, next) {
+  const long = /^--([a-z-]+)(=[\s\S]*)?$/.exec(flag);
+  if (long) return !"split-string".startsWith(long[1]) ? null : long[2] !== undefined ? { value: long[2].slice(1), used: 1 } : { value: next ?? "", used: 2 };
+  const short = /^-[^-uCS]*S([\s\S]*)$/.exec(flag);
+  return !short ? null : short[1] ? { value: short[1], used: 1 } : { value: next ?? "", used: 2 };
+}
+// env(1)'s `-S` string as the words it runs: blanks split, `'…'` and `"…"` quote (in `'…'` only `\\` and `\'`
+// escape), a backslash escapes (`\_` is a blank, `\c` ends the string), a `#` starting a word ends it, and a
+// `${VAR}` stays as written, a built word.
+function envWords(value) {
+  const out = [];
+  let word = null;
+  let quote = ""; // the quote open at p, if any
+  for (let p = 0; p < value.length; p += 1) {
+    const ch = value[p];
+    if (!quote && /\s/.test(ch)) {
+      if (word !== null) out.push(word);
+      word = null;
+    } else if (!quote && word === null && ch === "#") break;
+    else if (quote && ch === quote) quote = "";
+    else if (!quote && (ch === "'" || ch === '"')) {
+      quote = ch;
+      word ??= "";
+    } else if (ch === "\\" && p + 1 < value.length && (quote !== "'" || "\\'".includes(value[p + 1]))) {
+      const esc = value[(p += 1)];
+      if (esc === "c") {
+        if (word !== null) out.push(word);
+        return out;
+      }
+      if (esc === "_" && !quote) {
+        // Outside quotes `\_` parts two words, as a blank does (`killall\_node`); inside `"…"` it is a space.
+        if (word !== null) out.push(word);
+        word = null;
+      } else word = (word ?? "") + (esc === "_" ? " " : ({ n: "\n", t: "\t", r: "\r", f: "\f", v: "\v" })[esc] ?? esc);
+    } else word = (word ?? "") + ch;
+  }
+  if (word !== null) out.push(word);
+  return out;
+}
+// The replace string an xargs flag sets (`-I tok`, `-Itok`, BSD `-J tok`, GNU `-i[tok]` and `--replace[=tok]`, both
+// `{}` by default), after any flags that take no value (`-0I tok`); else null.
+function replaceToken(flag, next) {
+  const long = /^--([a-z-]+)(?:=([\s\S]*))?$/.exec(flag);
+  if (long) return "replace".startsWith(long[1]) ? long[2] || "{}" : null; // GNU takes a prefix (`--repl=CMD`)
+  const short = /^-[0oprtx]*([IJi])([\s\S]*)$/.exec(flag);
+  return !short ? null : short[2] || (short[1] === "i" ? "{}" : next || null);
+}
 // Shell words that start or end a compound command; the command after them still runs.
 const RESERVED = new Set(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "{", "}", "!", "function"]);
 // Words that may come before a command's own name: reserved words, and the `time` keyword with its `-p`.
@@ -47,6 +100,9 @@ let inputs = []; // parse()'s here-strings and heredoc bodies, read by mergeUnre
 let fed = []; // who reads each of `inputs`: a record, a group's range of records, or null
 let ran = false; // parse() met text that runs as code: `<(…)`, a shell's, eval's or group's script
 let bareWrapper = false; // parse() met a wrapper left with no command words (`env -S '…'`), or a heredoc opened in backticks: what it runs is not read
+let bareLeads = []; // the words of each command parse() met with no program word (`env -Q`), read by xargs-name
+let ansiRaw = []; // each `$'…'` string parse() decoded, as written, read by xargs-name
+let liveTokens = []; // the replace strings of each xargs whose command is being read, read by a finder's words
 let lookup = false; // parse() met a `command -v` or `-V`, which makes no record
 let grouped = false; // parse() met a `( … )` or `{ …; }` group at any depth: its input reaches every command in it
 let readsIn = false; // parse() met a redirect onto stdin other than a heredoc or here-string (`< f`, `<> f`, `<&3`, `0>&3`)
@@ -150,6 +206,7 @@ function parse(src, asText = false, depth = 0) {
 
   // bash cuts the string at a decoded NUL: `$'pkill\0x'` runs pkill. `\u` takes at most 4 hex digits, `\U` 8.
   function ansiC() {
+    const start = i;
     let text = "";
     while (i < src.length && src[i] !== "'") {
       if (src[i] !== "\\") {
@@ -166,6 +223,7 @@ function parse(src, asText = false, depth = 0) {
         i += 2;
       }
     }
+    ansiRaw.push(src.slice(start, i));
     i += 1;
     return text.includes("\0") ? text.slice(0, text.indexOf("\0")) : text;
   }
@@ -174,6 +232,15 @@ function parse(src, asText = false, depth = 0) {
     const assigns = [];
     const assignAt = new Set(); // where each assignment stands in `raw`
     const wrappers = [];
+    const tokens = new Set(); // xargs's replace strings: the input fills them in wherever they stand
+    let afterXargs = -1; // where the words the first xargs runs start in `raw`
+    const own = new Set(); // where a later xargs's own replace-string flag and value stand: not the input's words
+    const unread = []; // env -S strings as written, before envWords decodes them (xargs fills them in first)
+    const recordAt = found.length;
+    const bareAt = bareLeads.length;
+    const ansiAt = ansiRaw.length; // this command's own words are decoded already: only scripts read inside it follow
+    // The words before `end` as xargs-name reads them, left for an outer xargs's check when no record is made.
+    const leadOf = (end) => raw.slice(0, end).map((word, p) => ({ word, at: p, assign: assignAt.has(p), literal: RESERVED.has(word) || own.has(p) })).concat(unread.flatMap((string) => string.words.map((word) => ({ word, at: string.at, assign: true }))));
     // Only a wrapper's own words count, not an assignment (`f=$1; wc -l "$f"`): a built one may become the program.
     // A flag's value may be missing (`env -u`, `timeout`), so the scan stops at the end of `raw`.
     const builtPrefix = (end) => {
@@ -199,36 +266,101 @@ function parse(src, asText = false, depth = 0) {
           // After a wrapper, an assignment or a path the words before it may run something (`env -S '…' command -v x`).
           if (wrappers.length || assigns.length || first !== "command") bareWrapper = true;
           builtPrefix(k); // `env -S '{}' command -v node` runs the path found
-          return null;
+          // The words before it still go to xargs-name (`xargs -I Q env -Q command -v x`, input `S/usr/bin/killall
+          // node`): a command with its own replace strings makes a record with no program word, as `env -Q` does,
+          // and one read inside an outer xargs's (`sh -c 'env -Q command -v x'`) leaves them for that check. The
+          // lookup's own two words count too: xargs may fill them in first (`xargs -I v command -v killall node` with
+          // input `p` runs `command -p killall node`).
+          if (!tokens.size) {
+            bareLeads.push(leadOf(k + 2));
+            return null;
+          }
+          raw = raw.slice(0, k + 2);
+          k += 2;
+          break;
         }
         const takesValue = WRAPPERS.get(name);
         wrappers.push(name);
         k += 1;
         while (/^-/.test(raw[k] ?? "")) {
           const flag = raw[k];
-          // env's `-S '…'` (`-S…`, `--split-string[=]…`) is a command line of its own: a glob in it is glob-name's.
-          if (names && name === "env" && /^-[^-]*S|^--split-string/.test(flag)) {
-            const value = /^-[^-]*S$|^--split-string$/.test(flag) ? raw[k + 1] ?? "" : flag.replace(/^-[^-]*?S|^--split-string=?/, "");
-            // A `${…}` in it is read as in a name (literalName): `${X}` is no glob, `${X:-k?llall}` is.
-            const plain = literalName(value);
-            if (/[*?[(]/.test(plain) || /\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(plain)) split = true;
-            if (/^--split-string$/.test(flag)) k += 1;
+          if (name === "xargs") {
+            const token = replaceToken(flag, raw[k + 1]);
+            if (token && afterXargs >= 0) {
+              // Skipped only when nothing before fills it in: the first xargs may rewrite the flag itself
+              // (`xargs -I I xargs -I killall node` with input `t` runs `xargs -t killall node`).
+              // The earlier tokens are read in place, under the parse deadline (`xargs -Ib1 … -Ib60000 xargs -IZ -IZ …`).
+              const plain = (word) => {
+                if (builtName(word.replaceAll("{}", ""))) return false;
+                for (const held of tokens) {
+                  if (Date.now() > deadline) throw new TooDeep();
+                  if (word.includes(held)) return false;
+                }
+                return true;
+              };
+              if (plain(flag)) {
+                const valued = /^-[0oprtx]*[IJ]$/.test(flag);
+                if (!valued || plain(raw[k + 1] ?? "")) {
+                  own.add(k);
+                  if (valued) own.add(k + 1);
+                }
+              }
+            }
+            if (token) tokens.add(token);
+          }
+          // env's `-S '…'` is a command line of its own: its words are read in the flag's place, as env runs
+          // them, so every rule sees the program (`env -S 'killall node'`). A glob in it is glob-name's.
+          const string = name === "env" ? splitString(flag, raw[k + 1]) : null;
+          if (string) {
+            if (names) {
+              // A `${…}` in it is read as in a name (literalName): `${X}` is no glob, `${X:-k?llall}` is.
+              const plain = literalName(string.value);
+              if (/[*?[(]/.test(plain) || /\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(plain)) split = true;
+            }
+            if (Date.now() > deadline) throw new TooDeep();
+            const read = envWords(string.value);
+            const after = k + string.used;
+            unread.push({ at: k, words: raw.slice(k, after) });
+            // Each rule that read the string as unread before still does: the line stays bare.
+            bareWrapper = true;
+            spans = raw.slice(0, k).map((_, p) => spans[p] ?? null).concat(read.map(() => null), raw.slice(after).map((_, p) => spans[after + p] ?? null));
+            raw = raw.slice(0, k).concat(read, raw.slice(after));
+            continue; // the string's own flags (`env -S '-i node'`) are env's next flags
           }
           k += takesValue?.test(flag) ? 2 : 1;
           if (flag === "--") break;
         }
         if (name === "timeout") k += 1; // its duration
+        if (name === "xargs" && afterXargs < 0) afterXargs = k; // a later xargs's words may still hold the input
       } else break;
     }
     const words = raw.slice(k);
     builtPrefix(k);
-    if (!words.length && !assigns.length) {
+    // xargs fills its replace string in as written, before a shell or env's `-S` reads the words, so one a read can
+    // change (a quote, a blank, `#`, `\`, `$`, `;`) is never matched in a name read afterwards: xargs-name refuses it.
+    const oddToken = [...tokens].some((token) => /[^\w{}%@+,.:/=-]/.test(token));
+    // With no program word a replace string may still stand in a wrapper's flag (`xargs -I Q env -Q`, input
+    // `S/usr/bin/killall node`): a command with its own makes a record, and one read inside an outer xargs's
+    // (`xargs -I Q sh -c 'env -Q'`) leaves its words for that xargs's check. So does a reserved word alone, which a
+    // newline ends (`xargs -I else sh -c 'if true; then :; else` and a newline before `node; fi'`).
+    if (!words.length && !assigns.length && !oddToken && !tokens.size) {
       if (wrappers.length) bareWrapper = true;
+      if (k) bareLeads.push(leadOf(k));
       return null;
     }
     // `path`: the command name as written, before basename() (`/tmp/x/grep` is not grep).
     // `spans`: beside each word, where it stands in `src` when it is one whole quoted string (`'…'` or `"…"`), else null.
-    const record = { words: words.length ? [basename(words[0]).toLowerCase(), ...words.slice(1)] : [], assigns, wrappers, from, path: words[0] ?? "", spans: spans.slice(k) };
+    // `lead`: the words before the name as written (wrappers, their flags, assignments, env -S strings undecoded),
+    // read by xargs-name for a command read inside one (`xargs -I Q sh -c 'env -Q node'`).
+    // A reserved word is one xargs may fill in too (`xargs -I fi fi node`; `xargs -I else sh -c '… else node; fi'`):
+    // kept, and read only for a replace string, as `{` and `}` build nothing.
+    const lead = [];
+    for (let p = 0; p < k; p += 1) if (!own.has(p)) lead.push({ word: raw[p], at: p, assign: assignAt.has(p), literal: RESERVED.has(raw[p]) });
+    for (const string of unread) for (const word of string.words) lead.push({ word, at: string.at, assign: true });
+    // `owned`: the own-flag words left out of `lead`, judged here against this call's tokens only; a command read
+    // inside an outer xargs's (`xargs -I I sh -c 'xargs xargs -I killall node'`) checks them against its own.
+    const owned = [...own].map((p) => raw[p]);
+    const record = { words: words.length ? [basename(words[0]).toLowerCase(), ...words.slice(1)] : [], assigns, wrappers, from, path: words[0] ?? "", spans: spans.slice(k), lead, owned };
     found.push(record);
     const [head, ...args] = record.words;
     // find's (gfind's, bfs's) `-exec`, `-execdir`, `-ok` and `-okdir`, and fd's `-x`/`--exec` and `-X`/`--exec-batch`,
@@ -239,6 +371,29 @@ function parse(src, asText = false, depth = 0) {
     // reading too much only adds a record. Each finder is one more level of nesting, and the deadline holds, so
     // nested finders (`find -exec find -exec …`) refuse past MAX_DEPTH rather than run out of stack.
     const fd = head === "fd" || head === "fdfind";
+    // This xargs's replace strings stay live while its finder, a finder's action and a shell's script are read.
+    const liveAt = liveTokens.length;
+    if (tokens.size) liveTokens.push(tokens);
+    // xargs fills a live replace string in before a finder reads its words, so a word holding one that may come out
+    // starting with `-` (`-Q`, `-exeQ`, `Q`; not `./Q`) may be an action word (`-exec`), as may a word the shell
+    // builds (`-$x`, which may come out `-Q`). For find it starts one at the next word, as find's never carry their
+    // program; every such word does, inside an action too, since a guess may be another test's operand (`-name Q`
+    // reads too much: a record more). fd's carry it (`Q` made `-xkillall`, `--exec` made `--exec=killall`): the input
+    // may pick the program, xargs-name, an action word holding one included.
+    const mayAct = (word) => {
+      if (builtName(word.replaceAll("{}", ""))) return true;
+      let held = false;
+      let dash = word.startsWith("-");
+      for (const live of liveTokens) {
+        for (const token of live) {
+          if (Date.now() > deadline) throw new TooDeep();
+          if (word.includes(token)) held = true;
+          if (word.startsWith(token)) dash = true;
+          if (held && dash) return true;
+        }
+      }
+      return false;
+    };
     if (fd || head === "find" || head === "gfind" || head === "bfs") {
       if ((depth += 1) > MAX_DEPTH) throw new TooDeep();
       record.actions = [];
@@ -250,7 +405,11 @@ function parse(src, asText = false, depth = 0) {
         // guess refuses too much, never too little.
         const long = fd ? /^--exec(?:-batch)?(?:=|$)/.exec(words[j]) : null;
         const cluster = fd && !long ? /^-([A-Za-z0-9]*?)[xX]/.exec(words[j]) : null;
-        const at = fd ? long ?? (cluster && !/[tdeE]/.test(cluster[1]) ? cluster : null) : /^-(?:exec|execdir|ok|okdir)$/.exec(words[j]);
+        let at = fd ? long ?? (cluster && !/[tdeE]/.test(cluster[1]) ? cluster : null) : /^-(?:exec|execdir|ok|okdir)$/.exec(words[j]);
+        if (liveTokens.length && (fd || !at) && mayAct(words[j])) {
+          if (fd) record.xargsName = true;
+          else at = [words[j]];
+        }
         if (!at) continue;
         let end = j + 1;
         while (end < words.length && words[end] !== ";" && !(!fd && words[end] === "+" && words[end - 1] === "{}")) end += 1;
@@ -274,6 +433,64 @@ function parse(src, asText = false, depth = 0) {
     const shell = SHELLS.has(head) ? shellOptions(head, args) : null;
     if (shell && !shell.noexec && shell.command >= 0 && args[shell.command] !== undefined) nested(args[shell.command]);
     if (head === "eval") nested(args.join(" "));
+    liveTokens.length = liveAt;
+    // An xargs replace string in the program's name, after every wrapper (`xargs -I CMD env CMD node`, `Xllall`), or in
+    // a word before that name from the first xargs on (a wrapper's flag, `env -Q node` made `env -S…`; an env -S
+    // string as written, `'\_Q node'`), here or in a command read inside (a shell's script, a finder's action), lets
+    // the input pick the program; so does a name or one of those words the shell builds (`"$1"`, `$p`, `-"$x"`), which
+    // may come out as the string: xargs-name. As an argument (`xargs -I F wc -l F`) it passes.
+    if (tokens.size) {
+      // Words × tokens may be long (`xargs -Ia1 -Ia2 … env env …`, or one 300,000-letter word against 60,000
+      // tokens): the parse deadline holds for each token.
+      const holds = (word) => {
+        for (const token of tokens) {
+          if (Date.now() > deadline) throw new TooDeep();
+          if (word.includes(token)) return true;
+        }
+        return false;
+      };
+      // A bare `{}` builds nothing (an inner `xargs -I {}`); `${…}`, `{a,b}` and the rest still read as built.
+      const built = (word) => builtName(word.replaceAll("{}", ""));
+      // A `literal` word (a reserved word, a later xargs's own flag) is read only for a replace string.
+      const picks = (entry) => holds(entry.word) || (!entry.assign && !entry.literal && built(entry.word));
+      if (oddToken) record.xargsName = true;
+      for (let r = recordAt; !record.xargsName && r < found.length; r += 1) {
+        const { path, lead: before, owned } = found[r];
+        const words = r > recordAt ? before : before.filter((entry) => entry.at >= afterXargs);
+        if (holds(path) || built(path) || words.some(picks) || (r > recordAt && (owned ?? []).some(holds))) record.xargsName = true;
+      }
+      for (let b = bareAt; !record.xargsName && b < bareLeads.length; b += 1) if (bareLeads[b].some(picks)) record.xargsName = true;
+      // A shell run by xargs decodes its `$'…'` after xargs fills the token in, so a token written inside one
+      // (`xargs -I 51 sh -c "$'\x51'illall node"` runs `killall node`) is gone from the words read above.
+      // A `$'` in a single-quoted span is no ANSI-C quote (`sh -c "grep -c '^$' F"`); one in double quotes still reads
+      // as one, so a shell another layer down is covered.
+      const ansiIn = (text) => {
+        const out = [];
+        let dq = false;
+        for (let j = 0; j < text.length; j += 1) {
+          const c = text[j];
+          if (c === "\\") j += 1;
+          else if (c === '"') dq = !dq;
+          else if (c === "'" && !dq) {
+            const end = text.indexOf("'", j + 1);
+            if (end < 0) break;
+            j = end;
+          } else if (c === "$" && text[j + 1] === "'") {
+            const quoted = /\$'((?:[^'\\]|\\[\s\S])*)'?/y;
+            quoted.lastIndex = j;
+            out.push(quoted.exec(text)[1]);
+            j = quoted.lastIndex - 1;
+          }
+        }
+        return out;
+      };
+      for (let p = Math.max(afterXargs, 0); !record.xargsName && p < raw.length; p += 1) {
+        if (ansiIn(String(raw[p])).some(holds)) record.xargsName = true;
+      }
+      // One a shell read inside writes with escapes the outer word never shows as `$'` (`sh -c "sh -c \\\$\\'\\\\x51…"`)
+      // is checked as the inner read met it.
+      for (let a = ansiAt; !record.xargsName && a < ansiRaw.length; a += 1) if (holds(ansiRaw[a])) record.xargsName = true;
+    }
     return record;
   }
 
@@ -1172,6 +1389,9 @@ function read(command) {
     fed = [];
     ran = false;
     bareWrapper = false;
+    bareLeads = [];
+    ansiRaw = [];
+    liveTokens = [];
     lookup = false;
     grouped = false;
     readsIn = false;

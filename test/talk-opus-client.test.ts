@@ -7,10 +7,12 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { TALK_PATH, TALK_USE, type Talk, type TalkCard, type TalkLine } from "../src/shared/talk.js";
+import type { writesHeld as WritesHeld } from "../web/src/held-writes.js";
 import type { mount as Mount } from "../web/src/talk/opus/index.js";
 
 // A fresh module each test: what the build holds past a mount (failed sends, answers it could not store) starts empty.
 let mount: typeof Mount;
+let writesHeld: typeof WritesHeld;
 
 interface Call {
   method: string;
@@ -100,6 +102,7 @@ function deferred<T>() {
 beforeEach(async () => {
   vi.resetModules();
   ({ mount } = await import("../web/src/talk/opus/index.js"));
+  ({ writesHeld } = await import("../web/src/held-writes.js"));
   calls = [];
   sources = [];
   ears = [];
@@ -303,6 +306,31 @@ test("a card tap still goes when the phone will not store it", async () => {
   find(TALK_USE.cardAsk)!.click();
   await vi.waitFor(() => expect(posted(TALK_PATH.answer(talk.id))).toHaveLength(1));
   expect(posted(TALK_PATH.answer(talk.id))[0]!.body).toMatchObject({ card: card.id, answer: "ask" });
+  store.mockRestore();
+});
+
+test("the page's reload for a new build waits while a card tap the phone will not store is not yet taken", async () => {
+  const talk = talks[0]!;
+  const card: TalkCard = { id: "card-held-tap", title: "Tidy the banner", points: [], state: "offered" };
+  const store = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+    throw new DOMException("full", "QuotaExceededError");
+  });
+  let answers = 0;
+  route = (call) => {
+    if (call.path !== TALK_PATH.answer(talk.id)) return null;
+    answers += 1;
+    return answers === 1 ? json(503, { error: "offline" }) : json(201, { card: { ...card, state: "asked" }, ask: "a-1" });
+  };
+  start();
+  await type("what first?");
+  await vi.waitFor(() => expect(sources.length).toBe(1));
+  streamOf(talk).tell("card", card);
+  await vi.waitFor(() => expect(find(TALK_USE.cardAsk)).not.toBeNull());
+  find(TALK_USE.cardAsk)!.click();
+  await vi.waitFor(() => expect(posted(TALK_PATH.answer(talk.id))).toHaveLength(1));
+  expect(writesHeld()).toBe(true);
+  await vi.waitFor(() => expect(posted(TALK_PATH.answer(talk.id))).toHaveLength(2), { timeout: 3_000 });
+  await vi.waitFor(() => expect(writesHeld()).toBe(false));
   store.mockRestore();
 });
 

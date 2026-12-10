@@ -2,7 +2,7 @@ import "./progress.css";
 import "./floor.css";
 
 import { when } from "../../../src/shared/when.js";
-import { agentName, needsPlan, planNames } from "../cloud-agent.js";
+import { agentName, needsPlan, paintAiTag, planNames } from "../cloud-agent.js";
 import { h, ICONS, keepFocus, svg } from "../dom.js";
 import { opsData, watchOps } from "../ops-data.js";
 import { rivet, setMood, type Mood } from "../rivet/rivet.js";
@@ -95,13 +95,27 @@ const readMood = (): Mood => (boardRead() === "loaded" ? "happy" : "thinking");
 
 /** The band's middle: Rivet's face and name. */
 export function title(): HTMLElement {
-  face ??= h("h1", { class: "home-title" }, rivet(readMood(), { size: 34, className: "home-title-face" }), h("span", {}, agentName()));
+  face ??= h(
+    "h1",
+    { class: "home-title" },
+    rivet(readMood(), { size: 34, className: "home-title-face" }),
+    h("span", { class: "home-names" }, h("span", { class: "home-name" }, agentName())),
+  );
   const look = face.querySelector<HTMLElement>(".home-title-face")!;
   if (!look.classList.contains(`is-${readMood()}`)) setMood(look, readMood());
-  const name = face.lastElementChild!;
+  const names = face.querySelector<HTMLElement>(".home-names")!;
+  const name = names.firstElementChild as HTMLElement;
   if (name.textContent !== agentName()) name.textContent = agentName();
+  // A hosted agent's name runs to 24 characters: one wider than the band leaves at 26px is set smaller and may take two
+  // lines (home.css), judged by its letters' widths, not their count (ten Ws are wider than "Wilhelmina").
+  name.classList.toggle("is-long", nameEm(agentName()) * 26 > 130);
+  paintAiTag(names);
   return face;
 }
+
+/** A name's width in em at the band's weight, near enough to choose its size: wide letters, capitals, narrow ones. */
+export const nameEm = (name: string): number =>
+  [...name].reduce((em, c) => em + (/[MWmw@]/.test(c) ? 0.95 : /[ijlI'.,|!]/.test(c) ? 0.3 : c === " " ? 0.28 : /[A-Z]/.test(c) ? 0.72 : 0.6), 0);
 
 /** The band's one line under the title, only while something is for you; it opens and closes rather than jumping. */
 export function line(): HTMLElement {
@@ -248,12 +262,13 @@ export function dock(): HTMLElement[] {
     h(
       "button",
       {
-        class: "home-rivet",
+        // A long hosted name drops the face and keeps clear of the unread dot (home.css), so none of it is covered.
+        class: `home-rivet${nameEm(agentName()) * 20 > 72 ? " is-long" : ""}`,
         attrs: { type: "button", "data-key": "rivet", "data-use": "floor.dock.rivet", "aria-label": unread ? `${agentName()}, ${unread} unread` : agentName() },
         on: { click: () => goSheet("chat") },
       },
       rivet(readMood(), { size: 30, className: "home-rivet-face" }),
-      h("span", {}, agentName()),
+      h("span", { class: "home-rivet-name" }, agentName()),
       unread ? h("span", { class: "home-dot", attrs: { "aria-hidden": "true" } }) : null,
     ),
   ];
