@@ -306,6 +306,8 @@ export interface Job extends JobSpec {
   redStreak: number;
   /** When the red streak's first run began, while it is red: a Dismiss holds until a new streak starts. */
   redSince?: string;
+  /** Its name, words, check or a run of its red streak names money, as the card's quiet rule reads it: its plain line says so. */
+  money?: true;
   /** Someone is on it, by its Ops record: its red files no card and leaves the indicators calm. */
   owned: boolean;
 }

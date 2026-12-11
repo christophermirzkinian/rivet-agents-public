@@ -34,12 +34,49 @@ const STOPS = new Set([",", ".", ";", "!", "?"]);
  * to 10:00"). Only right before it: "pushed to main by 9:42am" and "moved to review by 9:42am" are a step's report.
  */
 const SLIP_TO = new Set(["move", "moved", "moves", "moving", "push", "pushed", "pushing", "slip", "slips", "slipped", "slipping", "delayed", "postponed", "rescheduled", "bumped"]);
-/** Before "eta" in the time's own words, a slip cue: "new ETA 9:30", "revised ETA Wed 9am"; before "due", not "updated". */
-const NEW = new Set(["new", "revised", "updated"]);
+/**
+ * Before "eta" or "due", a slip cue when it names the time ("Revised ETA: Wed 9am", "CI slow — updated ETA 10:30", "My
+ * revised ETA Wed 9am"). Right after a subject the past participle is the subject's verb and reports a step ("a1 PR
+ * updated ETA Sat 21:42", "a1 PR revised due Sat 21:42"); "new" is a slip cue anywhere ("a1 new ETA 9:30").
+ */
+const REVISED = new Set(["revised", "updated"]);
+/** Before revised/updated, words that make it name the time, never a subject's verb: "my revised ETA", "the updated due". */
+const DETERMINERS = new Set(["my", "our", "your", "their", "his", "her", "its", "the", "a", "an", "this", "new", "final", "latest"]);
+/** Marks that close a subject, looked past to the word they close: "a1 (#88) updated", "`a1` updated", "**a1** revised". */
+// The two angle quotes go by code so the export's owner-quote scan does not read them as quoted words.
+const CLOSERS = new Set([")", "]", "}", ">", "」", "』", "`", '"', "'", "“", "”", "‘", "’", "*", "_", ...String.fromCharCode(0xab, 0xbb)]);
+/** A bracket's opener: a bracket opened earlier on the line closes a subject whatever it holds ("a1 PR (green!) updated"). */
+const OPENERS: Readonly<Record<string, string>> = { ")": "(", "]": "[", "}": "{", ">": "<", "」": "「", "』": "『" };
+/** Marks that join two verbs as "and" does: "a1 merged & updated ETA", "merged/updated". */
+const JOINERS = new Set(["&", "+", "/"]);
 /** The slip verbs whose "until" or "till" gives a new time: "delayed until 10:30" ("keep pushing until 10:30" does not). */
-const SLIP_UNTIL = new Set(["delayed", "postponed", "rescheduled", "slipped", "pushed"]);
+const SLIP_UNTIL = new Set(["delayed", "postponed", "rescheduled", "slipped", "pushed", "moved", "bumped"]);
 /** Before "now", where a slip is said: the line's start, a stop, "is" or "eta" ("CI down; now by 10", "ETA is now 9"). */
 const NOW_AFTER = new Set(["is", "eta", ",", ".", ";", ":", "!", "?", "-", "(", ")"]);
+/**
+ * True when the word at `k` follows a subject: a word or number other than a determiner stands right before it, or
+ * before the marks that close it ("a1 PR updated", "a1 (#88) updated", "`a1` updated"), a bracket opened earlier on
+ * the line closes right before it ("a1 PR (green!) updated"), or a joiner after a word does ("merged & updated"). The
+ * line's start, an opening or stop mark, a bullet or list number, an emoji or a possessive ("CI slow; revised", "*
+ * Revised", "+ Revised", "1) Revised", "— updated", "(updated", "a1's revised") is none.
+ */
+function afterSubject(tokens: readonly string[], k: number): boolean {
+  let j = k - 1;
+  while (j >= 0 && CLOSERS.has(tokens[j]!)) {
+    const opener = OPENERS[tokens[j]!];
+    if (opener !== undefined) return j > 0 && tokens.lastIndexOf(opener, j - 1) >= 0;
+    j -= 1;
+  }
+  const word = tokens[j];
+  if (word === undefined) return false;
+  if (JOINERS.has(word)) return j > 0;
+  // A combining mark is read by the character it marks: "José" typed decomposed is a word, "⚠️" is not.
+  let base = j;
+  while (base > 0 && /^\p{M}/u.test(tokens[base]!)) base -= 1;
+  if (!/^[\p{L}\p{N}]/u.test(tokens[base]!) || DETERMINERS.has(word)) return false;
+  // A possessive or "here's" names the time: "a1's revised ETA".
+  return !(word === "s" && j === k - 1 && (tokens[j - 1] === "'" || tokens[j - 1] === "’"));
+}
 /** True when the word before `k` (past "back" or "out") is a slip verb: "pushed back to". */
 const slipVerbBefore = (tokens: readonly string[], k: number): boolean =>
   SLIP_TO.has((tokens[k - 1] === "back" || tokens[k - 1] === "out" ? tokens[k - 2] : tokens[k - 1]) ?? "");
@@ -80,8 +117,9 @@ export interface Promised {
 /**
  * True when the time's own words give it as a slip: in `tokens[start..i)`, the day words, fillers and promise words
  * that lead to the time at `i`, a promise or day word right after a "now" that starts its clause or follows "is" or
- * "eta" ("a1 merged to main now by 11:30 tonight" is a step's report), "eta" right after new/revised/updated, "due"
- * right after new/revised, or "until"/"till" right after a past slip verb ("delayed until", "pushed back until").
+ * "eta" ("a1 merged to main now by 11:30 tonight" is a step's report), "eta" or "due" right after "new", or after
+ * revised/updated that follows no subject, or "until"/"till" right after a past slip verb ("delayed until", "pushed
+ * back until"; "keep pushing back until" is no slip).
  */
 function slipAt(tokens: readonly string[], start: number, i: number): boolean {
   for (let k = start; k < i; k += 1) {
@@ -89,9 +127,8 @@ function slipAt(tokens: readonly string[], start: number, i: number): boolean {
     if (!CUES.has(token) && dayOf(token) === null) continue;
     const prev = tokens[k - 1];
     if (prev === "now" && (tokens[k - 2] === undefined || NOW_AFTER.has(tokens[k - 2]!))) return true;
-    if (token === "eta" && NEW.has(prev ?? "")) return true;
-    if (token === "due" && (prev === "new" || prev === "revised")) return true;
-    const verb = prev === "back" || prev === "out" ? SLIP_TO.has(tokens[k - 2] ?? "") : SLIP_UNTIL.has(prev ?? "");
+    if ((token === "eta" || token === "due") && (prev === "new" || (REVISED.has(prev ?? "") && !afterSubject(tokens, k - 1)))) return true;
+    const verb = SLIP_UNTIL.has((prev === "back" || prev === "out" ? tokens[k - 2] : prev) ?? "");
     if ((token === "until" || token === "till") && verb) return true;
   }
   return false;
@@ -199,11 +236,15 @@ export function promisedTimes(text: string, now: Date): Promised[] {
         }
         // A slip verb's "to" is one too, with only day words, "at" or "around" before the time: "moved to Wed at
         // 9am", "slipping to 9:42am", "pushed back to 10:00"; "pushed to the 9:42am build" is a step's report. Not
-        // before the dot form, a version as often ("node bumped to 20.10 tonight"): a day word alone reads that.
+        // before the dot form, a version as often ("node bumped to 20.10 tonight"): a day word alone reads that, and a
+        // named weekday reads it with no slip ("a1 moved to Wed 9.30").
         const plain = !tokens[i]!.includes(".") || half !== null;
-        if (token === "to" && plain && slipVerbBefore(tokens, j) && tokens.slice(j + 1, i).every((one) => dayOf(one) !== null || NEAR.has(one) || one === "at")) {
-          cue = true;
-          slipTo = true;
+        const between = tokens.slice(j + 1, i);
+        if (token === "to" && slipVerbBefore(tokens, j) && between.every((one) => dayOf(one) !== null || NEAR.has(one) || one === "at")) {
+          if (plain) {
+            cue = true;
+            slipTo = true;
+          } else if (between.some((one) => dayOf(one)?.kind === "weekday")) cue = true;
         }
         if (!FILLERS.has(token)) break;
         start = j;

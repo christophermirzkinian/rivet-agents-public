@@ -240,6 +240,7 @@ function openNow(): void {
 export function dock(): HTMLElement[] {
   const n = askingCards().length;
   const unread = app.chatUnread;
+  const stale = app.chatUnreadStale;
   // No count before the board has loaded: a 0 would say nothing waits.
   const read = boardRead() === "loaded";
   const buttons = [
@@ -264,12 +265,15 @@ export function dock(): HTMLElement[] {
       {
         // A long hosted name drops the face and keeps clear of the unread dot (home.css), so none of it is covered.
         class: `home-rivet${nameEm(agentName()) * 20 > 72 ? " is-long" : ""}`,
-        attrs: { type: "button", "data-key": "rivet", "data-use": "floor.dock.rivet", "aria-label": unread ? `${agentName()}, ${unread} unread` : agentName() },
+        // A failed read of the conversations keeps the last count: the dot greys and the label says it is not refreshed.
+        attrs: { type: "button", "data-key": "rivet", "data-use": "floor.dock.rivet", "aria-label": `${unread ? `${agentName()}, ${unread} unread` : agentName()}${stale ? ", unread not refreshed" : ""}` },
         on: { click: () => goSheet("chat") },
       },
       rivet(readMood(), { size: 30, className: "home-rivet-face" }),
       h("span", { class: "home-rivet-name" }, agentName()),
-      unread ? h("span", { class: "home-dot", attrs: { "aria-hidden": "true" } }) : null,
+      // Over a failed read the dot is a ring, red with unread last read and grey at nought, never the plain dot: no dot
+      // would read as nothing unread, current.
+      unread || stale ? h("span", { class: `home-dot${stale ? " is-stale" : ""}${stale && !unread ? " is-none" : ""}`, attrs: { "aria-hidden": "true" } }) : null,
     ),
   ];
   // A swipe up off either brings its sheet up under the finger.

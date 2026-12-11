@@ -66,7 +66,7 @@ describe("Chat's due line", () => {
   });
 
   it("marks the title typed only when it is your typed ask's words, or your conversation's title", () => {
-    // The app's list serves every ask a short title: until Haiku names it, the fallback of its words.
+    // The app's list serves every ask a short title: until the titler names it, the fallback of its words.
     expect(dueTyped(ask("a-1", "Ask Rivet to check", { wordsTyped: true, short: fallbackTitle("Ask Rivet to check") }))).toBe(true);
     expect(dueTyped(ask("a-1", "Ask Rivet to check", { wordsTyped: true }))).toBe(true);
     expect(dueTyped(ask("a-1", "Ask Rivet to check", { short: fallbackTitle("Ask Rivet to check") }))).toBe(false);

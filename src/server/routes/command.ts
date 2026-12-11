@@ -46,6 +46,7 @@ import {
   type FixCreate,
   type SavedLine,
 } from "../../shared/command.js";
+import { macReason } from "../../shared/machine-text.js";
 import { APP_NAME } from "../../shared/names.js";
 import { KNOWN_REPOS, REPO_RE } from "../../shared/repos.js";
 import type { SearchItem } from "../../shared/search.js";
@@ -1032,7 +1033,8 @@ export function register(router: Router): void {
 
   /** Where a card-born merge got to, as Rivet's line beside your answer in the card's conversation; once per step. */
   function cardLine(reply: Reply, entry: AuditEntry): void {
-    const reason = entry.detail?.reason;
+    // The Mac's reason only when it is a sentence: one carrying a raw error is left out.
+    const reason = macReason(entry.detail?.reason, "") || undefined;
     let text: string | undefined;
     if (entry.status === "refused" || entry.status === "failed") text = reason ? `Not merged: ${reason}` : "Not merged.";
     else if (entry.status === "merged") text = reason ?? "Merged.";

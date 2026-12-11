@@ -214,6 +214,8 @@ test("every reader enters through the gate, and only lib.mjs reaches the CLI", (
 
 test("install-readers.sh --dry-run prints each job and changes nothing", async () => {
   const world = makeHome();
+  // node by a link of its own: the install's launchd_path drops a Homebrew keg folder, which is where execPath points.
+  fs.symlinkSync(process.execPath, path.join(world.bin, "node"));
   const before = fs.readdirSync(world.home).sort();
   const child = spawn("/bin/bash", [path.join(ROOT, "scripts", "install-readers.sh"), "--dry-run"], {
     env: { HOME: world.home, PATH: `${world.bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` },

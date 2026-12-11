@@ -9,6 +9,7 @@ import {
   chatImages,
   imageFields,
   MAX_CHAT_TEXT,
+  MAX_QUOTE_TEXT,
   quoteText,
   type ChatCancelled,
   type ChatQuote,
@@ -25,7 +26,7 @@ import {
   TEAM_ROOM_ID,
   UPDATES_ID,
 } from "../../../src/shared/conversations.js";
-import { chatName, hisOwnWords, rivetWords } from "../../../src/shared/names.js";
+import { chatName, hisCutWords, hisWords, rivetWords } from "../../../src/shared/names.js";
 import { rivet, type Mood } from "../rivet/rivet.js";
 
 /** Rivet's face beside what he says: a tick when it is done, dots while on it, ? when he asks, a cross when broken. */
@@ -95,7 +96,7 @@ import { flash } from "./toast.js";
 import { stopText, thingFacts } from "./thing.js";
 import { useTap, watchDepth } from "../usage.js";
 import { fellAsleep, onCap, onWake } from "../rivet-sleep.js";
-import { TYPED, typedEnd } from "../rivet-words.js";
+import { TYPED, typedEnd, typedLine } from "../rivet-words.js";
 import { holdsWrites } from "../held-writes.js";
 
 // The Chat tab: one conversation with Rivet, like messaging one
@@ -873,15 +874,32 @@ export function receiveShare(share: Shared): void {
 }
 
 function quoteParts(quote: ChatQuote): HTMLElement[] {
-  const typed = quote.from === "owner" && hisOwnWords(quote);
+  // quoteText cuts a long line to MAX_QUOTE_TEXT, ending in `…`; a cut inside a tag leaves none of his words.
+  const cut = quote.text.endsWith("…") && Array.from(quote.text).length === MAX_QUOTE_TEXT;
+  const { attrs, children } = typedLine(quote.text, quote.from === "owner" ? hisCutWords(quote, cut) : null);
   return [
     h(
       "span",
       { class: "chat-quote-who" },
       quote.from === "owner" ? "You" : agentName(),
     ),
-    h("span", { class: "chat-quote-text", attrs: typed ? { [TYPED]: "" } : {} }, quote.text),
+    h("span", { class: "chat-quote-text", attrs }, ...children),
   ];
+}
+
+/** A Stop it line's start (thing.ts stopText); its conversation's title follows. */
+const STOP_LINE = /^Stop [A-Za-z0-9._-]+: /;
+
+/**
+ * The end of his line `message` that is his own words (hisWords), and on a Stop it line the title of its conversation,
+ * `source`, when that title is his own (labelTyped).
+ */
+function hisEnd(message: Pick<ChatMessage, "text" | "typed" | "card">, source: LabelSource | null | undefined): string | null {
+  const his = hisWords(message);
+  if (his !== null || message.card) return his;
+  const title = labelTyped(source);
+  const stop = STOP_LINE.exec(message.text);
+  return title && stop && message.text.slice(stop[0].length) === title ? title : null;
 }
 
 /** A message the server has not stored yet (no `seq`) is the newest of its millisecond. */
@@ -1975,9 +1993,20 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     const thing = !ownsNoCard(id) && summary?.updates !== true;
     const facts = thing ? thingFacts([...messages.values()].filter((one) => threadOf(one) === id), allCards(), summary) : null;
     const title = (summary?.title ?? chatLabels.get(id)?.title)?.trim() || "Conversation";
+    const titleTyped = labelTyped(summary?.title?.trim() ? summary : chatLabels.get(id)) === title;
+    const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+    // His line's end that is his own words: the whole line marks the title, a part of it only that part (typedLine).
+    const his = !theirs && !message.posted && !answer ? hisEnd(message, labelSourceOf([message])) : null;
+    const shown = flat(words);
+    const mark = his ? typedLine(shown, flat(his)) : null;
+    const whole = mark !== null && mark.attrs[TYPED] !== undefined;
     openMore({
-      line: answer ? answerNodes(answeredTitle(message), message.text) : words.replace(/\s+/g, " ").trim() || (theirs ? agentName() : "Your line"),
-      typed: !theirs && !message.posted && hisOwnWords(message) && words.trim() !== "",
+      line: answer
+        ? answerNodes(answeredTitle(message), message.text)
+        : mark && !whole && mark.children.length > 1
+          ? mark.children
+          : shown || (theirs ? agentName() : "Your line"),
+      typed: whole && shown !== "",
       listen: theirs && !message.team && !message.posted && message.text.trim() ? rivetWords(message.text) : null,
       copy: words.trim() || null,
       // Share sends text: a line that is only photos or a video has none to send, and a card is no answer.
@@ -1986,7 +2015,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
           ? () => openShare(message.text, () => (liveRefusal ? liveRefusal(message) : SHARE_CHECKING))
           : null,
       card: card ? () => showCard(card.id) : null,
-      stop: facts ? () => confirmStop(id, facts.chat, title) : null,
+      stop: facts ? () => confirmStop(id, facts.chat, title, titleTyped) : null,
     });
   }
 
@@ -2268,12 +2297,13 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
               },
               text,
             )
-          : // His own line stays as he typed it (rivet-words.ts); a tap's line or a card answer carries agent-written words.
-            h(
-              "p",
-              { class: "chat-body", attrs: mine && hisOwnWords(message) ? { [TYPED]: "" } : {} },
-              ...(mine && message.card ? answerNodes(answeredTitle(message), message.text) : linkify(text)),
-            )
+          : // His own words stay as he typed them (rivet-words.ts); a tap's line, a card answer and a tag the app filled in
+            // before his words carry agent-written words (hisEnd).
+            mine && message.card
+            ? h("p", { class: "chat-body" }, ...answerNodes(answeredTitle(message), message.text))
+            : ((line) => h("p", { class: "chat-body", attrs: line.attrs }, ...line.children))(
+                typedLine(text, mine ? hisEnd(message, labelSourceOf([message])) : null, linkify),
+              )
         : null,
       openCard ? h("div", { class: "chat-foot" }, h("div", { class: "chat-foot-tools" }, openCard)) : null,
       kept ? h("p", { class: "chat-mark" }, svg(BOOKMARKED, "chat-mark-icon"), "Saved") : null,
@@ -2318,12 +2348,16 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
   }
 
   /** Stop it asks first, then tells Rivet in thing `id`'s conversation; there is no stop of a chat but his. */
-  function confirmStop(id: string, chat: string | null, title: string): void {
+  function confirmStop(id: string, chat: string | null, title: string, titleTyped: boolean): void {
     const words = stopText(chat, title);
     openSheet(
       chat ? `Ask ${agentName()} to stop ${chatName(chat)}?` : `Ask ${agentName()} to stop this?`,
       {
-        mount: (body) => body.replaceChildren(h("p", { class: "sheet-hint" }, `Sends “${words}” to ${agentName()} in this line's conversation. He stops the chat and says so.`)),
+        // A title he gave the conversation, or his own first line, shows in the hint as he typed it.
+        mount: (body) =>
+          body.replaceChildren(
+            h("p", { class: "sheet-hint" }, "Sends “", ...typedEnd(words, titleTyped ? title : null), `” to ${agentName()} in this line's conversation. He stops the chat and says so.`),
+          ),
         unmount: () => {},
       },
       "Cancel",
@@ -2635,6 +2669,18 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
       );
   }
 
+  /** A failed read of the conversations: the badge keeps its last count, and the dock says it is the last read (the 60 s refresher tries again). */
+  function listFailed(): false {
+    // The due clock reads its own asks each minute too, so a server that is down greys it as well, never a clock left
+    // looking current.
+    due.refresh();
+    if (!app.chatUnreadStale) {
+      app.chatUnreadStale = true;
+      changed();
+    }
+    return false;
+  }
+
   /** The Chat tab's badge: 1 while Rivet has replied in Chat, plus each thing with a reply not read. */
   function noteUnread(): void {
     if (!list) return;
@@ -2772,19 +2818,23 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     return cmd.getConversations().then(
       (response) => {
         if (!alive || ticket !== listTicket) return false;
-        if (!response || !Array.isArray(response.conversations)) return false;
+        if (!response || !Array.isArray(response.conversations)) return listFailed();
         for (const row of response.conversations)
           heardProject(row.id, row.appOnly, stamp);
         if (home === null) home = listTop(response.conversations);
         list = response;
         due.refresh();
+        if (app.chatUnreadStale) {
+          app.chatUnreadStale = false;
+          changed();
+        }
         noteUnread();
         render(false);
         return true;
       },
       (error: unknown) => {
         if (!alive || ticket !== listTicket || authFail(error)) return false;
-        return false;
+        return listFailed();
       },
     );
   }

@@ -246,6 +246,23 @@ CREATE TABLE IF NOT EXISTS box_pins (
 );
 `;
 
+/**
+ * Every read of the answers on a request goes through an index, never a scan of them all: the keys a card's answer is
+ * read by (REPLY_PR, REPLY_ASK, REPLY_CHAT, word for word), the newest first, the acted-on work queue, and the waits'
+ * answers (a wait card's id, matched by LIKE, so NOCASE, or a merge-ready card's kind). Made after migrate(), as some
+ * name columns an older database gains there.
+ */
+const REPLY_INDEXES = `
+CREATE INDEX IF NOT EXISTS replies_pr ON replies (json_extract(item, '$.pr'));
+CREATE INDEX IF NOT EXISTS replies_ask ON replies (json_extract(item, '$.askId'));
+CREATE INDEX IF NOT EXISTS replies_chat ON replies (LOWER(json_extract(item, '$.chat')));
+CREATE INDEX IF NOT EXISTS replies_at ON replies (at);
+CREATE INDEX IF NOT EXISTS replies_handled ON replies (handled, at);
+CREATE INDEX IF NOT EXISTS replies_unacted ON replies (at) WHERE (delivered_at IS NOT NULL OR handled = 1) AND acted_at IS NULL;
+CREATE INDEX IF NOT EXISTS replies_item_nocase ON replies (item_id COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS replies_kind ON replies (json_extract(item, '$.kind'));
+`;
+
 /** More than the board and today's Done hold; the oldest drop first. */
 export const MAX_MINIMISED = 200;
 
@@ -359,6 +376,12 @@ function toReopen(row: Row): Reopen {
 // expression past SQLite's depth limit. A reply naming no repo is NO_REPO's, bound after each JSON parameter.
 const LINK_REPO = "LOWER(COALESCE(json_extract(item, '$.repo'), ?)) = json_extract(link.value, '$.repo')";
 const FOR_PRS = `EXISTS (SELECT 1 FROM json_each(?) AS link WHERE json_extract(item, '$.pr') = json_extract(link.value, '$.number') AND ${LINK_REPO})`;
+// The indexed keys (replies_pr, replies_ask, replies_chat): the SQL must name them exactly as the indexes do, or SQLite
+// scans every answer again. A read first takes the rows a key gives, then checks the full match on those alone.
+const REPLY_PR = "json_extract(item, '$.pr')";
+const REPLY_ASK = "json_extract(item, '$.askId')";
+const REPLY_CHAT = "LOWER(json_extract(item, '$.chat'))";
+const PR_ROWS = `SELECT rowid FROM replies WHERE ${REPLY_PR} IN (SELECT json_extract(value, '$.number') FROM json_each(?))`;
 
 /** The PRs for FOR_PRS, deduped, repos lower-cased. */
 function prsParam(prs: readonly { repo: string; number: number }[]): string {
@@ -404,6 +427,7 @@ export class Store {
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA);
     this.migrate();
+    this.db.exec(REPLY_INDEXES);
   }
 
   /** Columns added after the first deploy (v1) to a table that already exists. */
@@ -1207,8 +1231,9 @@ export class Store {
    */
   repliesForPrs(prs: readonly { repo: string; number: number }[], limit: number): Reply[] {
     if (!prs.length) return [];
+    const param = prsParam(prs);
     return (
-      this.db.prepare(`SELECT * FROM replies WHERE ${FOR_PRS} ORDER BY at DESC, rowid DESC LIMIT ?`).all(prsParam(prs), NO_REPO, limit) as Row[]
+      this.db.prepare(`SELECT * FROM replies WHERE rowid IN (${PR_ROWS}) AND ${FOR_PRS} ORDER BY at DESC, rowid DESC LIMIT ?`).all(param, param, NO_REPO, limit) as Row[]
     ).map(toReply);
   }
 
@@ -1224,15 +1249,22 @@ export class Store {
     if (!links.ids.length && !asks.length && !links.prs.length && !links.chats.length) return [];
     const ids = [...new Set(links.ids)];
     const chats = [...new Map(links.chats.map((chat) => [`${chat.repo.toLowerCase()}#${chat.chat.toLowerCase()}`, { repo: chat.repo.toLowerCase(), chat: chat.chat.toLowerCase() }])).values()];
+    const [idsParam, asksParam, prs, chatsParam] = [JSON.stringify(ids), JSON.stringify(asks), prsParam(links.prs), JSON.stringify(chats)];
+    // Each key's own index gives the rows it could match; only those are checked against the full match below.
     return (
       this.db
         .prepare(
-          `SELECT * FROM replies WHERE item_id IN (SELECT value FROM json_each(?))
-           OR json_extract(item, '$.askId') IN (SELECT value FROM json_each(?)) OR ${FOR_PRS}
-           OR EXISTS (SELECT 1 FROM json_each(?) AS link WHERE LOWER(json_extract(item, '$.chat')) = json_extract(link.value, '$.chat') AND ${LINK_REPO})
+          `SELECT * FROM replies WHERE rowid IN (
+             SELECT rowid FROM replies WHERE item_id IN (SELECT value FROM json_each(?))
+             UNION ALL SELECT rowid FROM replies WHERE ${REPLY_ASK} IN (SELECT value FROM json_each(?))
+             UNION ALL ${PR_ROWS}
+             UNION ALL SELECT rowid FROM replies WHERE ${REPLY_CHAT} IN (SELECT json_extract(value, '$.chat') FROM json_each(?))
+           ) AND (item_id IN (SELECT value FROM json_each(?))
+           OR ${REPLY_ASK} IN (SELECT value FROM json_each(?)) OR ${FOR_PRS}
+           OR EXISTS (SELECT 1 FROM json_each(?) AS link WHERE ${REPLY_CHAT} = json_extract(link.value, '$.chat') AND ${LINK_REPO}))
            ORDER BY at DESC, rowid DESC LIMIT ?`,
         )
-        .all(JSON.stringify(ids), JSON.stringify(asks), prsParam(links.prs), NO_REPO, JSON.stringify(chats), NO_REPO, limit) as Row[]
+        .all(idsParam, asksParam, prs, chatsParam, idsParam, asksParam, prs, NO_REPO, chatsParam, NO_REPO, limit) as Row[]
     ).map(toReply);
   }
 
@@ -1309,8 +1341,10 @@ export class Store {
   /** The cards among `ids` whose answer was handled (delivered to its chat, or marked Handled) at or before `before`, each as `<id>\n<rev>`. */
   handledCards(ids: readonly string[], before: string): Set<string> {
     if (!ids.length) return new Set();
+    // `+handled`: the cards' own answers come by replies_item; SQLite, which keeps no statistics here, would otherwise
+    // walk every handled answer by a handled index.
     const rows = this.db
-      .prepare(`SELECT DISTINCT item_id, rev FROM replies WHERE handled = 1 AND handled_at IS NOT NULL AND handled_at <= ? AND item_id IN (${ids.map(() => "?").join(", ")})`)
+      .prepare(`SELECT DISTINCT item_id, rev FROM replies WHERE +handled = 1 AND handled_at IS NOT NULL AND handled_at <= ? AND item_id IN (${ids.map(() => "?").join(", ")})`)
       .all(before, ...ids) as Row[];
     return new Set(rows.map((row) => `${row.item_id as string}\n${row.rev as string}`));
   }
@@ -1334,7 +1368,8 @@ export class Store {
         .map(toReply);
     }
     if (options.items) {
-      const handled = options.handled === undefined ? "" : `AND handled = ${options.handled ? 1 : 0}`;
+      // `+handled`, as in handledCards: by the cards' ids, never a walk of every handled answer.
+      const handled = options.handled === undefined ? "" : `AND +handled = ${options.handled ? 1 : 0}`;
       return (
         this.db
           .prepare(`SELECT * FROM replies WHERE item_id IN (SELECT value FROM json_each(?)) ${handled} ORDER BY at DESC, rowid DESC LIMIT ?`)

@@ -311,6 +311,7 @@ const CONTROLS: UsageId[] = [
     ["chat.due.open", "Open what's due from Chat's due line", { added: "2026-11-19" }],
     ["chat.due.row", "Go to an ask from what's due", { added: "2026-11-19" }],
     ["chat.due.tab", "Chat's Asks sheet: the Done or Up next tab", { family: true, added: "2026-11-20" }],
+    ["chat.due.retry", "Chat's Asks sheet: Try again when what is due could not be read", { added: "2026-12-11" }],
     ["chat.options", "Chat options", { added: "2026-11-19" }],
     ["chat.text-size.s", "Chat text size: Small", { added: "2026-11-19" }],
     ["chat.text-size.m", "Chat text size: Medium", { added: "2026-11-19" }],
@@ -517,6 +518,7 @@ const CONTROLS: UsageId[] = [
     ["coming.sheet.pr", "A Coming item's PR link", { removed: "2026-11-22" }],
     ["coming.sheet.chat", "Open a Coming item's chat", { removed: "2026-11-22" }],
     ["plan.coming.open", "Open a Coming row's chat or PR", { added: "2026-11-22" }],
+    ["asks.retry", "Try again when Your asks could not be read", { added: "2026-12-11" }],
   ]),
   ...group("control", "Scheduled", [
     ["scheduled.pause", "Pause a schedule"],
@@ -561,6 +563,7 @@ const CONTROLS: UsageId[] = [
     ["backlog.more", "A backlog: N more", { added: "2026-11-02" }],
     ["backlog.close", "Close a backlog", { added: "2026-11-02" }],
     ["backlog.all", "A backlog: all on GitHub", { added: "2026-11-02" }],
+    ["backlog.retry", "A backlog: Try again when it could not be read", { added: "2026-12-11" }],
     ["backlog.issue", "Open an issue from a backlog", { added: "2026-11-03" }],
     ["backlog.issue.back", "An issue: back to its backlog", { added: "2026-11-03" }],
     ["backlog.issue.start", "An issue: Start work", { added: "2026-11-03" }],

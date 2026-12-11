@@ -2,6 +2,7 @@ import "./scheduled.css";
 
 import { FINAL_STATUSES, type AuditEntry } from "../../../src/shared/command.js";
 import { jobScheduleKey, type Job, type JobRun, type JobsResponse } from "../../../src/shared/jobs.js";
+import { ownerRunLine } from "../../../src/shared/machine-text.js";
 import { RIVET_NAME } from "../../../src/shared/names.js";
 import { opsStatusKey } from "../../../src/shared/ops-status-key.js";
 import { when } from "../../../src/shared/when.js";
@@ -209,6 +210,8 @@ function jobEl(job: Job, now: number): HTMLElement {
   const runTone = paused || removing ? "idle" : last ? RUN_TONE[last.result] : "idle";
   const tone = runTone !== "bad" || !item ? runTone : gone ? "idle" : mine ? "warn" : "bad";
   const busy = pending.get(job.id)?.tone === "wait";
+  // The run's line, never a raw error (ownerRunLine); the fix chat gets it whole.
+  const lastLine = last?.line && last.result !== "green" ? ownerRunLine(last, job.money === true) : "";
   const status = pending.get(job.id) ?? (removing ? { text: "Deleting: waiting for the Mac to remove its automation.", tone: "wait" } : job.note ? { text: job.note, tone: "bad" } : undefined);
   const cadence = `${job.whenText} · ${job.kind === "task" ? "a chat" : "on the Mac"} · ${job.cards === "every" ? "card every run" : "card only if red"}`;
   return h(
@@ -218,7 +221,7 @@ function jobEl(job: Job, now: number): HTMLElement {
     h("p", { class: "job-words" }, `“${job.words}”`),
     h("p", { class: "job-when" }, cadence),
     h("p", { class: `job-last t-${tone}` }, `Last: ${lastText(last, now)}${job.redStreak > 1 ? ` (${job.redStreak} in a row)` : ""}${item && mine ? " · an agent is on it" : gone ? " · dismissed" : ""}`),
-    last?.line && last.result !== "green" ? h("p", { class: "job-line" }, last.line) : null,
+    lastLine ? h("p", { class: "job-line" }, lastLine) : null,
     h("p", { class: "job-next" }, paused ? "Next: paused" : job.nextRun ? `Next: ${when(job.nextRun, now)}` : "Next: none"),
     status ? h("p", { class: `job-status ${status.tone}`, attrs: { role: "status" } }, status.text) : null,
     h(

@@ -172,7 +172,11 @@ export async function probeUp(d, app) {
     return { state: "red", line: `${app} is down: ${url} answered ${res.status}.` };
   } catch (err) {
     const timedOut = /** @type {Error} */ (err)?.name === "TimeoutError";
-    return { state: "red", line: clip(`${app} is down: ${url} ${timedOut ? `did not answer in ${UP_TIMEOUT_MS / 1000} s` : `could not be reached (${/** @type {Error} */ (err)?.message ?? "error"})`}.`) };
+    // The error goes in the run's log, for the fix chat: the owner's line is a sentence.
+    if (timedOut) return { state: "red", line: `${app} is down: ${url} did not answer in ${UP_TIMEOUT_MS / 1000} s.` };
+    // fetch's own message is only "fetch failed": its cause (ECONNREFUSED, ENOTFOUND, a certificate) is what a fix chat needs.
+    const cause = /** @type {any} */ (err)?.cause;
+    return { state: "red", line: `${app} is down: ${url} could not be reached.`, log: [clip([/** @type {Error} */ (err)?.message ?? "error", cause?.code ?? cause?.message].filter(Boolean).join(": "))] };
   }
 }
 
@@ -215,7 +219,7 @@ export async function runCheck(d, id, check, budgetMs) {
     if (ran.code === 0) return { state: "green", line: `Passed in ${minutes} min.`, log };
     if (ran.timedOut) return { state: "red", line: `Did not finish in ${minutes} min, so it was stopped.`, log, ran: true };
     const last = [...shown].reverse().find((line) => line.trim() !== "");
-    return { state: "red", line: last ? clip(`Failed: ${last.trim()}`) : `Failed with exit ${ran.code}.`, log, ran: true };
+    return { state: "red", line: last ? clip(`Failed: ${last.trim()}`) : `Failed with exit code ${ran.code}.`, log, ran: true };
   } finally {
     release(lock);
   }
@@ -306,7 +310,8 @@ async function checkAndReport(d, id, run, check, budgetMs, manual) {
   try {
     outcome = await runCheck(d, id, check, budgetMs);
   } catch (err) {
-    outcome = { state: /** @type {const} */ ("red"), line: clip(`The check could not run: ${/** @type {Error} */ (err)?.message ?? "error"}`) };
+    // The error goes in the run's log, for the fix chat: the owner's line is a sentence.
+    outcome = { state: /** @type {const} */ ("red"), line: "The check could not run.", log: [clip(/** @type {Error} */ (err)?.message ?? "error")] };
   } finally {
     held.run = null;
   }

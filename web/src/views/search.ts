@@ -8,6 +8,7 @@ import { ticketOf } from "../../../src/shared/ticket.js";
 import type { Worker } from "../../../src/shared/workers.js";
 import * as api from "../api.js";
 import { button, h } from "../dom.js";
+import { failedWords } from "./reading.js";
 import { opsData, refreshOps } from "../ops-data.js";
 import { app, changed, go, navStamp } from "../state.js";
 import { TYPED, typedEnd } from "../rivet-words.js";
@@ -19,7 +20,7 @@ import { showCard, showList } from "./feed.js";
 import { focusSection } from "./ops.js";
 import { closeSheet } from "./sheet.js";
 import { openWorkerSheet } from "./worker-sheet.js";
-import { onSessionReset } from "../session.js";
+import { onSessionReset, sameSession } from "../session.js";
 import { registerSearchSource, searchSources } from "./search-sources.js";
 import { RIVET_NAME, chatName } from "../../../src/shared/names.js";
 
@@ -31,9 +32,49 @@ export { registerSearchSource, searchSources, type SearchSource } from "./search
 const DEBOUNCE_MS = 180;
 const HISTORY_FAILED = "Couldn't search history.";
 let workers: Worker[] = [];
+/** Whether the workers have been read: "failed" while none has and the last read failed. */
+let workersRead: "no" | "yes" | "failed" = "no";
 onSessionReset(() => {
   workers = [];
+  workersRead = "no";
 });
+
+function readWorkers(): Promise<void> {
+  // A read out at a sign-out lands in no later session.
+  const current = sameSession();
+  return api.getWorkers().then(
+    (response) => {
+      if (!current()) return;
+      workers = response.workers;
+      workersRead = "yes";
+    },
+    () => {
+      // Over a list read before, its hits stay; with none, the status line says the workers are missing.
+      if (current() && workersRead !== "yes") workersRead = "failed";
+    },
+  );
+}
+
+/** The sources a failed read left with nothing read, so none of their hits can show: named in the status line. */
+export function unreadSources(): string[] {
+  const names: string[] = [];
+  if (workersRead === "failed") names.push("workers");
+  if (!opsData.ops && opsData.error) names.push("Ops");
+  if (!opsData.timeline && opsData.timelineError) names.push("the timeline");
+  return names;
+}
+
+/** "Couldn't load workers and Ops." for the sources `unreadSources` names; "" for none. */
+export function unreadWords(names: readonly string[]): string {
+  if (!names.length) return "";
+  const list = names.length === 1 ? names[0]! : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!}`;
+  return failedWords(list);
+}
+
+/** Reads again each source left unread: Ops (with its timeline), and the workers, or the workers whatever when `workersToo`. */
+function readSources(workersToo = false): Promise<unknown> {
+  return Promise.all([!opsData.at || (!opsData.ops && opsData.error) || (!opsData.timeline && opsData.timelineError) ? refreshOps() : null, workersToo || workersRead !== "yes" ? readWorkers() : null]);
+}
 
 /** The title a chat set on its ticket, so search finds the chat by it. */
 const ticketTitleOf = (chat: string, repo: string | undefined) => ticketOf(opsData.tickets ?? [], { repo: repo ?? NO_REPO, chat })?.title ?? "";
@@ -208,13 +249,19 @@ export function mount(el: HTMLElement): void {
   // A history search that failed says so, with Try again, never a false "No matches."
   // Pressed, it hides while the search runs, so the field keeps the focus (and Enter); typing hides it too, and its
   // pending search is dropped for the press's own, so only one goes out.
+  // A source left unread is read again first, so the search it runs can hold its hits.
   const retry = button(
     "Try again",
     () => {
       if (timer !== null) window.clearTimeout(timer);
       timer = null;
       input.focus();
-      void run();
+      if (!unreadSources().length) return void run();
+      retry.hidden = true;
+      const mine = generation;
+      void readSources().then(() => {
+        if (mine === generation && input.isConnected) void run();
+      });
     },
     "ghost srch-retry",
     false,
@@ -224,10 +271,12 @@ export function mount(el: HTMLElement): void {
   el.replaceChildren(h("div", { class: "srch" }, input, status, retry, list));
 
   const show = (results: SearchItem[], query: string, pending: boolean, failed = false) => {
-    retry.hidden = !failed;
+    // A source whose read failed with nothing read is named, with Try again, so its missing hits are never "No matches."
+    const missing = query.trim().length < MIN_QUERY ? "" : unreadWords(unreadSources());
+    retry.hidden = !failed && !missing;
     if (failed) {
       const found = results.length ? `${results.length} ${results.length === 1 ? "match" : "matches"}. ` : "";
-      status.textContent = `${found}${HISTORY_FAILED}`;
+      status.textContent = `${found}${HISTORY_FAILED}${missing ? ` ${missing}` : ""}`;
     }
     list.replaceChildren(
       ...results.map((item) =>
@@ -245,13 +294,14 @@ export function mount(el: HTMLElement): void {
       ),
     );
     if (failed) return;
-    status.textContent = query.trim().length < MIN_QUERY
+    const found = query.trim().length < MIN_QUERY
       ? `Type ${MIN_QUERY} or more letters.`
       : results.length
         ? `${results.length} ${results.length === 1 ? "match" : "matches"}${pending ? ", searching history…" : ""}`
         : pending
           ? "Searching…"
           : "No matches.";
+    status.textContent = missing ? `${found.endsWith(".") || found.endsWith("…") ? found : `${found}.`} ${missing}` : found;
   };
 
   const run = async () => {
@@ -287,16 +337,21 @@ export function mount(el: HTMLElement): void {
     useTap("search.enter");
     first.click();
   });
-  if (!opsData.at) void refreshOps();
   // The sheet focuses its Close button; search wants the field.
   queueMicrotask(() => input.focus());
 
-  api.getWorkers().then(
-    (response) => {
-      workers = response.workers;
-    },
-    () => {},
-  );
+  // Ops is read once, or again when its last read failed with nothing read; the workers each time. A search typed
+  // while they were out runs again once they land, when one was unread (never read, or failed) before or still is
+  // after, so the status line and the hits follow what was read.
+  const unreadBefore = workersRead !== "yes" || !opsData.at || unreadSources().length > 0;
+  void readSources(true).then(() => {
+    if (!input.isConnected || input.value.trim().length < MIN_QUERY) return;
+    if (!unreadBefore && !unreadSources().length) return;
+    // The typed search's own wait is dropped for this run, so one search goes out.
+    if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+    void run();
+  });
 }
 
 export function unmount(): void {

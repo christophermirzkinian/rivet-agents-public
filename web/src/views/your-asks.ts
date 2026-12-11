@@ -13,8 +13,10 @@ import { agentName } from "../cloud-agent.js";
 import { localDay } from "../day.js";
 import { button, h } from "../dom.js";
 import { freshPrs, opsData, watchOps } from "../ops-data.js";
+import { onSessionReset } from "../session.js";
 import { app, crewLapsed, sameSession, subscribe } from "../state.js";
 import { showCard, showSegment } from "./feed.js";
+import { failedWords, STALE_WORDS } from "./reading.js";
 import { fixedToday, foldRow, ownRows, type PlanRow, type PlanState } from "./ops-plan.js";
 import { dismissable, dismissItem, offersDismiss } from "./ops-status.js";
 import { openChatSheet } from "./worker-sheet.js";
@@ -259,6 +261,19 @@ let asks: Ask[] | null = null;
 let loadedAt = 0;
 /** Reads started: only the latest one's answer is kept, as an older one can land after it. */
 let loads = 0;
+/** The latest read failed: with no asks yet the list says so with Try again; over asks, the shared stale line. */
+let failed = false;
+/** A read is out, so Try again shows pressed. */
+let loading = false;
+// A read out at a sign-out never lands (its finally skips a stale session): the next session starts with no asks, read
+// at once, unfailed and unpressed, so nothing from the last one shows as its own.
+onSessionReset(() => {
+  asks = null;
+  loadedAt = 0;
+  loads += 1;
+  failed = false;
+  loading = false;
+});
 let ownOpen = false;
 /** The rows Rivet's own held at the last render that open it: counted, or waiting on you. */
 let ownCounted = new Set<string>();
@@ -392,11 +407,15 @@ function render(): void {
   const held = rows.own.flatMap((row) => (row.tone === "needs" ? [`${row.id} needs`] : row.counted ? [`${row.id} counted`] : []));
   if (held.some((id) => !ownCounted.has(id))) ownOpen = true;
   ownCounted = new Set(held);
+  const unread = failedNote();
   host.replaceChildren(
     h(
       "section",
       { class: "your-asks", attrs: { "data-section": "asks", "aria-label": "Your asks" } },
-      h("h2", { class: "asks-head" }, `In hand · ${rows.open.length}`),
+      staleNote(),
+      // Unread, the head gives no count (a 0 would say nothing is in hand).
+      h("h2", { class: "asks-head" }, unread ? "In hand" : `In hand · ${rows.open.length}`),
+      ...(unread ?? []),
       rows.open.length ? h("ul", { class: "asks-rows" }, ...rows.open.map(rowEl)) : asks ? h("p", { class: "asks-empty" }, "Nothing in hand. Ask in Chat and it shows here.") : null,
       rows.still.length ? named(foldRow(`Not moving · ${rows.still.length}`, stillOpen, () => (stillOpen = !stillOpen), render), "still", rows.still) : null,
       stillOpen && rows.still.length ? h("ul", { class: "asks-rows" }, ...rows.still.map(rowEl)) : null,
@@ -412,17 +431,41 @@ async function load(): Promise<void> {
   const current = sameSession();
   const mine = ++loads;
   loadedAt = Date.now();
+  loading = true;
   try {
     const read = await getAsks();
     if (!current() || mine !== loads) return;
+    // An answer with no asks list is a failed read, never an empty one.
+    if (!Array.isArray(read?.asks)) throw new Error("no asks list");
     asks = read.asks;
+    failed = false;
   } catch {
-    // The last list stays; the next poll or pull to refresh tries again.
-    return;
+    // The last list stays under the stale line, or with none yet the list says it couldn't load; the next poll, pull
+    // to refresh or Try again reads it again.
+    if (!current() || mine !== loads) return;
+    failed = true;
+  } finally {
+    if (current() && mine === loads) loading = false;
   }
   render();
   for (const fn of readers) fn();
 }
+
+/** Try again on a failed first read: reads now, rather than at the next poll. */
+function retry(): void {
+  if (loading) return;
+  void load();
+  render();
+}
+
+/** With no asks read and the read failed: the words and Try again in place of the list. */
+function failedNote(): HTMLElement[] | null {
+  if (asks || !failed) return null;
+  return [h("p", { class: "asks-empty", attrs: { role: "status" } }, failedWords("your asks")), button("Try again", retry, "primary asks-retry", loading, "asks.retry")];
+}
+
+/** Over asks read before, a failed refresh's shared stale line. */
+const staleNote = (): HTMLElement | null => (asks && failed ? h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS) : null);
 
 export function mount(el: HTMLElement): void {
   unmount();

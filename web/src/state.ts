@@ -109,6 +109,8 @@ export const app = {
   chatFocus: null as string | null,
   /** Conversations with anything unread: the Chat tab's badge. */
   chatUnread: 0,
+  /** The latest read of the conversations failed: the badge is the last count read, and the dock says so. */
+  chatUnreadStale: false,
   notice: null as string | null,
   device: null as { code: string; expiresAt: string } | null,
   /** Bumped only when a refresh read something the Feed shows that differs from the last read. */
@@ -367,6 +369,7 @@ export function resetSession(): void {
   app.morePage = null;
   app.chatFocus = null;
   app.chatUnread = 0;
+  app.chatUnreadStale = false;
   app.notice = null;
   app.device = null;
   app.dataRev = 0;
@@ -557,6 +560,7 @@ export async function refresh(): Promise<boolean> {
     const crewBack = workers ? crewLoaded(workers) : false;
     if (links) app.cardThreads = new Map(links.cards.map((link) => [link.card, link]));
     if (typeof conversations?.unread === "number") app.chatUnread = conversations.unread;
+    app.chatUnreadStale = typeof conversations?.unread !== "number";
     if (summary) app.summary = summary;
     if (typeof chats?.line.line === "string") {
       // A count with no time left on it is one the server no longer keeps.

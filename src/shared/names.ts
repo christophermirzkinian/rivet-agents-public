@@ -124,12 +124,48 @@ const SERVER_LINES =
   /^(?:[^\n]* \(ask a-\d+, from Talk\)(?:\n|$)|Start work on [\w.-]+\/[\w.-]+ #\d+ \(ask a-\d+\)\. Brief a chat to take it\. https:\/\/github\.com\/\S+$)/;
 
 /**
- * His own words, left as he typed them (web/src/rivet-words.ts): typed in a box, or any line of his but a tap's, a card
- * answer or one the server wrote.
+ * The tags the app fills in before his words, one or more (each Discuss this adds one): Discuss this's and a worker
+ * sheet's `About “<title>” (<kind>, <refs>): ` (web/src/views/discuss.ts), Rivet's own sheet's `About PR #<n>: `, and Ask
+ * Rivet's `About <repo> #<n>: “<issue title>” — ` (web/src/views/backlog-issue.ts; before 11 Dec its title was unquoted).
+ * The titles in them are agents' or authors' words.
+ */
+const APP_TAGS = /^(?:About “[^“”\n]*” \([^()\n]*\):(?: |$)|About PR #\d+:(?: |$)|About [\w.-]+\/[\w.-]+ #\d+: (?:“[^“”\n]*” —(?: |$)|[^\n]*? — ))+/;
+
+/**
+ * One tag the app fills in (APP_TAGS) cut short at its `…`, as a quote cuts a long line (quoteText): nothing after it.
+ * An Ask Rivet title from before 11 Dec is unquoted, so it is cut short anywhere before its ` — `.
+ */
+const CUT_TAG =
+  /^About (?:“[^“”\n]*(?:”(?: (?:\([^()\n]*(?:\):?)?)?)?)?|PR #\d*:?|[\w.-]+\/[\w.-]+ #\d*(?::(?: (?:“[^“”\n]*(?:”(?: —?)?)?|[^“\n](?:(?! — )[^\n])*)?)?)?)…$/;
+
+/**
+ * The end of a line of his that is his own words, left as he typed them (web/src/rivet-words.ts): what follows the tags
+ * the app filled in (APP_TAGS), or the whole line with none; null for a tap's line, a card answer or one the server
+ * wrote, unless typed in a box.
+ */
+export function hisWords(message: { text: string; typed?: true; card?: unknown }): string | null {
+  const text = message.text.trimStart();
+  if (message.typed !== true && (message.card || TAP_WORDS.test(text) || SERVER_LINES.test(text))) return null;
+  const tags = APP_TAGS.exec(text);
+  return tags ? text.slice(tags[0].length) : message.text;
+}
+
+/**
+ * hisWords of a line a quote cut short (`cut`, quoteText): none when the cut fell inside a tag the app filled in, the
+ * whole line's first (an Ask Rivet title with its own ` — `, cut inside its quotes) or one after the whole tags.
+ */
+export function hisCutWords(message: { text: string; typed?: true; card?: unknown }, cut: boolean): string | null {
+  const his = hisWords(message);
+  return cut && his !== null && (CUT_TAG.test(message.text.trimStart()) || CUT_TAG.test(his)) ? null : his;
+}
+
+/**
+ * A line the server keeps as his, whole (a conversation's title, an ask's words, a search hit): no tap's, card answer's
+ * or server's line (hisWords). Those carry one mark for the whole text, so a line with app tags before his words keeps
+ * the tags too; renaming them would rename his words with them.
  */
 export function hisOwnWords(message: { text: string; typed?: true; card?: unknown }): boolean {
-  const text = message.text.trimStart();
-  return message.typed === true || (!message.card && !TAP_WORDS.test(text) && !SERVER_LINES.test(text));
+  return hisWords(message) !== null;
 }
 
 /** What a stored-text search looks for: the words you typed, and with Rivet as the old name stored text may still say. */

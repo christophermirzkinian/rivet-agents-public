@@ -209,6 +209,11 @@ button.ask-row {
   font-size: var(--fs-body);
 }
 
+/* Try again under "Couldn't load your asks." */
+.asks-retry {
+  margin: 0 2px 8px;
+}
+
 /* The band line can hold more than one pill (home.ts lineParts): an offline strip and a runner box stack over the one thing. */
 .home-line-fold {
   flex-direction: column;

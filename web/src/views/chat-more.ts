@@ -18,7 +18,7 @@ const CARD =
 export interface MoreFor {
   /** The line, the sheet's top line: as nodes for a card answer of his, his words in it as he typed them (answerNodes). */
   line: string | Child[];
-  /** The line is his own words (hisOwnWords): the sheet's top line shows them as he typed them. */
+  /** The whole line is his own words (hisWords): the sheet's top line shows them as he typed them. */
   typed?: boolean;
   /** Rivet's words to read aloud; null on his own line or one with no words. */
   listen: string | null;

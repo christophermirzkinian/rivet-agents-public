@@ -448,6 +448,12 @@ describe("reply in chat", () => {
 
   it("his own lines and quotes of them keep the old name as he typed it; a tap's line and Rivet's words read Rivet", async () => {
     const { showRivetWords } = await import("../web/src/rivet-words.js");
+    // Quotes cut to MAX_QUOTE_TEXT (quoteText) inside a tag, inside a second tag, and in a line of his with no tag.
+    const longTitle = "Rivet monitor drops long replies when the bridge reconnects after a sleep and the Rivet queue is full of old lines";
+    const cutTag = quoteText({ text: `About Rivet/rivet #42: “${longTitle}” — fine` });
+    const cutSecondTag = quoteText({ text: `About “A” (card, PR #31): About “${longTitle}” (card, PR #30): fine` });
+    const cutOwn = quoteText({ text: `About PR #14 — ${longTitle}, and Rivet's last fix did not help` });
+    for (const text of [cutTag, cutSecondTag, cutOwn]) expect(Array.from(text)).toHaveLength(MAX_QUOTE_TEXT);
     history.push(
       { id: "c3", from: "owner", text: "Clean up Rivet's mind", at: "2030-01-01T00:00:03.000Z", status: "replied", typed: true },
       { id: "c5", from: "owner", text: "RIVET first?", at: "2030-01-01T00:00:03.500Z", status: "replied", typed: true },
@@ -460,6 +466,12 @@ describe("reply in chat", () => {
       // The quote carries the quoted line's stored marks: his typed line that reads like a tap, and a card answer.
       { id: "h10", from: "rivet", text: "Waiting.", at: "2030-01-01T00:00:09.000Z", replyTo: "gone-1", quote: { from: "owner", text: "Approved, but Rivet must wait", typed: true } },
       { id: "h11", from: "rivet", text: "Asked.", at: "2030-01-01T00:00:10.000Z", replyTo: "gone-2", quote: { from: "owner", text: "Ask Rivet", card: "card-x" } },
+      // A quote of a tagged line: only his words after the tag keep the old name; a quote cut inside the tag has none.
+      { id: "h12", from: "rivet", text: "Looking.", at: "2030-01-01T00:00:11.000Z", replyTo: "gone-3", quote: { from: "owner", text: "About “Rivet login” (card): Rivet should keep this", typed: true } },
+      { id: "h13", from: "rivet", text: "Looking.", at: "2030-01-01T00:00:12.000Z", replyTo: "gone-4", quote: { from: "owner", text: cutTag, typed: true } },
+      // Cut inside the second of two tags; and a long line of his that only starts like a tag stays his.
+      { id: "h14", from: "rivet", text: "Looking.", at: "2030-01-01T00:00:13.000Z", replyTo: "gone-5", quote: { from: "owner", text: cutSecondTag, typed: true } },
+      { id: "h15", from: "rivet", text: "Looking.", at: "2030-01-01T00:00:14.000Z", replyTo: "gone-6", quote: { from: "owner", text: cutOwn, typed: true } },
     );
     const stop = showRivetWords(root);
     try {
@@ -474,6 +486,10 @@ describe("reply in chat", () => {
       expect(bubble("h9").querySelector(".chat-quote-text")!.textContent).toBe("Is Rivet Ops up?");
       expect(bubble("h10").querySelector(".chat-quote-text")!.textContent).toBe("Approved, but Rivet must wait");
       expect(bubble("h11").querySelector(".chat-quote-text")!.textContent).toBe("Ask Rivet");
+      expect(bubble("h12").querySelector(".chat-quote-text")!.textContent).toBe("About “Rivet login” (card): Rivet should keep this");
+      expect(bubble("h13").querySelector(".chat-quote-text")!.textContent).toBe(cutTag.replaceAll("Rivet", "Rivet"));
+      expect(bubble("h14").querySelector(".chat-quote-text")!.textContent).toBe(cutSecondTag.replaceAll("Rivet", "Rivet"));
+      expect(bubble("h15").querySelector(".chat-quote-text")!.textContent).toBe(cutOwn);
     } finally {
       stop();
     }

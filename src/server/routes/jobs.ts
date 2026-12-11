@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 
 import type { AuditEntry } from "../../shared/command.js";
+import { macReason } from "../../shared/machine-text.js";
 import {
   AWAITING_NOTE,
   confirmLine,
@@ -320,12 +321,13 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
       // A late answer to an older action (a retried ack) never undoes a newer one; a make that failed under a pause
       // still marks it not set, so its Resume makes it again.
       const newest = job.lastAction === entry.id;
-      const why = (fallback: string) => (entry.detail?.reason ?? fallback).replace(/\.$/, "");
+      // The Mac's reason only when it is a sentence; one built from a raw error (an errno, a stack) says the fallback.
+      const why = (fallback: string) => macReason(entry.detail?.reason, fallback).replace(/\.$/, "");
       if (action.op === "create" && failed && (newest || job.state === "paused")) jobs.notSet(action.id, `${NOT_SET}: ${why("the Mac could not make its automation")}. Resume to try again, or Delete.`);
       else if (action.op === "remove" && entry.status === "succeeded") jobs.remove(action.id);
-      else if (action.op === "remove" && failed && newest) jobs.unremove(action.id, `Delete did not go through: ${(entry.detail?.reason ?? "the Mac could not remove its automation").replace(/\.$/, "")}. Try again.`);
+      else if (action.op === "remove" && failed && newest) jobs.unremove(action.id, `Delete did not go through: ${why("the Mac could not remove its automation")}. Try again.`);
       else if (action.op === "resume" && failed && newest) jobs.setState(action.id, "paused", now(), `Resume did not go through: ${why("the Mac could not switch it on")}.`);
-      else if (action.op === "run" && failed) jobs.runNotStarted(action.id, entry.id, (entry.detail?.reason ?? "the Mac could not run it").replace(/\.$/, ""), now());
+      else if (action.op === "run" && failed) jobs.runNotStarted(action.id, entry.id, why("the Mac could not run it"), now());
       else if (action.op === "create" && entry.status === "succeeded") {
         const next = nextRunTime(job.spec.when, now());
         publish({

@@ -19,6 +19,21 @@ export function typedEnd(text: string, his: string | null | undefined): Child[] 
   return [text.slice(0, text.length - his.length), h("span", { attrs: { [TYPED]: "" } }, his)];
 }
 
+/**
+ * The mark and words of an element showing his line `text`, whose end `his` is his own words (hisWords): the whole
+ * element marked when it is all his, else that end alone, the tag the app filled in before it read as the page.
+ * `words` draws a part (linkify, say).
+ */
+export function typedLine(
+  text: string,
+  his: string | null | undefined,
+  words: (part: string) => Child[] = (part) => [part],
+): { attrs: Record<string, string>; children: Child[] } {
+  if (his && his === text) return { attrs: { [TYPED]: "" }, children: words(text) };
+  if (!his || !text.endsWith(his)) return { attrs: {}, children: words(text) };
+  return { attrs: {}, children: [...words(text.slice(0, text.length - his.length)), h("span", { attrs: { [TYPED]: "" } }, ...words(his))] };
+}
+
 function readAs(node: Text): string {
   return node.parentElement?.closest(LEFT_ALONE) ? node.data : rivetWords(node.data);
 }

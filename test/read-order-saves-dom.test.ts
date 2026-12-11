@@ -33,6 +33,15 @@ afterEach(() => {
 
 
 describe("header search", () => {
+  // The workers, Ops and the timeline stay out: their failed reads are named in the status line (search-unread-dom).
+  beforeEach(async () => {
+    const api = await import("../web/src/api.js");
+    const out = () => new Promise<never>(() => {});
+    vi.spyOn(api, "getWorkers").mockImplementation(out);
+    vi.spyOn(api, "getOps").mockImplementation(out);
+    vi.spyOn(api, "getTimeline").mockImplementation(out);
+  });
+
   it("a history search that fails says so with Try again, never \"No matches.\"", async () => {
     vi.useFakeTimers();
     cleanup.push(() => vi.useRealTimers());

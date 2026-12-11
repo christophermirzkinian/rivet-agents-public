@@ -76,6 +76,8 @@ export const scheduleSchema = z
      * when the bridge first saw it so. Gone from its first run, which a run stopped by a signal counts as too.
      */
     loaded: iso.optional(),
+    /** With `loaded`: when its first run is due, one interval or the next calendar time after it (RunAtLoad false). */
+    firstDue: iso.optional(),
     toggle: z.union([z.object({ can: z.literal(true) }).strict(), z.object({ can: z.literal(false), why: line(200) }).strict()]),
   })
   .strict()

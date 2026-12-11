@@ -63,7 +63,7 @@ export const CANNOT = Object.freeze({
  * @typedef {"mac" | "github"} Source
  * @typedef {{ id: string, source: Source, name: string, what: string, when: string, group: Group, on: boolean,
  *   lastRun: LastRun | null, runs?: RecentRun[], nextRun: string | null, toggle: Toggle, work?: Work,
- *   loaded?: string }} Schedule
+ *   loaded?: string, firstDue?: string }} Schedule
  * @typedef {{ up: string, seen: string, at?: string, slot?: string }} Work a reader job's passes and last real work (readerWork)
  * @typedef {{ source: Source, ok: boolean, at: string | null, error?: string }} SourceState
  * @typedef {import("../config.mjs").Exec} Exec
@@ -233,6 +233,17 @@ function loadedSince(history, label, state, now, bootAt) {
   }
   return entry.loaded;
 }
+/**
+ * When a job loaded at `loaded` first runs (RunAtLoad false on every timed job): one interval after the load, or the
+ * next calendar time after it. Undefined for a job with neither. From the bridge's sighting, a minute after the load at
+ * most, so never sooner than launchd's own.
+ * @param {{ interval?: number, calendar?: { hour: number, minute: number, weekday?: number }[] }} sched @param {number} loaded
+ * @returns {string | undefined}
+ */
+function firstRunDue(sched, loaded) {
+  const due = sched.interval ? loaded + sched.interval * 1000 : sched.calendar ? nextCalendar(sched.calendar, loaded) : null;
+  return iso(due) ?? undefined;
+}
 /** The Mac's boot time read as now less its uptime moves by rounding and clock steps: within this it is the same boot. */
 const BOOT_SLACK_MS = 2 * 60_000;
 
@@ -297,6 +308,7 @@ export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = proc
     // An always-on job never finishes as ok, and the tab already shows it down: it gets no run history, so never a card.
     const runs = sched.group === "always-on" ? undefined : macRuns(history, label, state, now);
     const loaded = sched.group === "always-on" ? undefined : loadedSince(history, label, state, now, bootAt);
+    const firstDue = loaded ? firstRunDue(sched, Date.parse(loaded)) : undefined;
     let nextRun = null;
     if (on && sched.calendar) nextRun = iso(nextCalendar(sched.calendar, now));
     else if (on && sched.interval && written && written + sched.interval * 1000 > now) nextRun = iso(written + sched.interval * 1000);
@@ -313,6 +325,7 @@ export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = proc
       ...(runs ? { runs } : {}),
       ...(work ? { work } : {}),
       ...(loaded ? { loaded } : {}),
+      ...(firstDue ? { firstDue } : {}),
       nextRun,
       toggle: LOCKED_LABELS.has(label) ? { can: false, why: CANNOT.bridge } : { can: true },
     });

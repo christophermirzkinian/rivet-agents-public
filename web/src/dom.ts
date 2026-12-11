@@ -1,3 +1,4 @@
+import { machineText } from "../../src/shared/machine-text.js";
 import { rivetWords } from "../../src/shared/names.js";
 
 export type Child = Node | string | null | undefined | false;
@@ -220,26 +221,8 @@ export function linksIn(text: string): HTMLAnchorElement[] {
 /** What a failure says when nothing it carries is meant for the owner. */
 export const SOMETHING_WENT_WRONG = "Something went wrong. Try again.";
 
-/**
- * Text that is a machine's, not a sentence for the owner: api.ts's own "Request failed (N)" for an answer with no
- * sentence in it, the server's catch-all, a malformed-request refusal, and raw internals such as `SQLITE_BUSY: database
- * is locked`, an errno, a snake_case code, a JavaScript error's name, markup, JSON or a stack.
- */
-const MACHINE_TEXT = [
-  /^Request failed \(\d+\)$/,
-  /^internal error$/i,
-  /^(invalid|bad|malformed)\b/i,
-  // A code such as SQLITE_BUSY that leads the text or a clause; a sentence may still name a setting like CI_RUNNER.
-  /(?:^|:\s*)[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/,
-  /\bE(?:CONN\w*|ADDR\w*|NOENT|NOTFOUND|TIMEDOUT|PIPE|ACCES|PERM|HOSTUNREACH|NETUNREACH|AI_AGAIN|MFILE|EXIST|BUSY)\b/,
-  /\b[a-z][a-z0-9]*_[a-z0-9_]+\b/,
-  /\b\w*(?:Error|Exception)\b/,
-  /[{}<>[\]\\`\n]/,
-  /\bat \S+ \(/,
-];
-
-/** Whether `text` is a machine's (MACHINE_TEXT), not words for the owner. */
-export const machineText = (text: string): boolean => MACHINE_TEXT.some((pattern) => pattern.test(text));
+// The rule for a machine's text is shared with the server, which keeps the Mac's reasons by it.
+export { machineText };
 
 /** `text` as a sentence: its first letter a capital and a stop at its end. */
 const asSentence = (text: string): string => {

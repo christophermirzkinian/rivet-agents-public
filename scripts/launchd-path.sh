@@ -13,7 +13,9 @@ launchd_path() {
     # bridge lost every GitHub read when that worktree went. Codex's per-run temp dirs (*/tmp/arg0/*) and
     # the helper dir inside its installed package (*/codex-path) vanish the same way, on cleanup or an upgrade.
     while [[ "$dir" == */ && "$dir" != / ]]; do dir="${dir%/}"; done
-    [[ "$dir" == */.claude/bin || "$dir" == */tmp/arg0/* || "$dir" == */codex-path ]] && continue
+    # A Homebrew keg (<prefix>/Cellar/<formula>/<version>/...) goes the same way at `brew upgrade`; its formula's
+    # <prefix>/bin or <prefix>/opt link is the folder that lasts, so `command -v node` never finds the keg.
+    [[ "$dir" == */.claude/bin || "$dir" == */tmp/arg0/* || "$dir" == */codex-path || "$dir" == */Cellar/*/*/* ]] && continue
     case "$dir" in
       /*) ;;
       *) continue ;;

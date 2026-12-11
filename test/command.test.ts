@@ -1091,6 +1091,18 @@ describe("saved lines", () => {
   });
 });
 
+describe("Not an answer is gone", () => {
+  it("queues nothing for a tap on a Rivet line", async () => {
+    const question = (await (await post("/api/chat", { clientId: clientId(), text: "Why does Settings say the model is at its limit?", typed: true })).json()) as AuditEntry;
+    clock.advance(BATCH_QUIET_MS);
+    const say = await fetch(`${server.base}/api/bridge/say`, { method: "POST", headers: bearer(BOARD_TOKEN), body: JSON.stringify({ text: "The model has used this week's hours.", replyTo: question.id }) });
+    const answer = (await say.json()) as ChatMessage;
+    expect((await post(`/api/chat/${answer.id}/not-answer`, {})).status).not.toBe(202);
+    const { entries } = (await (await fetch(`${server.base}/api/audit`, { headers: { cookie } })).json()) as { entries: AuditEntry[] };
+    expect(entries.filter((one) => one.notAnswer)).toHaveLength(0);
+  });
+});
+
 describe("worker sheet actions", () => {
   it("nothing types into a chat or interrupts it: everything you write goes to Rivet (2026-10-09)", async () => {
     await liveWorker();

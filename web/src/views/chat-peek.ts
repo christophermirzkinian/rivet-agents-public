@@ -460,7 +460,7 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
       finished,
       result,
       prNumber,
-      linked.map((one) => [one.id, one.words, one.why, one.who, one.createdAt, one.source, one.replyId, one.issue, linkedPrs(one, facts.worker, facts.chats ?? [], facts.merged ?? [])]),
+      linked.map((one) => [one.id, one.words, one.wordsTyped, one.why, one.who, one.createdAt, one.source, one.replyId, one.issue, linkedPrs(one, facts.worker, facts.chats ?? [], facts.merged ?? [])]),
       record,
       prsOnly,
       prTitle,
@@ -471,8 +471,9 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
     if (key === ticketKey) return;
     ticketKey = key;
     const first = linked[0];
+    // "Your words" only for an ask worded as he typed it (Ask.wordsTyped): Talk, a backlog and agents file asks as his too.
     descriptionAside.textContent =
-      linked.length > 1 ? `${linked.length} asks` : first ? (first.why || first.who !== "owner" ? "the ask" : "your words") : problem ? (FROM_WORDS[problem.from] ?? "") : "";
+      linked.length > 1 ? `${linked.length} asks` : first ? (first.why || !first.wordsTyped ? "the ask" : "your words") : problem ? (FROM_WORDS[problem.from] ?? "") : "";
     const chipsLine = prsOnly.length ? h("p", { class: "peek-sources" }, ...prsOnly.map((pr) => prChip(pr.number, pr.repo))) : null;
     description.replaceChildren(
       ...(linked.length || record

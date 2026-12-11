@@ -155,6 +155,25 @@ describe("the desks", () => {
     ASKS.open = [];
   });
 
+  it("shows a row's ask words as he typed them only while they are his typed words and no short line stands in", () => {
+    // The app's list serves every ask a short title: until the titler names it, the fallback of its words.
+    ASKS.open = [
+      ask("mine", { chat: "side-a", stage: "building", words: "Ask Rivet mine", short: "Ask Rivet mine", wordsTyped: true }),
+      ask("short", { chat: "side-b", stage: "building", wordsTyped: true, short: "Side row" }),
+    ];
+    crew(worker("b", "Otto", { chat: "side-a", project: SIDE }), worker("c", "Ivy", { chat: "side-b", project: SIDE }));
+    const el = mount();
+    const whats = [...el.querySelectorAll<HTMLElement>(`.desk[data-desk="${SIDE}"] .desk-agent-what`)];
+    expect(whats.map((what) => [what.textContent, what.querySelector("[data-typed]") !== null])).toEqual([["Ask Rivet mine", true], ["Side row", false]]);
+    // Its open-chat button is heard with his words as he typed them, the rest as the page reads.
+    const taps = [...el.querySelectorAll<HTMLElement>(`.desk[data-desk="${SIDE}"] [data-use="desks.worker.open-chat"]`)];
+    expect(taps.map((tap) => tap.hasAttribute("data-typed-label"))).toEqual([true, false]);
+    expect(taps[0]!.getAttribute("aria-label")).toMatch(/: Ask Rivet mine\. Open its chat$/);
+    // The chat sheet a row opens heads it with the same title, marked the same way.
+    expect([peekFacts("b")?.titleTyped, peekFacts("c")?.titleTyped]).toEqual([true, undefined]);
+    ASKS.open = [];
+  });
+
   it("gives each project with a chat at work its own desk, its agents named by their job, the rest dashed slots", () => {
     crew(
       worker("a", "Nina", { what: "Sidebar redesign", progress: 0.4, etaMinutes: 50, updatedAt: new Date().toISOString() }),

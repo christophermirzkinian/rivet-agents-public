@@ -298,6 +298,22 @@ describe("job action answers", () => {
     expect((await list()).jobs[0]!.state).toBe("paused");
     mac.abort();
   });
+
+  it("keep the Mac's reason out of a note when it carries a raw error, saying the fallback instead", async () => {
+    const id = await madeJob();
+    const mac = await connectBridge();
+    const patch = async (op: string) => ((await (await send("PATCH", `/api/jobs/${id}`, { clientId: clientId(), op })).json()) as AuditEntry).id;
+    await patch("pause");
+    const resume = await patch("resume");
+    await mac.waitFor(2);
+    await ack(resume, "failed", { reason: "The Mac could not do it: ENOENT: no such file or directory, open '/x/job.plist'" });
+    expect((await list()).jobs[0]).toMatchObject({ state: "paused", note: "Resume did not go through: the Mac could not switch it on." });
+    const removing = await send("DELETE", `/api/jobs/${id}`, { clientId: clientId() });
+    await mac.waitFor(3);
+    await ack(((await removing.json()) as AuditEntry).id, "failed", { reason: "The Mac could not do it: Error: spawn launchctl EACCES" });
+    expect((await list()).jobs[0]).toMatchObject({ note: "Delete did not go through: the Mac could not remove its automation. Try again." });
+    mac.abort();
+  });
 });
 
 describe("a task's Run now the Mac could not start", () => {
@@ -318,6 +334,17 @@ describe("a task's Run now the Mac could not start", () => {
     await ack(action, "failed", { reason: "The Mac could not do it: launchctl refused it." });
     expect((await list()).jobs[0]!.runs[0]).toMatchObject({ id: "run-00000001", result: "skipped", line: "skipped: the Mac did not start it: The Mac could not do it: launchctl refused it" });
     await runNow();
+    mac.abort();
+  });
+
+  it("says its fallback, not the Mac's raw error, on the run it lets go of", async () => {
+    id = await madeJob(TASK);
+    const mac = await connectBridge();
+    const action = await runNow();
+    await mac.waitFor(1);
+    expect(await (await report(id, { run: "run-00000001", state: "start", manual: true, usage: 20, action })).json()).toMatchObject({ go: true });
+    await ack(action, "failed", { reason: "The Mac could not do it: EACCES: permission denied, open '/x'" });
+    expect((await list()).jobs[0]!.runs[0]).toMatchObject({ result: "skipped", line: "skipped: the Mac did not start it: the Mac could not run it" });
     mac.abort();
   });
 

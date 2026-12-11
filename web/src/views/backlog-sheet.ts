@@ -5,11 +5,12 @@ import { NO_REPO } from "../../../src/shared/repos.js";
 import { when } from "../../../src/shared/when.js";
 import { getBacklog } from "../api.js";
 import { backlogOf, moreLabel, projectName, TAG_WORDS, type BacklogRow, type BacklogSection } from "../backlog-logic.js";
-import { h, ICONS, svg } from "../dom.js";
+import { button, h, ICONS, svg } from "../dom.js";
 import { freshPrs, opsData, watchOps } from "../ops-data.js";
 import { TYPED } from "../rivet-words.js";
 import { app } from "../state.js";
 import { openIssuePage, type IssuePage } from "./backlog-issue.js";
+import { failedWords, STALE_WORDS } from "./reading.js";
 import { closeTallSheet, leaveTallSheet, openTallSheet } from "./sheet.js";
 import { openChatSheet } from "./worker-sheet.js";
 
@@ -79,6 +80,10 @@ export function openBacklog(repo: string): void {
   const foot = h("div", { class: "backlog-foot" });
   let alive = true;
   let read: BacklogResponse | null = null;
+  /** The latest reload failed: the list kept is the last read, under the shared stale line. */
+  let failed = false;
+  /** Reads started: only the latest one's answer counts, as an older one can land after it. */
+  let loads = 0;
   let unwatch: (() => void) | null = null;
   let content: HTMLElement | null = null;
   let page: IssuePage | null = null;
@@ -94,7 +99,7 @@ export function openBacklog(repo: string): void {
     const reading = data.repos[repo];
     const age = !reading ? "GitHub list not read yet" : reading.stale ? `GitHub list from ${when(reading.at)}` : null;
     // Ops lands each minute: an unchanged sheet is left as it is, so a list opened with "N more" stays open.
-    const painting = JSON.stringify([backlog, age]);
+    const painting = JSON.stringify([backlog, age, failed]);
     if (painting === painted) return;
     painted = painting;
     sub.textContent = backlog.head;
@@ -102,24 +107,44 @@ export function openBacklog(repo: string): void {
     // Counts with no rows to show are the older issues: the foot opens them.
     const empty = backlog.head ? "None of the newest to show: the rest are on GitHub below" : "Nothing waiting";
     body.replaceChildren(
+      ...(failed ? [h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS)] : []),
       ...(age ? [h("p", { class: "backlog-note" }, age)] : []),
       ...(backlog.sections.length ? backlog.sections.map((section) => sectionEl(section, openIssue)) : [h("p", { class: "backlog-note" }, empty)]),
     );
     foot.replaceChildren(...(backlog.foot ? [h("a", { class: "backlog-all", attrs: { href: backlog.foot.url, target: "_blank", rel: "noopener", "data-use": "backlog.all" } }, backlog.foot.label)] : []));
   };
   const head = h("header", { class: "home-sheet-head backlog-head" }, close, h("div", { class: "backlog-head-text" }, h("h2", { class: "home-sheet-title" }, projectName(repo)), sub));
-  const load = () =>
-    getBacklog()
-      .then((data) => {
-        if (!alive) return;
-        read = data;
-        paint(data);
-        // Not under an open issue: the list comes back as it was left, its "N more" and scroll kept.
-        unwatch ??= watchOps(() => alive && read && !page && paint(read));
-      })
-      .catch(() => {
-        if (alive && !read) sub.textContent = "Could not read the list. Close and tap again.";
-      });
+  const load = (): Promise<void> => {
+    const mine = ++loads;
+    // Two arms, never a catch: a throw while painting a good read is no failed read, and must not paint again. An answer
+    // with no repos or asks list is a failed read, checked before it is kept or painted.
+    const fail = (): void => {
+      if (!alive || mine !== loads) return;
+      if (!read) {
+        // Nothing read yet: it says so, with Try again in place of the list.
+        sub.textContent = failedWords("the list");
+        const retry = button("Try again", () => {
+          retry.disabled = true;
+          sub.textContent = "Loading…";
+          void load();
+        }, "primary backlog-retry", false, "backlog.retry");
+        body.replaceChildren(retry);
+        return;
+      }
+      // A reload after Start work or Close that fails keeps the list, said to be the last read.
+      failed = true;
+      paint(read);
+    };
+    return getBacklog().then((data) => {
+      if (!alive || mine !== loads) return;
+      if (!data || typeof data.repos !== "object" || data.repos === null || !Array.isArray(data.asks)) return fail();
+      read = data;
+      failed = false;
+      paint(data);
+      // Not under an open issue: the list comes back as it was left, its "N more" and scroll kept.
+      unwatch ??= watchOps(() => alive && read && !page && paint(read));
+    }, fail);
+  };
   // The list stays as it is under the issue, and is read again when Start work or Close changed it.
   function openIssue(row: BacklogRow): void {
     if (!content || page || row.issue === null) return;

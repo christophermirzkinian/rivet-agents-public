@@ -502,6 +502,45 @@ describe("a thing's lines in Chat", () => {
     expect(root.querySelector('.chat-msg[data-id="c9-1"] .chat-body')!.textContent).toBe(words);
   });
 
+  it("a line of his after a tag the app filled in marks only his words as typed, in the line and its More", async () => {
+    const tag = "About “Rivet login” (card, PR #12): ";
+    server.messages.push(owner("d1", "g1", 41, { text: `${tag}Rivet should keep this`, typed: true }), owner("d2", "g1", 42, { text: "Rivet, all mine", typed: true }));
+    await onChat();
+    const body = (id: string) => root.querySelector<HTMLElement>(`.chat-msg[data-id="${id}"] .chat-body`)!;
+    expect(body("d1").textContent).toBe(`${tag}Rivet should keep this`);
+    expect(body("d1").hasAttribute("data-typed")).toBe(false);
+    expect([...body("d1").querySelectorAll("[data-typed]")].map((one) => one.textContent)).toEqual(["Rivet should keep this"]);
+    // A line all his is marked whole, as before.
+    expect(body("d2").hasAttribute("data-typed")).toBe(true);
+    const title = moreOn("d1").querySelector<HTMLElement>(".sheet-title")!;
+    expect(title.hasAttribute("data-typed")).toBe(false);
+    expect([...title.querySelectorAll("[data-typed]")].map((one) => one.textContent)).toEqual(["Rivet should keep this"]);
+    closeSheet();
+    expect(moreOn("d2").querySelector(".sheet-title")!.hasAttribute("data-typed")).toBe(true);
+  });
+
+  it("a Stop it line, and its confirm hint, keep a title of his as he typed it, and only that", async () => {
+    server.conversations.set("k1", { ...server.conversations.get("k1")!, title: "Rivet results row", titleTyped: true });
+    server.messages.push(owner("s9", "k1", 31, { text: "Stop results-row: Rivet results row" }), owner("s8", "g1", 32, { text: "Stop this: Rivet other row" }));
+    await onChat();
+    const body = (id: string) => root.querySelector<HTMLElement>(`.chat-msg[data-id="${id}"] .chat-body`)!;
+    expect(body("s9").hasAttribute("data-typed")).toBe(false);
+    expect([...body("s9").querySelectorAll("[data-typed]")].map((one) => one.textContent)).toEqual(["Rivet results row"]);
+    // Another conversation's title, or one an agent wrote, is no words of his.
+    expect(body("s8").querySelector("[data-typed]")).toBeNull();
+    moreOn("k2").querySelector<HTMLButtonElement>('[data-use="chat.more.stop"]')!.click();
+    const hint = sheet()!.querySelector<HTMLElement>(".sheet-hint")!;
+    expect(hint.textContent).toContain("Stop results-row: Rivet results row");
+    expect(hint.textContent).toContain(" to Rivet in this line's conversation.");
+    expect([...hint.querySelectorAll("[data-typed]")].map((one) => one.textContent)).toEqual(["Rivet results row"]);
+  });
+
+  it("a Stop it hint on an agent's title marks none of it", async () => {
+    await onChat();
+    moreOn("k2").querySelector<HTMLButtonElement>('[data-use="chat.more.stop"]')!.click();
+    expect(sheet()!.querySelector(".sheet-hint [data-typed]")).toBeNull();
+  });
+
   it("Chat that loads under a sheet marks its conversations read only once the sheet closes", async () => {
     openSheet("Search", { mount: () => {}, unmount: () => {} });
     await onChat();

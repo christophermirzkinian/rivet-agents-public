@@ -15,6 +15,7 @@ import {
   haikuReading,
   readerReds,
   readerSchedules,
+  readerVerdicts,
   usageReading,
   type ReaderReading,
 } from "../src/server/ops/readers.js";
@@ -300,6 +301,36 @@ describe("a wrong clock and a restart", () => {
   it("calls a first run since a restart still going past the reader's window stale, not a restart", () => {
     const hung = job("chat-watch", { lastRun: { at: iso(-2 * HOUR), result: "running" } as never, runs: [] });
     expect(redOf("chat-watch", haikuReading(hung, false, 10 * MIN, NOW))).toBe("reader stale: never ran");
+  });
+
+  it("has nothing to judge for a job loaded again until its first pass is due and a margin, then reads its old runs", () => {
+    // Off for two days, switched back on 50 min ago: an hourly job, its kept runs from before the off spell.
+    const fresh = 3 * HOUR;
+    const old = { lastRun: { at: iso(-2 * 24 * HOUR), result: "ok" } as never, runs: [{ id: "1", at: iso(-2 * 24 * HOUR), result: "ok" as const }] };
+    const loaded = (loadedAt: number, due: number, extra: Partial<BridgeSchedule> = {}) =>
+      haikuReading(job("weekly-learned-record", { ...old, loaded: iso(loadedAt), firstDue: iso(due), ...extra }), false, fresh, NOW);
+    expect(loaded(-50 * MIN, 10 * MIN)).toBeNull();
+    // Nothing to judge, not a fine reading: no reader schedule item, so a record already open is not settled by a reload.
+    const verdicts = readerVerdicts({ readers: [{ spec: spec("weekly-learned-record"), reading: loaded(-50 * MIN, 10 * MIN), setting: { on: true, fresh: 3 * 60 } }], now: NOW });
+    expect(readerSchedules(verdicts, NOW)).toEqual([]);
+    // Within the margin past its due time: launchd's late start.
+    expect(loaded(-65 * MIN, -5 * MIN)).toBeNull();
+    // Past it: a job launchd never fires reads by its old runs, stale.
+    expect(redOf("weekly-learned-record", loaded(-75 * MIN, -15 * MIN), 3 * 60)).toMatch(/^reader stale: no good reading for /);
+    // A calendar job loaded at 20:00 for its 23:00 pass, inside a 2-day window.
+    expect(haikuReading(job("issue-recheck", { ...old, loaded: iso(-2 * HOUR), firstDue: iso(HOUR) }), false, 2 * 24 * HOUR, NOW)).toBeNull();
+    // Bounded: a due time beyond the reader's own window, one before the sighting, a sighting ahead of now, or no due
+    // time (an older bridge) gives nothing.
+    for (const reading of [
+      loaded(-50 * MIN, 4 * HOUR),
+      loaded(-50 * MIN, -60 * MIN),
+      haikuReading(job("weekly-learned-record", { ...old, loaded: iso(10 * MIN), firstDue: iso(20 * MIN) }), false, fresh, NOW),
+      haikuReading(job("weekly-learned-record", { ...old, loaded: iso(-50 * MIN) }), false, fresh, NOW),
+    ])
+      expect(redOf("weekly-learned-record", reading, 3 * 60)).toMatch(/^reader stale: no good reading for /);
+    // A wrong clock and a failing job still win.
+    expect(loaded(-50 * MIN, 10 * MIN, { runs: [{ id: "1", at: iso(HOUR), result: "ok" }] })?.wrong).toBe("reading time ahead of now");
+    expect(haikuReading(job("weekly-learned-record", { ...old, loaded: iso(-50 * MIN), firstDue: iso(10 * MIN) }), true, fresh, NOW)).toBeNull();
   });
 
   it("times a running first run with no log written from when the server first saw it", () => {

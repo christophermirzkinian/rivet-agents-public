@@ -6,8 +6,10 @@ import { showsWords } from "../../../src/shared/short-titles.js";
 import { when } from "../../../src/shared/when.js";
 import { stageWord } from "../../../src/shared/words.js";
 import { getAsks } from "../api.js";
-import { h, ICONS, svg } from "../dom.js";
+import { button, h, ICONS, svg } from "../dom.js";
+import { StaleSession } from "../session.js";
 import { TYPED, TYPED_LABEL } from "../rivet-words.js";
+import { failedWords, STALE_WORDS } from "./reading.js";
 import { closeSheet, openSheet } from "./sheet.js";
 import { openChatSheet } from "./worker-sheet.js";
 
@@ -111,7 +113,15 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
   let asks: readonly Ask[] = [];
   let active = true;
   let reads = 0;
-  const el = h("button", { class: "icon-btn chat-options chat-due", attrs: { type: "button", "data-use": "chat.due.open" }, on: { click: () => openList() } });
+  /** The latest read failed: the button and its sheet say the asks shown are the last read. */
+  let failed = false;
+  /** A read has landed: before one, a failure shows the clock greyed, and a tap opens a sheet saying so, with Try again. */
+  let read = false;
+  /** That sheet's Try again while it is open: a read landing either way answers it. */
+  let retry: HTMLButtonElement | null = null;
+  /** A read is out: the failed sheet opened meanwhile shows Loading… with Try again held, not a second read. */
+  let out = false;
+  const el = h("button", { class: "icon-btn chat-options chat-due", attrs: { type: "button", "data-use": "chat.due.open" }, on: { click: () => (read ? openList() : openFailed()) } });
   el.hidden = true;
   const titleOf = (ask: Ask) => dueTitle(ask, conversationTitle(ask)?.title);
   const titleEl = (ask: Ask) => h("strong", { attrs: dueTyped(ask, conversationTitle(ask)) ? { [TYPED]: "" } : {} }, titleOf(ask));
@@ -122,13 +132,21 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
     // There while anything has a time or was done in the last day (not the quiet day's older padding): the Done tab is
     // behind it too.
     const done = doneAsks(asks, now).today;
-    el.hidden = !active || (!words && !done);
-    if (!words && !done) return el.replaceChildren();
+    // A failed read is never the quiet clock-less head: the clock stays, greyed, whatever it holds.
+    el.classList.toggle("is-stale", failed);
+    el.hidden = !active || (!words && !done && !failed);
+    if (!words && !done && !failed) return el.replaceChildren();
     if (!el.firstChild) el.replaceChildren(svg(ICONS.clock, "icon-btn-icon"));
+    const unsure = failed ? "Couldn't refresh. " : "";
+    if (!read) {
+      el.classList.remove("late");
+      el.removeAttribute(TYPED_LABEL);
+      return el.setAttribute("aria-label", "Couldn't load what is due. Try again");
+    }
     if (!words) {
       el.classList.remove("late");
       el.removeAttribute(TYPED_LABEL);
-      return el.setAttribute("aria-label", "Nothing has a time. Show what is done and due");
+      return el.setAttribute("aria-label", `${unsure}Nothing has a time. Show what is done and due`);
     }
     const { late, title, time, more, ask } = words;
     // Its label's other words are fixed and never the old name: his title in it is heard as he typed it.
@@ -137,7 +155,7 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
     // A plain clock, no time on it;
     // a screen reader still hears what is next. Never a bare count of late things (words §3d): it says the late time.
     const said = `${late ? "Late" : "Next"} ${time} · ${title}`;
-    el.setAttribute("aria-label", `${said}${more ? `, ${more} more` : ""}. Show what is done and due`);
+    el.setAttribute("aria-label", `${unsure}${said}${more ? `, ${more} more` : ""}. Show what is done and due`);
   }
 
   function go(ask: Ask): void {
@@ -185,6 +203,48 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
     );
   }
 
+  /** No read has landed: the sheet says the asks couldn't load, with Try again; a good read swaps in the list. */
+  function openFailed(): void {
+    const words = h("p", { class: "chat-due-empty", attrs: { role: "status" } }, failedWords("what is due"));
+    const again = button(
+      "Try again",
+      () => {
+        again.disabled = true;
+        words.textContent = "Loading…";
+        refresh();
+      },
+      "primary chat-due-retry",
+      false,
+      "chat.due.retry",
+    );
+    retry = again;
+    if (out) {
+      again.disabled = true;
+      words.textContent = "Loading…";
+    }
+    openSheet(
+      "Asks",
+      {
+        mount: (body) => body.replaceChildren(words, again),
+        unmount: () => {
+          if (retry === again) retry = null;
+        },
+      },
+      "Close",
+      undefined,
+      { className: "chat-due-sheet", use: "chat.due" },
+    );
+  }
+
+  /** A read landed while the failed sheet is open: the list if it was read, else the sheet says so again. */
+  function answerRetry(): void {
+    const again = retry;
+    if (!again?.isConnected) return;
+    if (read) return openList();
+    again.disabled = false;
+    if (again.previousElementSibling) again.previousElementSibling.textContent = failedWords("what is due");
+  }
+
   /** Two tabs, Done then Up next; it opens on Up next unless nothing has a time. */
   function openList(): void {
     const now = Date.now();
@@ -228,7 +288,13 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
     openSheet(
       "Asks",
       {
-        mount: (body) => body.replaceChildren(h("div", { class: "chat-due-tabs", attrs: { role: "tablist", "aria-label": "Done and up next" } }, ...tabs), pane),
+        // A failed refresh: the asks below are the last read, under the shared stale line.
+        mount: (body) =>
+          body.replaceChildren(
+            ...(failed ? [h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS)] : []),
+            h("div", { class: "chat-due-tabs", attrs: { role: "tablist", "aria-label": "Done and up next" } }, ...tabs),
+            pane,
+          ),
         unmount: () => {},
       },
       "Close",
@@ -238,15 +304,34 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
   }
 
   function refresh(): void {
-    const read = ++reads;
+    const mine = ++reads;
+    out = true;
     getAsks().then(
       (found) => {
-        if (read !== reads || !Array.isArray(found?.asks)) return;
+        if (mine !== reads) return;
+        out = false;
+        if (!Array.isArray(found?.asks)) return markFailed();
         asks = found.asks;
+        failed = false;
+        read = true;
         paint();
+        answerRetry();
       },
-      () => {},
+      // The last asks stay, said to be the last read; the next refresh (Chat's list, each minute) tries again.
+      // A read cut off by a sign-out never failed: nothing changes for it, but an open Try again is freed.
+      (error: unknown) => {
+        if (mine !== reads) return;
+        out = false;
+        if (error instanceof StaleSession) answerRetry();
+        else markFailed();
+      },
     );
+  }
+
+  function markFailed(): void {
+    failed = true;
+    paint();
+    answerRetry();
   }
 
   refresh();

@@ -258,6 +258,17 @@
   background: var(--pom);
 }
 
+/* The last count read, a refresh of the conversations having failed: a ring, never the plain dot; red with unread last
+   read, grey at nought. */
+.home-dot.is-stale {
+  background: transparent;
+  box-shadow: inset 0 0 0 2.5px var(--pom);
+}
+
+.home-dot.is-stale.is-none {
+  box-shadow: inset 0 0 0 2.5px var(--muted);
+}
+
 /* The sheets over the home screen: a head with Close, then their own scroll. */
 .home-sheet-head {
   display: flex;

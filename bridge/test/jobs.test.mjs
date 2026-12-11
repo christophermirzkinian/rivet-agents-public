@@ -840,15 +840,19 @@ test("job-run: an up check GETs the app's URL once; a 2xx is green, anything els
     }
   }
   const down = upRunner(Object.assign(new Error("timed out"), { name: "TimeoutError" }));
+  const unreached = upRunner(new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) }));
   const none = upRunner(200);
   const odd = upRunner(200);
   try {
     assert.deepEqual(await runCheck(down.d, ID, up(), 60_000), { state: "red", line: `sample-app is down: ${HEALTH} did not answer in 30 s.` });
+    // The error goes in the log, for the fix chat; the owner's line is a sentence.
+    assert.deepEqual(await runCheck(unreached.d, ID, up(), 60_000), { state: "red", line: `sample-app is down: ${HEALTH} could not be reached.`, log: ["fetch failed: ECONNREFUSED"] });
     assert.deepEqual(await runCheck(none.d, ID, up("docs-only"), 60_000), { state: "red", line: "docs-only has no URL in RIVET_HEALTH_URLS." });
     assert.equal((await runCheck(odd.d, ID, up("../x"), 60_000)).state, "red");
     assert.deepEqual([...none.gets, ...odd.gets], [], "no URL but the setting's is ever asked");
   } finally {
     down.cleanup();
+    unreached.cleanup();
     none.cleanup();
     odd.cleanup();
   }

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { APP_NAME, chatName, checkedAgentName, checkedAppName, RIVET_NAME, hisOwnWords, nameHostedAgent, rivetWords, STORED_NAME, UNNAMED_AGENT } from "../src/shared/names.js";
+import { APP_NAME, chatName, checkedAgentName, checkedAppName, RIVET_NAME, hisCutWords, hisOwnWords, hisWords, nameHostedAgent, rivetWords, STORED_NAME, UNNAMED_AGENT } from "../src/shared/names.js";
 
 describe("chatName", () => {
   it("reads the monitor's chat as Rivet and a chat named for the old name with rivet", () => {
@@ -115,5 +115,75 @@ describe("hisOwnWords", () => {
   it("keeps a line of his that only mentions Talk or an ask in his own words", () => {
     expect(hisOwnWords({ text: "Did Rivet see it (ask a-12, from Talk) yet?" })).toBe(true);
     expect(hisOwnWords({ text: "Rivet said\nsomething (ask a-12, from Talk)" })).toBe(true);
+  });
+
+  it("keeps a line with a tag the app filled in whole, so his words after it are never renamed with the tag", () => {
+    expect(hisOwnWords({ text: "About “Rivet login” (card, PR #12): Rivet should keep this", typed: true })).toBe(true);
+    expect(hisOwnWords({ text: "About “Nina” (worker, chat rivet-fix): Rivet check" })).toBe(true);
+    expect(hisOwnWords({ text: "About “Nina” (worker, chat rivet-fix): Rivet check", card: "need-1" })).toBe(false);
+  });
+});
+
+describe("hisWords", () => {
+  it("is the whole line of his with no tag, null for a tap's, a card answer's or the server's", () => {
+    expect(hisWords({ text: "Ask Rivet to check" })).toBe("Ask Rivet to check");
+    expect(hisWords({ text: "  Ask Rivet", typed: true })).toBe("  Ask Rivet");
+    expect(hisWords({ text: "Fix it: Rivet row" })).toBeNull();
+    expect(hisWords({ text: "Ask Rivet", card: "need-1" })).toBeNull();
+    expect(hisWords({ text: "Stop this: Rivet row" })).toBeNull();
+  });
+
+  it("is what follows the tags the app filled in: Discuss this, a worker sheet, Rivet's PR opener, Ask Rivet", () => {
+    // Discuss this, typed in the box.
+    expect(hisWords({ text: "About “Rivet login” (card, PR #12): Rivet should keep this", typed: true })).toBe("Rivet should keep this");
+    // A worker sheet's message goes with no typed mark: its tag names the agent's worker.
+    expect(hisWords({ text: "About “Rivet fixer” (worker, chat rivet-fix, card's PR #3, PRs #4 #5, in Rivet/other): do the Rivet bit" })).toBe("do the Rivet bit");
+    expect(hisWords({ text: "About PR #14: approve this Rivet PR" })).toBe("approve this Rivet PR");
+    // Ask Rivet, its title quoted, and as it was before (unquoted) up to the first dash.
+    expect(hisWords({ text: "About Rivet/rivet #42: “Rivet — the login” — Rivet, look", typed: true })).toBe("Rivet, look");
+    expect(hisWords({ text: "About Rivet/rivet #42: Rivet login — Rivet, look", typed: true })).toBe("Rivet, look");
+    // Discuss this on two items stacks two tags.
+    expect(hisWords({ text: "About “A Rivet” (card): About “B Rivet” (PR, PR #2): both Rivet", typed: true })).toBe("both Rivet");
+    // A tag with nothing after it leaves none of his words.
+    expect(hisWords({ text: "About “Rivet login” (card): ", typed: true })).toBe("");
+    // The composer trims what it sends, so a tag sent alone has no space after it.
+    expect(hisWords({ text: "About “Rivet login” (card):", typed: true })).toBe("");
+    expect(hisWords({ text: "About PR #14:" })).toBe("");
+    expect(hisWords({ text: "About Rivet/rivet #42: “Rivet crash” —", typed: true })).toBe("");
+  });
+
+  it("leaves none of his words in a quote cut inside a tag, the first or a later one", () => {
+    const cut = (text: string) => hisCutWords({ text, typed: true }, true);
+    for (const text of [
+      "About “Rivet bridge drops the…",
+      "About “Rivet login” (card, PR…",
+      "About PR #1…",
+      "About Rivet/rivet #42: “Rivet…",
+      // An issue title with its own dash, cut inside its quotes.
+      "About Rivet/rivet #42: “Rivet crash — Rivet monitor dies…",
+      // An unquoted title from before 11 Dec, cut before its dash.
+      "About Rivet/rivet #42: Rivet monitor drops long replies when the bridge reconnects after a sleep and the Rivet q…",
+    ])
+      expect(cut(text)).toBeNull();
+    // An unquoted title's tag whole, his words after it cut: those stay his.
+    expect(cut("About Rivet/rivet #42: Rivet login — Rivet, look at the bri…")).toBe("Rivet, look at the bri…");
+    // Stacked tags, the cut inside the second.
+    expect(cut("About “A” (card, PR #31): About “Rivet monitor drops long replies on sl…")).toBeNull();
+    // Cut inside his own words after the tag, or a line of his that only starts like one: his words stay his.
+    expect(cut("About “A” (card): Rivet keeps drop…")).toBe("Rivet keeps drop…");
+    for (const text of ["About PR #14 — Rivet keeps dropping the bridge…", "About “Rivet” as a name, it…", "About Rivet: is it up…"]) expect(cut(text)).toBe(text);
+    // Not cut: a line he ended in `…` himself is his as typed.
+    expect(hisCutWords({ text: "About “Rivet bridge…", typed: true }, false)).toBe("About “Rivet bridge…");
+  });
+
+  it("reads an unquoted (legacy) Ask Rivet title only with words after its dash", () => {
+    const text = "About Rivet/rivet #42: Rivet is down again —";
+    expect(hisWords({ text, typed: true })).toBe(text);
+    // Its title may open with a quoted word of its own.
+    expect(hisWords({ text: "About Rivet/rivet #42: “Rivet” crash on wake — fix it", typed: true })).toBe("fix it");
+  });
+
+  it("keeps a line that only starts like a tag as his whole", () => {
+    for (const text of ["About Rivet: is it up?", "About “this” we said: Rivet", "About PR 14: Rivet"]) expect(hisWords({ text })).toBe(text);
   });
 });

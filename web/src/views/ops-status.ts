@@ -20,6 +20,7 @@ import { prHref } from "./queue-cards.js";
 import { etaWords } from "./plan-time.js";
 import { maybeWhen, when } from "../../../src/shared/when.js";
 import { IN_HAND, noTimeYet, stageWord } from "../../../src/shared/words.js";
+import { macReason } from "../../../src/shared/machine-text.js";
 import { fixedLines } from "../../../src/shared/pickup-lines.js";
 import { closeSheet, openSheet } from "./sheet.js";
 import { clearUndo, flash, showUndo } from "./toast.js";
@@ -33,6 +34,8 @@ export interface FailedItem extends OwnedItem {
   title: string;
   /** What happened, a line each. */
   what: string[];
+  /** What failed as the item's data said it, when `what` words it for the owner: Dismiss marks it (markOf). */
+  said?: string[];
   /** When the item's own data says it failed, if it says. */
   failedAt: string | null;
   url: string | null;
@@ -144,11 +147,14 @@ export function scheduleItem(schedule: Schedule): FailedItem | null {
   // The server counts a streak of failures even while a retry runs, so that streak is an item too.
   const last = schedule.on && schedule.lastRun?.result === "failed" ? schedule.lastRun : (failingStreak(schedule, new Date())?.newest ?? null);
   if (!last) return null;
+  const note = "note" in last && last.note ? last.note : "Last run failed";
   return {
     kind: "schedule",
     key: opsStatusKey("schedule", schedule.id),
     title: schedule.name,
-    what: ["note" in last && last.note ? last.note : "Last run failed"],
+    // The run's note, never a raw error (macReason); Dismiss still marks the note as it came (markOf).
+    what: [macReason(note, "Last run failed")],
+    said: [note],
     failedAt: last.at,
     // A GitHub schedule's repo is its id's, as its board card names it, so its fix runs in that checkout.
     repo: /^github:([^/]+\/[^/]+)\//.exec(schedule.id)?.[1] ?? NO_REPO,
@@ -259,7 +265,7 @@ export function markOf(item: FailedItem): string {
       ? item.what.map((line) => line.replace(/ on \d+ checks in a row$/, ""))
       : item.kind === "machine"
         ? item.what.map((line) => line.replace(/ for \d+ (minute|hour|day)s?$/, ""))
-        : item.what;
+        : (item.said ?? item.what);
   return dismissMark({ since: item.failedAt, title: item.title, what });
 }
 

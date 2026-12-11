@@ -21,6 +21,7 @@ import {
   type IssueWriteState,
 } from "../../shared/backlog.js";
 import type { AuditEntry, ChatMessage } from "../../shared/command.js";
+import { macReason } from "../../shared/machine-text.js";
 import { APP_NAME } from "../../shared/names.js";
 import { isKnownRepo, isRepo } from "../../shared/repos.js";
 import type { CommandStore } from "../commandstore.js";
@@ -72,8 +73,9 @@ const keyOf = (repo: string, issue: number) => `${repo}#${issue}`;
 
 function writeState(entry: AuditEntry): IssueWriteState {
   const status = entry.status === "succeeded" ? "done" : entry.status === "queued" ? "waiting" : "failed";
-  const reason = entry.detail?.reason;
-  return { id: entry.id, status, at: entry.at, ...(status === "failed" && typeof reason === "string" ? { reason } : {}) };
+  // The Mac's reason only when it is a sentence; one carrying a raw error is left out.
+  const reason = macReason(entry.detail?.reason, "");
+  return { id: entry.id, status, at: entry.at, ...(status === "failed" && reason ? { reason } : {}) };
 }
 
 function startOf(ask: Ask): BacklogStart | null {

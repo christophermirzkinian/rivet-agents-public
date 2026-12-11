@@ -20,6 +20,8 @@ import { THREAD_MESSAGES_MAX } from "../src/shared/threads.js";
 
 export interface FakeConversation {
   title?: string;
+  /** The title is his own words (his rename). */
+  titleTyped?: true;
   unread?: number;
   needsYou?: boolean;
   links?: Partial<ConversationSummary["links"]>;
@@ -115,6 +117,7 @@ export function fakeServer(messages: ChatMessage[], conversations: Record<string
     return {
       id,
       title: fields.title ?? own(id)[0]?.text.split("\n")[0] ?? id,
+      ...(fields.titleTyped ? { titleTyped: true as const } : {}),
       lastAt: last?.at ?? "2030-01-01T00:00:00.000Z",
       lastFrom: last?.from ?? "rivet",
       lastText: last?.text.split("\n")[0] ?? "",
@@ -274,8 +277,8 @@ export function fakeServer(messages: ChatMessage[], conversations: Record<string
       // As the server: each line's conversation, its title and linked ask.
       const labels = Object.fromEntries(
         [...new Set(page.map(conversationOf))].map((id) => {
-          const { title, ask, updates } = row(id);
-          return [id, { title, ...(ask ? { ask } : {}), ...(updates ? { updates } : {}) }];
+          const { title, titleTyped, ask, updates } = row(id);
+          return [id, { title, ...(titleTyped ? { titleTyped } : {}), ...(ask ? { ask } : {}), ...(updates ? { updates } : {}) }];
         }),
       );
       return json({ messages: page, older, labels });
@@ -295,6 +298,8 @@ export function fakeServer(messages: ChatMessage[], conversations: Record<string
       if (method === "PUT") server.saved.unshift(id);
       return json({ ok: true });
     }
+    // No asks: the due clock stays away (a body with no asks list is a failed read, which shows it greyed).
+    if (url.pathname === "/api/asks") return json({ asks: [] });
     return json({});
   }
 

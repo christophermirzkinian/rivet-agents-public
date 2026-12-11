@@ -3,13 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AppStatus, MacSnapshot, OpsResponse, PullRequest, WorkflowRun } from "../src/shared/ops.js";
 import type { OpsStatus } from "../src/shared/ops-status.js";
+import { dismissMark } from "../src/shared/ops-dismiss.js";
+import type { Schedule } from "../src/shared/schedules.js";
 import { OPS_STATUS_KEY_PATTERN } from "../src/shared/ops-status.js";
 import type { Worker } from "../src/shared/workers.js";
 import { noteDismissal, opsData, refreshOps } from "../web/src/ops-data.js";
 import { setSignedInByCode, signedInByCode } from "../web/src/session.js";
 import { app, changed } from "../web/src/state.js";
 import { mount, unmount, wrongRows } from "../web/src/views/ops.js";
-import { bringBack, ciItem, diskItem, dismissable, dismissed, dismissItem, appItem, macItem, markOf, openStatus, prItem, runnerItem } from "../web/src/views/ops-status.js";
+import { bringBack, ciItem, diskItem, dismissable, dismissed, dismissItem, appItem, macItem, markOf, openStatus, prItem, runnerItem, scheduleItem } from "../web/src/views/ops-status.js";
 import { closeSheet } from "../web/src/views/sheet.js";
 import * as toast from "../web/src/views/toast.js";
 import * as asks from "../web/src/views/your-asks.js";
@@ -61,6 +63,22 @@ describe("failed items' keys", () => {
     expect(runnerItem("Example_Mac 2").key).toMatch(/^example-mac-2_[0-9a-z]{7}$/);
     expect(diskItem({ label: "Macintosh HD", totalBytes: 100, freeBytes: 3, runners: true }).key).toMatch(/^macintosh-hd_[0-9a-z]{7}$/);
     expect(ciItem(run())!.key).toBe(ci.key);
+  });
+
+  it("says a failed schedule's note only when it is a sentence, and Dismiss still marks the note as it came", () => {
+    const schedule = (note?: string): Schedule => ({
+      id: "mac:dev.rivet-agents.issue-sweep", source: "mac", name: "Daily issue sweep", what: "Files issues for anything that broke overnight.",
+      when: "Every day at 7am", group: "daily", on: true, lastRun: { at: at(10), result: "failed", ...(note ? { note } : {}) }, nextRun: null, toggle: { can: true },
+    });
+    expect(scheduleItem(schedule("spawn claude ENOENT"))?.what).toEqual(["Last run failed"]);
+    expect(scheduleItem(schedule("SQLITE_BUSY: database is locked"))?.what).toEqual(["Last run failed"]);
+    expect(scheduleItem(schedule("The script it runs is missing."))?.what).toEqual(["The script it runs is missing."]);
+    expect(scheduleItem(schedule())?.what).toEqual(["Last run failed"]);
+    // The mark is the note as it came, byte for byte as before, so a dismissal stored against it still matches.
+    for (const note of ["spawn claude ENOENT", "The script it runs is missing.", undefined]) {
+      const item = scheduleItem(schedule(note))!;
+      expect(markOf(item)).toBe(dismissMark({ since: item.failedAt, title: item.title, what: [note ?? "Last run failed"] }));
+    }
   });
 
   it("never gives two names one key, however they slug or however long they are", () => {

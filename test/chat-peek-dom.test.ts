@@ -525,8 +525,15 @@ describe("the ticket's Description: every ask, record or PR the row is about", (
     expect(app.tab).toBe("chat");
   });
 
-  it("one ask's aside: the ask when it has a writeup or is not his, your words when it is only his words", async () => {
-    for (const [extra, aside] of [[{ who: "partner" }, "the ask"], [{ why: "A writeup." }, "the ask"], [{}, "your words"]] as const) {
+  it("one ask's aside: the ask when it has a writeup or is not worded as he typed it, your words when it is", async () => {
+    // Talk, a backlog and agents file asks as his (who "owner"): only wordsTyped proves the words are his.
+    const cases = [
+      [{ who: "partner" }, "the ask"],
+      [{ why: "A writeup.", wordsTyped: true }, "the ask"],
+      [{}, "the ask"],
+      [{ wordsTyped: true }, "your words"],
+    ] as const;
+    for (const [extra, aside] of cases) {
       const one = mk("a-2", 30, extra);
       reads = [logs([])];
       openChatPeek(worker, () => facts({ ask: one, asks: [one] }));

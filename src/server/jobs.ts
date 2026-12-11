@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 
 import type { Need } from "../shared/board.js";
+import { ownerRunLine } from "../shared/machine-text.js";
 import { RIVET_NAME } from "../shared/names.js";
 import { isMoneyText } from "../shared/ops-cards.js";
 import { zoneClock } from "../shared/ops.js";
@@ -614,20 +615,20 @@ export class JobsStore {
     const at = dayTimeWords(run.at);
     const note = (title: string, ask: string) => outcome.notes.push({ id: `${JOB_NOTE_PREFIX}${job.id}-${run.id}`, title, ask });
     if (run.result === "skipped") {
-      if (job.spec.cards === "every") note(`${job.spec.name}: skipped`, `${run.line ?? "skipped"} (${at}).`);
+      if (job.spec.cards === "every") note(`${job.spec.name}: skipped`, runAt(run, at));
       return outcome;
     }
     if (run.result === "green") {
       const before = counted[counted.findIndex((one) => one.id === run.id) + 1];
       const wasRed = before?.result === "red" || before?.result === "missed";
       this.db.prepare("DELETE FROM job_cards WHERE job_id = ?").run(job.id);
-      if (wasRed) note(`${job.spec.name} is back to green`, `${run.line ?? "It passed."} (${at}).`);
-      else if (job.spec.cards === "every") note(`${job.spec.name}: green`, `${run.line ?? "It passed."} (${at}).`);
+      if (wasRed) note(`${job.spec.name} is back to green`, runAt(run, at));
+      else if (job.spec.cards === "every") note(`${job.spec.name}: green`, runAt(run, at));
       return outcome;
     }
     const card = this.card(job, run.id, runs, now);
     if (card) outcome.fresh.push(card);
-    else if (job.spec.cards === "every") note(`${job.spec.name}: still red`, `${runLine(run)} (${at}).`);
+    else if (job.spec.cards === "every") note(`${job.spec.name}: still red`, runAt(run, at, namesMoney(job, redStreak(runs))));
     return outcome;
   }
 
@@ -662,8 +663,7 @@ export class JobsStore {
     const job = this.all().find((one) => jobScheduleKey(one.id) === key);
     if (!job) return false;
     const streak = this.streak(job.id);
-    const words = [...streakWords(job, streak), job.spec.check ? checkWords(job.spec.check) : ""];
-    return streak.length > 0 && isMoneyText(...words);
+    return namesMoney(job, streak);
   }
 
   failing(): FailingSchedule[] {
@@ -741,6 +741,7 @@ export class JobsStore {
       runs,
       redStreak: streak.length,
       ...(streak.length ? { redSince: streak[streak.length - 1]!.at } : {}),
+      ...(namesMoney(job, streak) ? { money: true } : {}),
       owned: this.owned(jobScheduleKey(job.id)),
     };
   }
@@ -796,6 +797,12 @@ export function jobCardId(jobId: string, startRunId: string): string {
   return `${JOB_CARD_PREFIX}${createHash("sha256").update(`${jobId}\n${startRunId}`).digest("hex").slice(0, 16)}`;
 }
 
+/** A run's line for the owner (ownerRunLine), with its time: "It failed (Sat 7:00 am)." An ellipsis keeps its dots. */
+function runAt(run: JobRun, at: string, money = false): string {
+  return `${ownerRunLine(run, money).replace(/(?<!\.)\.$/, "")} (${at}).`;
+}
+
+/** A run's line as the Mac sent it, for a fix chat to read. */
 function runLine(run: JobRun): string {
   return run.line ?? (run.result === "missed" ? "It did not run." : "It failed.");
 }
@@ -842,9 +849,10 @@ const WAIT_DETAIL = "Nothing switches: it runs at its next time, on the plan tha
 function redCard(job: Stored, streak: readonly JobRun[], id: string, plansUrl: string | null): Need {
   const newest = streak[0]!;
   const first = streak[streak.length - 1]!;
-  const where = job.spec.check && !isUpCheck(job.spec.check) ? " Its last lines are on the Red jobs sheet." : "";
   const plans = plansUrl ? [{ label: "Plans", url: plansUrl }] : [];
   const failed = streak.find((run) => !run.limit);
+  // The sheet shows the run's line only; its last lines, when it has any, go to the fix chat (redDetail).
+  const where = job.spec.check && !isUpCheck(job.spec.check) && failed?.log?.length ? " Fix it gives a chat its last lines." : "";
   if (!failed) {
     const limit = newest.limit!;
     const other = PLAN_NAMES[limitOther(limit)];
@@ -867,7 +875,7 @@ function redCard(job: Stored, streak: readonly JobRun[], id: string, plansUrl: s
     id,
     kind: "decision",
     title: `${job.spec.name} is red`,
-    ask: `${runLine(failed)} (${dayTimeWords(failed.at)}).${streak.length > 1 ? ` Red ${streak.length} runs in a row.` : ""}${where}${newest.limit ? ` Its newest run did not run: ${limitWords(newest.limit)}` : ""}`,
+    ask: `${runAt(failed, dayTimeWords(failed.at), namesMoney(job, streak))}${streak.length > 1 ? ` Red ${streak.length} runs in a row.` : ""}${where}${newest.limit ? ` Its newest run did not run: ${limitWords(newest.limit)}` : ""}`,
     since: first.finishedAt ?? first.at,
     schedule: jobScheduleKey(job.id),
     options: [
@@ -897,7 +905,7 @@ function lookCard(job: Stored, streak: readonly JobRun[], id: string, look: Plan
     id,
     kind: "decision",
     title: `${job.spec.name} is red`,
-    ask: `${runLine(failed).replace(/\.$/, "")} (${dayTimeWords(failed.at)}).${streak.length > 1 ? ` Red ${streak.length} runs in a row.` : ""} The look into it didn't start: ${limitWords(look)}${look.connected ? ` Use ${other} for this job?` : ""}`,
+    ask: `${runAt(failed, dayTimeWords(failed.at), namesMoney(job, streak))}${streak.length > 1 ? ` Red ${streak.length} runs in a row.` : ""} The look into it didn't start: ${limitWords(look)}${look.connected ? ` Use ${other} for this job?` : ""}`,
     since: first.finishedAt ?? first.at,
     schedule: jobScheduleKey(job.id),
     options: look.connected
@@ -916,8 +924,18 @@ function lookCard(job: Stored, streak: readonly JobRun[], id: string, look: Plan
 
 /** What Rivet gets with the answer: enough to open the fix with `rivet fix schedule <key>`. */
 /** A job's words and every line and log of its streak. */
-function streakWords(job: Stored, streak: JobRun[]): string[] {
+function streakWords(job: Stored, streak: readonly JobRun[]): string[] {
   return [job.spec.name, job.spec.words, ...streak.flatMap((run) => [run.line ?? "", ...(run.log ?? [])])];
+}
+
+/** What the card's quiet rule (loud) reads: the streak's words and the job's check. */
+function loudWords(job: Stored, streak: readonly JobRun[]): string[] {
+  return [...streakWords(job, streak), job.spec.check ? checkWords(job.spec.check) : ""];
+}
+
+/** Whether a red streak names money as the card's quiet rule reads it, so the owner's plain line says so too. */
+function namesMoney(job: Stored, streak: readonly JobRun[]): boolean {
+  return streak.length > 0 && isMoneyText(...loudWords(job, streak));
 }
 
 /** What Rivet gets for a red streak: its newest real failure's detail, or the limit's when the streak is only limits. */

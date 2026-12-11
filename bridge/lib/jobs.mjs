@@ -298,13 +298,44 @@ export function chatArgs(id, run, spec, paths) {
 
 /**
  * The job's command line: node and job-run.mjs with the job id and its cron, which job-run checks the time against.
+ * node is a path that outlives a Homebrew upgrade, never the versioned keg the bridge's own node resolves to.
  * @param {JobDeps} deps @param {string} id @param {string} cron
  */
 export function programArgs(deps, id, cron) {
   const jobRun = deps.jobRun ?? JOB_RUN;
   if (!SAFE_PATH.test(deps.nodeBin) || !SAFE_PATH.test(jobRun) || !JOB_ID_RE.test(id)) throw new Error("the job runner's path is not a plain path");
   if (!launchdCron(cron)) throw new Error("its schedule could not be read");
-  return [deps.nodeBin, jobRun, id, "--launchd", cron];
+  return [stableNode(deps.nodeBin), jobRun, id, "--launchd", cron];
+}
+
+const CELLAR = /^(.+)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/;
+
+/**
+ * scripts/stable-node.mjs's rule, here because the installed bridge cannot import from the repository's scripts:
+ * a Cellar node is named by its formula's link (bin first for `node`, opt first for a versioned formula) when that is
+ * the same binary, or, once the keg is gone (the bridge outlived an upgrade), the same formula; any other node comes
+ * back as given. @param {string} node @returns {string}
+ */
+export function stableNode(node, real = fs.realpathSync) {
+  const match = CELLAR.exec(node);
+  if (!match) return node;
+  const [, prefix, formula] = match;
+  const read = (/** @type {string} */ file) => {
+    try {
+      return real(file);
+    } catch {
+      return null;
+    }
+  };
+  const target = read(node);
+  const kegs = path.join(prefix, "Cellar", formula) + "/";
+  const fits = (/** @type {string} */ link) => {
+    const found = read(link);
+    return found !== null && (target === null ? found.startsWith(kegs) : found === target);
+  };
+  const bin = path.join(prefix, "bin", "node");
+  const opt = path.join(prefix, "opt", formula, "bin", "node");
+  return (formula === "node" ? [bin, opt] : [opt, bin]).find(fits) ?? node;
 }
 
 /** A cron the server could have sent and launchd can hold. @param {unknown} cron */

@@ -318,6 +318,51 @@ describe("JobsStore", () => {
     expect(ran("j-bbbbbbbb", "red", new Date(SAT_7AM.getTime() + 48 * HOUR)).notes).toEqual([expect.objectContaining({ title: "Notes app up: still red" })]);
   });
 
+  it("keeps a raw error in a run's line off the card and notes, and gives it whole to the fix chat", () => {
+    const raw = "The check could not run: ENOENT: no such file or directory, open '/x/repo/package.json'";
+    store.create("j-eeeeeeee", check({ cards: "every" }), SAT_7AM);
+    const red = ran("j-eeeeeeee", "red", SAT_7AM, raw);
+    expect(red.fresh[0]!.ask).toBe(`It failed (${dayTimeWords(SAT_7AM)}).`);
+    expect(store.failing()[0]!.detail).toContain(raw);
+    const later = new Date(SAT_7AM.getTime() + 24 * HOUR);
+    expect(ran("j-eeeeeeee", "red", later, "{\"code\":1}").notes).toEqual([expect.objectContaining({ title: "Notes app up: still red", ask: `It failed (${dayTimeWords(later)}).` })]);
+    const green = new Date(SAT_7AM.getTime() + 48 * HOUR);
+    expect(ran("j-eeeeeeee", "green", green, "Passed: TypeError: x is not a function").notes).toEqual([expect.objectContaining({ ask: `It passed (${dayTimeWords(green)}).` })]);
+    // A sentence with a colon in it stays as it came, its full stop moved after the time.
+    const sentence = new Date(SAT_7AM.getTime() + 72 * HOUR);
+    expect(ran("j-eeeeeeee", "red", sentence, "Failed: 2 of 9 sims out of range.").fresh[0]!.ask).toBe(`Failed: 2 of 9 sims out of range (${dayTimeWords(sentence)}).`);
+    const skip = new Date(SAT_7AM.getTime() + 96 * HOUR);
+    const skipped = start("j-eeeeeeee", skip);
+    if (!skipped?.go) throw new Error("did not start");
+    expect(finish("j-eeeeeeee", skipped.run, "skipped", skip, "skipped: SQLITE_BUSY: database is locked").outcome?.notes).toEqual([
+      expect.objectContaining({ title: "Notes app up: skipped", ask: `It was skipped (${dayTimeWords(skip)}).` }),
+    ]);
+    // A look card says the check's line the same way.
+    store.create("j-ffffffff", check({ name: "Lint", check: { script: "memory:lint", where: "mac", onRed: "look" } }), SAT_7AM);
+    const lint = start("j-ffffffff", SAT_7AM);
+    if (!lint?.go) throw new Error("did not start");
+    finish("j-ffffffff", lint.run, "red", SAT_7AM, "Failed: TypeError: x is not a function");
+    expect(store.look("j-ffffffff", { run: lint.run, state: "look", usage: 10 }, SAT_7AM)?.go).toBe(true);
+    const line = "Failed: TypeError: x is not a function The look into it didn't start: Claude is at its limit until 3 pm.";
+    const limit = { plan: "claude", until: "3 pm", connected: false } as const;
+    expect(store.report("j-ffffffff", lint.run, "red", line, undefined, SAT_7AM, taskReportSchema.parse({ run: lint.run, state: "red", line, limit }).limit).status).toBe(200);
+    expect(store.failing().find((one) => one.scheduleId === "job-j-ffffffff")!.need.ask).toBe(`It failed (${dayTimeWords(SAT_7AM)}). The look into it didn't start: Claude is at its limit until 3 pm.`);
+  });
+
+  it("points to the fix chat's last lines only when the run has a log, and says a money red is about money", () => {
+    const sums: Partial<JobSpec> = { name: "Nightly sums", words: "check the money sums add up", check: { script: "memory:lint", where: "mac", onRed: "card" } };
+    store.create("j-gggggggg", check(sums), SAT_7AM);
+    const red = start("j-gggggggg", SAT_7AM);
+    if (!red?.go) throw new Error("did not start");
+    store.finish("j-gggggggg", { run: red.run, state: "red", line: "Failed: ELIFECYCLE Command failed with exit code 1.", log: ["sums off by 3"] }, SAT_7AM);
+    expect(store.failing()[0]!.need.ask).toBe(`It failed, and it is about money (${dayTimeWords(SAT_7AM)}). Fix it gives a chat its last lines.`);
+    expect(store.list(SAT_7AM).jobs[0]!.money).toBe(true);
+    // An ellipsis keeps its dots; a run with no log gets no pointer.
+    store.create("j-hhhhhhhh", check({ ...sums, name: "Lint", words: "lint the notes" }), SAT_7AM);
+    expect(ran("j-hhhhhhhh", "red", SAT_7AM, "Still waiting on the lint...").fresh[0]!.ask).toBe(`Still waiting on the lint... (${dayTimeWords(SAT_7AM)}).`);
+    expect(store.list(SAT_7AM).jobs.find((job) => job.id === "j-hhhhhhhh")!.money).toBeUndefined();
+  });
+
   it("keeps an answered card off until a green run, and files none while someone is on it", () => {
     store.create("j-cccccccc", check(), SAT_7AM);
     const red = ran("j-cccccccc", "red", SAT_7AM);
@@ -476,7 +521,8 @@ describe("JobsStore", () => {
       id: store.failing()[0]!.need.id,
       kind: "decision",
       title: `${check().name} is red`,
-      ask: `3 tests failed The look into it: the parser went. (${dayTimeWords(SAT_7AM)}). Its last lines are on the Red jobs sheet.`,
+      // A run with no log has no last lines to point to.
+      ask: `3 tests failed The look into it: the parser went (${dayTimeWords(SAT_7AM)}).`,
       since: SAT_7AM.toISOString(),
       schedule: "job-j-pppppppp",
       options: [{ label: "Fix it", recommended: true }, { label: "Leave it", detail: "No new card until it goes green and then red again." }],

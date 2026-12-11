@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 const SCRIPT = fileURLToPath(new URL("../../scripts/launchd-path.sh", import.meta.url));
 
@@ -67,4 +69,35 @@ test("a launchd PATH drops Codex's per-run temp dirs and its package's codex-pat
     ]),
     `/opt/homebrew/bin:${home}/tmp/bin:/usr/bin`,
   );
+});
+
+test("a launchd PATH drops Homebrew's versioned keg folders, which an upgrade deletes", () => {
+  const run = (entries) => execFileSync("/bin/bash", ["-c", `. "$1"; launchd_path "$2"`, "test", SCRIPT, entries.join(":")], { encoding: "utf8", env: { HOME: "/home/robot" } });
+  assert.equal(
+    run([
+      "/opt/homebrew/Cellar/node/25.2.1/bin",
+      "/usr/local/Cellar/node@22/22.1.0/bin/",
+      "/opt/homebrew/bin",
+      "/opt/homebrew/opt/node@22/bin",
+      "/srv/Cellars/bin",
+      "/srv/Cellar/bin",
+      "/usr/bin",
+    ]),
+    "/opt/homebrew/bin:/opt/homebrew/opt/node@22/bin:/srv/Cellars/bin:/srv/Cellar/bin:/usr/bin",
+  );
+});
+
+test("every installer that looks node up cleans its PATH first, so its plist never names a keg", () => {
+  const scripts = dirname(SCRIPT);
+  const installers = readdirSync(scripts).filter((name) => /^install-.*\.sh$/.test(name));
+  let checked = 0;
+  for (const name of installers) {
+    const text = readFileSync(join(scripts, name), "utf8");
+    const found = text.indexOf("command -v node");
+    if (found < 0) continue;
+    const cleaned = text.indexOf('PATH="$(launchd_path "$PATH")"');
+    assert.ok(cleaned >= 0 && found > cleaned, `${name} looks node up only after launchd_path`);
+    checked += 1;
+  }
+  assert.ok(checked > 0, "no installer looks node up");
 });

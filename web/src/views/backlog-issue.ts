@@ -8,6 +8,7 @@ import { h, ICONS, svg } from "../dom.js";
 import { app, changed as appChanged } from "../state.js";
 import { projectName } from "../backlog-logic.js";
 import { startDraft } from "./chat.js";
+import { quoted } from "./discuss.js";
 import { lockedLine } from "./plan-lock.js";
 import { flash } from "./toast.js";
 import { leaveTallSheet } from "./sheet.js";
@@ -183,7 +184,8 @@ export function openIssuePage(content: HTMLElement, list: HTMLElement[], open: I
   }
 
   function askRivet(): void {
-    const prefix = `About ${repo} #${issue}: ${shownTitle()} — `;
+    // The title quoted, so where the author's words end is known when the line is read back (hisWords).
+    const prefix = `About ${repo} #${issue}: ${quoted(shownTitle())} — `;
     leaveTallSheet(() => {
       const named = startDraft(prefix);
       app.tab = "chat";

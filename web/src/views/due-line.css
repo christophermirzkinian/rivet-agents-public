@@ -17,6 +17,11 @@
   color: var(--apricot);
 }
 
+/* A failed read: the clock greys, late or not, so it never looks current (its label says which). */
+.chat-due.is-stale {
+  color: var(--muted);
+}
+
 .chat-due-list {
   margin: 0;
   padding: 0;

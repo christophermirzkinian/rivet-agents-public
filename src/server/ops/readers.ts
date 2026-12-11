@@ -42,13 +42,30 @@ function oldest(times: readonly (string | null)[]): string | null {
   return [...(times as string[])].sort()[0] ?? null;
 }
 
+/** launchd's late start and the bridge's minute read, past a loaded job's first due run (as the email sweep's). */
+const FIRST_PASS_MARGIN_MS = 10 * 60_000;
+
+/**
+ * A job loaded again (switched on, or the Mac restarted) keeps its runs from before, and with RunAtLoad false its first
+ * pass comes one interval or calendar time later (`firstDue`, from the bridge's `loaded`): until then and a margin it
+ * owes nothing, and has said nothing either, so an open record stays open. Bounded: a sighting timed ahead of now, a due time before it, or one further from it than the reader's
+ * own window is none, and past the margin a job launchd never fires still reads by its old runs.
+ */
+function loadedOwesNothing(schedule: Schedule, freshMs: number, now: number): boolean {
+  const loaded = schedule.loaded ? Date.parse(schedule.loaded) : NaN;
+  const due = schedule.firstDue ? Date.parse(schedule.firstDue) : NaN;
+  if (!Number.isFinite(loaded) || !Number.isFinite(due) || ahead(schedule.loaded, now)) return false;
+  return due >= loaded && due - loaded <= freshMs && now < due + FIRST_PASS_MARGIN_MS;
+}
+
 /**
  * A haiku reader from its launchd job. Null for nothing to judge: no such job, the job switched off in Scheduled, one whose
  * failing runs already have their own red (schedules.failing), or one with no finished run read yet (launchd says
  * nothing of a job until its next run after a restart) unless that first run is still going past the reader's window.
  * A run with no log written yet has no start time of its own: `runningSeen` is when the server first saw it running.
  * Its log is written on every pass, so runs with no log written
- * since are passes that wrote nothing. Its times are the Mac's own clock, so one far ahead is a wrong clock.
+ * since are passes that wrote nothing. Its times are the Mac's own clock, so one far ahead is a wrong clock. A job loaded
+ * again has nothing to judge until its first pass is due (loadedOwesNothing).
  */
 export function haikuReading(schedule: Schedule | undefined, failing: boolean, freshMs: number, now: Date, runningSeen: number | null = null): ReaderReading | null {
   if (!schedule || !schedule.on || failing) return null;
@@ -59,6 +76,8 @@ export function haikuReading(schedule: Schedule | undefined, failing: boolean, f
     .sort()
     .at(-1) ?? null;
   if ([schedule.lastRun?.at, ...runs.map((run) => run.at)].some((time) => ahead(time, at))) return { at: good, wrong: AHEAD };
+  // Nothing to judge, never a fine reading: a reload is no pass, so it must not settle a record already open.
+  if (loadedOwesNothing(schedule, freshMs, at)) return null;
   const finished = runs.length > 0 || schedule.lastRun?.result === "ok" || schedule.lastRun?.result === "failed" || schedule.lastRun?.result === "skipped";
   // Its first run since a restart still going after the reader's whole window is a hung run, not a restart.
   const started = schedule.lastRun?.result !== "running" ? null : schedule.lastRun.at ? Date.parse(schedule.lastRun.at) : runningSeen;
