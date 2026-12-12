@@ -11,7 +11,7 @@ import { button, h } from "../dom.js";
 import { failedWords } from "./reading.js";
 import { opsData, refreshOps } from "../ops-data.js";
 import { app, changed, go, navStamp } from "../state.js";
-import { TYPED, typedEnd } from "../rivet-words.js";
+import { typedEnd, typedLine } from "../rivet-words.js";
 import { useTap } from "../usage.js";
 import { showAnswered } from "./answered.js";
 import { comingRowRepo, shownComing } from "./board.js";
@@ -168,6 +168,12 @@ const KIND_LABEL: Record<string, string> = {
 
 const KIND_TONE: Record<string, string> = { card: "bad", pr: "info", worker: "warn", timeline: "info" };
 
+/** A hit's title, the end of it that is his own words as he typed them. */
+function titleOf(item: SearchItem): HTMLElement {
+  const title = typedLine(item.title, item.titleTyped);
+  return h("span", { class: "srch-title", attrs: title.attrs }, ...title.children);
+}
+
 /** Every local source's items; a source that throws is left out, and its name added to `failed` when given. */
 export async function localItems(query = "", failed?: string[]): Promise<SearchItem[]> {
   const all = await Promise.all(
@@ -287,7 +293,7 @@ export function mount(el: HTMLElement): void {
             "button",
             { class: "srch-hit box", attrs: { type: "button", "data-use": item.kind === "reply" ? "search.hit.answer" : item.kind === "chat" ? "search.hit.agent" : item.kind === "message" ? "search.hit.chat" : `search.hit.${item.kind}` }, on: { click: () => openTarget(item.open) } },
             h("span", { class: `srch-kind t-${KIND_TONE[item.kind] ?? "idle"}` }, KIND_LABEL[item.kind] ?? "Result"),
-            h("span", { class: "srch-title", attrs: item.titleTyped ? { [TYPED]: "" } : {} }, item.title),
+            titleOf(item),
             item.detail ? h("span", { class: "srch-detail" }, ...typedEnd(item.detail, item.detailTyped)) : null,
           ),
         ),

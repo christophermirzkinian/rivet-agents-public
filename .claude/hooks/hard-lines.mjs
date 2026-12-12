@@ -723,6 +723,7 @@ function parse(src, asText = false, depth = 0) {
       readsFile = false;
       if (record && (patternEnd || patternNext)) record.pattern = true;
       if (record && (arith || arithAt.length > 0 || arrayNext || testOpen)) record.loose = true;
+      if (record && (arith || arithAt.length > 0)) record.math = true;
       if (record && globbed) record.globbed = true;
       globbed = false;
       redirected = false;
@@ -872,6 +873,14 @@ function parse(src, asText = false, depth = 0) {
         endCommand(false); // a case pattern's end: `x) cmd;;`
         patternNext = false;
         i += 1;
+      } else if (names && c === "(" && word !== null && word !== "=" && loopList(words) && listGroup(src, i) > i) {
+        // Names only: in a `for`/`select` word list, a `(…)` joined to a word is a zsh glob qualifier or a zsh or
+        // extglob group (`~/r/*(/)`, `*.(js|ts)`, `@(a|b)`), part of the word, not a subshell: the words after it are
+        // still the list. One that may run code (zsh's `e` and `+` qualifiers, and zsh's `=(…)`, which runs
+        // its group) is read as before.
+        const end = listGroup(src, i);
+        append(src.slice(i, end + 1));
+        i = end + 1;
       } else if (c === "(" || c === ")") {
         // A `(` after a command word: `cat() …`, `cat ()`, `a=(…)`; not after reserved words alone (`if ( … )`).
         if (c === "(" && ((word !== null && (quoted || !LEADING.has(word))) || !lead)) defines = true;
@@ -1637,9 +1646,122 @@ function walksHome(head, args) {
   });
 }
 
+// A `for` or `select` loop's words: its variables (`for f in`, zsh's `for k v in`), then `in`, then the word list.
+// `listAt(words)` is the list's first index, or -1 when the words are no such loop (`for ((…))`, zsh's `for f (…)`).
+const LOOP_VAR = /^[A-Za-z_]\w*$/;
+function listAt(words) {
+  const k = words.findIndex((w) => !LEADING.has(w));
+  if (k < 0 || (words[k] !== "for" && words[k] !== "select")) return -1;
+  const at = words.indexOf("in", k + 2);
+  return at > k + 1 && words.slice(k + 1, at).every((w) => LOOP_VAR.test(w)) ? at + 1 : -1;
+}
+// The words being read are a loop's word list: its variables and `in` are read already.
+const loopList = (words) => listAt(words) >= 0;
+// The `)` closing the `(` at `at` in a loop's word list when the group is a plain zsh glob qualifier or zsh/extglob
+// group: no blank, quote, `$`, backtick, backslash, nested paren, brace, bracket (a `[n,m]` qualifier's numbers are
+// arithmetic, which runs `$(…)`), `;`, `&`, `<` or `>`. A group zsh may read
+// as qualifiers (any with no `|`, wherever it stands, since an expansion after it may come out empty and `~` is a
+// qualifier delimiter while extendedglob is off; or a `(#…)` flag group) also holds no `e` and no `+` but before a
+// digit (`*(m+7)`): zsh's `e:…:` and `+cmd` qualifiers run code. Else -1, and the `(` opens a group as it does
+// outside a loop's list.
+function listGroup(src, at) {
+  const close = src.indexOf(")", at + 1);
+  if (close <= at) return -1;
+  const body = src.slice(at + 1, close);
+  if (!/^[^\s'"`$()\\;&<>{}[\]]*$/.test(body)) return -1;
+  const qualifiers = body.startsWith("#") || !body.includes("|");
+  return qualifiers && /e|\+(?!\d)/.test(body) ? -1 : close;
+}
+// Programs that run no word they are given and read no code from a pipe, stdin or a file: a loop variable given to
+// one is data. Every other program may run one (a runner, an interpreter, a shell, a tool with a hook, a plugin or
+// a config, `rg --pre`). LOOP_READS write no file either; the rest of LOOP_PLAIN may.
+const LOOP_READS = new Set([
+  "echo", ":", "true", "false", "sleep", "cd", "pwd", "pushd", "popd", "ls", "cat", "head", "tail", "wc", "grep",
+  "egrep", "fgrep", "cut", "tr", "paste", "column", "comm", "diff", "cmp", "stat", "file", "du", "df", "basename",
+  "dirname", "realpath", "readlink", "jq", "nl", "fold", "rev", "od", "hexdump", "strings", "date", "shasum",
+  "sha256sum", "md5", "md5sum",
+]);
+const LOOP_PLAIN = new Set([
+  ...LOOP_READS, "mkdir", "rmdir", "rm", "cp", "mv", "ln", "touch", "chmod", "chown", "chgrp", "truncate", "gzip", "zcat",
+  "bzip2", "xz", "curl", "tee",
+]);
+// zsh builtins that may read a word as arithmetic (a test's `-eq` or `-t`, `printf '%d'` or `%*s`, `return n`) or
+// as a name with a subscript (`-v`), and arithmetic runs `$(…)` in a subscript, also one held in a variable's value
+// (`x='a[$(…)]'; (( x ))`). test and printf pass only in forms that read no arithmetic; the rest with numbers alone.
+const LOOP_MATH = new Set(["print", "printf", "test", "[", "[[", "return", "exit", "logout", "bye", "break", "continue", "wait", "shift", "kill", "umask", "ulimit", "limit", "unlimit"]);
+// test's operators that read no arithmetic: file and string tests.
+const TEST_OPS = /^(?:-[abcdefghknoprsuwxzLOGNS]|-nt|-ot|-ef)$/;
+// sort's flags that name no output file and no program (a long one written out in full: sort takes any prefix).
+const SORT_SAFE = /^(?:-[bcdfghiMnrRsuVz]+|-[kt].*|--(?:numeric-sort|reverse|unique|ignore-case|ignore-leading-blanks|human-numeric-sort|version-sort|general-numeric-sort|month-sort|stable|check|dictionary-order|zero-terminated|key=.+|field-separator=.+))$/;
+// Programs that put a runnable file in place: a later plain name may run it from a directory on the PATH.
+// GNU's g-named ones (`gcp`, `gln`), archive tools that keep a file's modes, and link count too.
+const COPIERS =
+  /^(?:g?(?:cp|mv|ln|link|install|tee|dd|split|csplit|tar)|rsync|ditto|chmod|gchmod|pax|cpio|scp|unzip|patch|wget|curl|bsdtar|zip|7zz?|7za|xar|jar|aa|hdiutil|gunzip|bunzip2|unxz|arch|script|sandbox-exec)$/;
+// git's commands that write nothing a later command may run.
+const GIT_READS = /^(?:status|log|show|diff|rev-parse|ls-files|ls-tree|describe|blame|shortlog|cat-file|branch|fetch)$/;
+// Programs that may run a word, a pipe or a file they are given as a program or as code: runners and wrappers,
+// shells, interpreters and build tools, editors and pagers, zsh builtins that set names or functions, database and
+// calculator shells. A loop variable given to one of these is not taken for data; one given to any other program
+// named plainly is (`sips -g pixelWidth "$f"`, `ffmpeg -i "$f" …`, `unzip -o "$f"`).
+const LOOP_RUNNERS = new RegExp(
+  "^(?:" +
+    [
+      "eval|exec|command|builtin|source|\\.|su|sudo|doas|env|xargs|gxargs|parallel|sem|nohup|time|timeout|gtimeout",
+      "nice|renice|ionice|stdbuf|unbuffer|flock|sched|arch|caffeinate|sandbox-exec|coproc|noglob|nocorrect|repeat",
+      "trap|script|expect|tmux|screen|at|batch|watch|ssh|scp|sftp|rsync|mosh|open|xdg-open|osascript|automator",
+      "shortcuts|launchctl|xcrun|chroot|nsenter|unshare|setsid|runuser|sg|newgrp|systemd-run|docker|podman|nerdctl",
+      "kubectl|lima|limactl|colima|orb|orbctl|vagrant|multipass|fly|flyctl|heroku|gcloud|aws|az|lldb|gdb|dtrace|dtruss",
+      "strace|ltrace|valgrind|perf|hyperfine|entr|watchexec|nodemon|concurrently|npm-run-all|run-s|run-p|turbo|nx|lerna",
+      "make|gmake|bmake|cmake|ninja|just|rake|gradle|gradlew|mvn|ant|cargo|go|java|deno|bun|tsx|ts-node|esno|vite-node",
+      "uv|uvx|pipx|pip\\d*(?:\\.\\d+)?|poetry|pdm|hatch|bundle|bundler|gem|brew|asdf|mise|rbenv|pyenv|nvm|fnm|volta",
+      "direnv|op|doppler|aws-vault|retry|pueue|nq|tsp|firejail|taskset|chrt|numactl|cpulimit|trickle|rlwrap|faketime",
+      "fakeroot|proxychains4?|torsocks|xvfb-run|dbus-run-session|ssh-agent|gh|git|crontab|defaults|security",
+      "vim?|nvim|view|ex|ed|emacs|emacsclient|nano|pico|less|more|most|man|sqlite3|psql|mysql|redis-cli|mongosh|dc|bc",
+      "m4|tclsh|wish|rscript|r|julia|php|lua|csh|tcsh|fish|mksh|yash|busybox|toybox|alias|unalias|functions",
+      "autoload|zmodload|emulate|export|typeset|declare|local|readonly|integer|float|set|setopt|unsetopt|zle|bindkey",
+      "hash|enable|disable|fc|zargs|zstyle|zcompile|zparseopts|vared|getopts|read|let|printf|print|sed|g?sed|[gmn]?awk",
+      "find|gfind|fd|rg|sort|npx|pnpx|bunx|npm|pnpm|yarn|corepack|node|swift",
+      "genv|gnohup|gnice|gstdbuf|gchroot|gtime|gflock|apply|lockf|taskpolicy|leaks|malloc_history|xctrace|instruments",
+      "cross-env|env-cmd|dotenv|c8|nyc|chronic|ifne|pkexec|chpst|setpriv|prlimit|cgexec|dotnet|mono|wine|zip|gzexe",
+      "rustup|conda|mamba|micromamba|pipenv|pm2|forever|nodenv|jenv|goenv|rbenv|pixi|rye|ccache|sccache|distcc",
+      "reattach-to-user-namespace|envchain|cross-env-shell|dotenvx|infisical|sops|firebase|nix|nix-shell|scan-build",
+      "fzf|socat|sshpass|pee|mispipe|lckdo|bwrap|xcodebuild|pwsh|elixir|erl|escript|installer|start-server-and-test",
+      "onchange|tsc-watch|chokidar|concurrently|wait-on",
+    ].join("|") +
+    ")$",
+);
+// A flag whose value may be a program, code or a file of code (`--pre`, `--exec`, `-e`, `-c`, `-x`): a built word as
+// its value, or joined to any flag (`--x="$f"`), is not taken for data.
+const LOOP_CODE_FLAG =
+  /^-(?:-?[\w-]*(?:exec|command|cmd|program|prog|shell|pager|editor|hook|plugin|require|import|load|eval|script|filter|wrapper|interp|rsh|ssh|proxy|helper|askpass|config|rcfile|init|module|pre|post|use|run|with|compiler|launcher|tool|cc|preview|bind|become|success|fail)[\w-]*|[A-Za-z\d]*[ecxXIFSLEB][A-Za-z\d]*)$/;
+// Long options a program may take by any unique prefix (`--to-com` for `--to-command`): a part of the flag's name
+// that starts one of LOOP_CODE_FLAG's words is read as that word.
+const LOOP_CODE_WORDS =
+  "exec command cmd program prog shell pager editor hook plugin require import load eval script filter wrapper interp rsh ssh proxy helper askpass config rcfile init module pre post use run with compiler launcher tool preview bind become success fail".split(" ");
+const codeFlag = (w) =>
+  LOOP_CODE_FLAG.test(w) || (/^--[a-z]/i.test(w) && w.slice(2).split(/[-_]/).some((p) => p.length > 1 && LOOP_CODE_WORDS.some((k) => k.startsWith(p.toLowerCase()))));
+// Package-manager subcommands that run a word or a script by name, run in each workspace, install or link a package
+// (its own scripts and bins), a package's own creator, or set a config or script a later run reads.
+const NPM_RUNS =
+  /^(?:exec|x|dlx|create|init|innit|explore|config|c|set|get|env|run|run-script|rs|r|rum|urn|dev|recursive|m|multi|workspace|workspaces|w|add|a|install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|install-clean|ci|clean-install|ic|sit|install-test|it|install-ci-test|cit|link|ln|unlink|update|udpate|up|upgrade|rebuild|rb|pkg|set-script|patch|patch-commit|import|global|g|pack|publish|why|node|setup|plugin|plugins|constraints|pm)$/;
+// npm subcommands that read and print, or run a package's own script with the words as its data. npm takes any
+// unique prefix of a subcommand, so any other npm subcommand given a built word is refused.
+const NPM_READS = /^(?:test|t|tst|start|stop|restart|ls|list|ll|la|view|v|info|show|outdated|audit|doctor|explain|fund|query|prefix|root|search)$/;
+// A package script run by name: the words after it are the script's, read like any program's.
+const NPM_SCRIPTS = /^(?:test|t|tst|start|stop|restart)$/;
+// Python modules that read a file the loop names as tests or code to check, and run no word as a program.
+const PY_MODULES = /^(?:unittest|pytest|py_compile|compileall|json\.tool|tabnanny|doctest)$/;
+// Names of the environment's a program may read as a program, a folder to run or load from, or its options.
+const ENV_PROGRAM =
+  /^(?:NULLCMD|READNULLCMD|STTY|FCEDIT|TMOUT|PERIOD|POSTEDIT|TIMEFMT|SPROMPT|R?PROMPT\w*|TERM\w*|MAIL\w*|HIST\w*|(?:BASH|ZSH|COMP)\w*|\w*_CMDS?|PATH|HOME|TMPDIR|TMP|TEMP|SHELL|PAGER|MANPAGER|EDITOR|VISUAL|BROWSER|TERMINAL|ENV|BASH_ENV|ZDOTDIR|IFS|CDPATH|FPATH|PROMPT_COMMAND|PS\d|CC|CXX|LD|AR|CFLAGS|LDFLAGS|ALL_PROXY|HTTPS?_PROXY|(?:GIT|LESS|LD|DYLD|NODE|NPM|PNPM|YARN|BUN|DENO|PYTHON|PERL|RUBY|GEM|BUNDLE|SSH|SUDO|XDG|MAKE|DOCKER|CURL|JAVA|CARGO|RUST|GO|CLAUDE|HOMEBREW)\w*|\w*_(?:ASKPASS|COMMAND|EDITOR|PAGER|SHELL|PATH|HOME|DIR|OPTIONS|OPTS|HOOKS?|PROGRAM|CMD))$/;
+// Programs that read a script file: given the loop's own variable alone, they read the list word as a script.
+const LOOP_SCRIPTS = /^(?:source|\.|node|swift|osascript|expect|(?:python|perl|ruby|php|lua|tclsh)[\d.]*)$/;
+// zsh parameters with a meaning of their own (a lookup path, a hook, a function or command table, a prompt).
+const ZSH_SPECIAL = /^(?:path|fpath|cdpath|manpath|module_path|mailpath|psvar|prompt|rprompt|ps\d|options|commands|functions|aliases|galiases|saliases|builtins|reswords|nameddirs|userdirs|parameters|widgets|watch|histchars|signals|\w+_functions|dis_\w+)$/;
+
 /**
- * The line read again for glob-name alone, with `names` on: { records, opaque }, or null past the read's limits. The
- * shared read's state (readable()) comes back as it was, so no other rule sees this one.
+ * The line read again for glob-name alone, with `names` on: { records, opaque, split, bare }, or null past the read's
+ * limits. The shared read's state (readable()) comes back as it was, so no other rule sees this one.
  */
 function nameRecords(command) {
   const saved = { assigned, resolved };
@@ -1648,7 +1770,7 @@ function nameRecords(command) {
   split = false;
   try {
     const records = read(command);
-    return records && { records, opaque, split };
+    return records && { records, opaque, split, bare: bareWrapper };
   } finally {
     names = false;
     opaque = false;

@@ -3,7 +3,7 @@ import "./desktop.css";
 import { APP_NAME, RIVET_NAME } from "../../../src/shared/names.js";
 import { undoLast } from "./feed.js";
 import { DESK_QUERY, typing } from "../desk.js";
-import { forgetLayout, paneOpen, readLayout, toggleFocus, togglePane, WIDE_RAIL_QUERY, writeLayout, type Pane } from "../desk-layout.js";
+import { forgetLayout, paneOpen, readLayout, togglePane, WIDE_RAIL_QUERY, writeLayout, type Pane } from "../desk-layout.js";
 import { agentName } from "../cloud-agent.js";
 import * as cmd from "../command-api.js";
 import { h, ICONS, keepFocus, modalOpen, svg } from "../dom.js";
@@ -15,7 +15,7 @@ import * as chat from "./chat.js";
 import * as decide from "./decide-sheet.js";
 import * as home from "./home.js";
 import * as more from "./more.js";
-import { applyWidths, MIN_CARD, PANE_ICONS, paneFold, paneGrip, paneStrip, updateLayout } from "./panes.js";
+import { applyWidths, MIN_CARD, paneFold, paneGrip, paneStrip, updateLayout } from "./panes.js";
 import { menuButton, menuList } from "./menu.js";
 import { keepAsks } from "./your-asks.js";
 import * as search from "./search.js";
@@ -72,7 +72,6 @@ export function mountShell(root: HTMLElement): () => void {
     return shown ? VIEWS[shown].refresh?.() : undefined;
   });
   const toggle = (pane: Pane) => updateLayout((layout) => togglePane(layout, pane, railWide?.matches ?? false));
-  const focus = () => updateLayout(toggleFocus);
   const chatGrip = paneGrip(
     "chat",
     "chat",
@@ -89,7 +88,7 @@ export function mountShell(root: HTMLElement): () => void {
     // On a wide window chat lives alongside, so the Chat tab (a notification's, say) opens it there, beside the home screen.
     if (desk && app.tab === "chat") {
       app.tab = "progress";
-      writeLayout({ ...readLayout(), focus: false, chat: true });
+      writeLayout({ ...readLayout(), chat: true });
     }
     const layout = readLayout();
     const isWide = railWide?.matches ?? false;
@@ -97,11 +96,10 @@ export function mountShell(root: HTMLElement): () => void {
     root.classList.toggle("chat-open", open("chat"));
     root.classList.toggle("chat-collapsed", desk && !open("chat"));
     root.classList.toggle("rail-icons", desk && !open("rail"));
-    root.classList.toggle("desk-focus", desk && layout.focus);
     applyWidths(desk ? layout : null);
     // A redraw keeps the keyboard on the header or rail control it was on (dom.ts keepFocus).
     const refocus = [keepFocus(header), keepFocus(tabs), keepFocus(side)];
-    renderHeader(header, desk, layout.focus, focus);
+    renderHeader(header, desk);
     renderTabs(tabs, desk, open("chat"), () => toggle("chat"), open("rail"), () => toggle("rail"));
     side.setAttribute("aria-label", `Chat with ${agentName()}`);
     // The tab view swaps first: widening on the Chat tab must let go of chat before the side column mounts it, and so
@@ -140,13 +138,12 @@ export function mountShell(root: HTMLElement): () => void {
     }
     for (const put of refocus) put();
   };
-  const KEY_USE: Record<string, string> = { "/": "shell.key.search", "?": "shell.key.shortcuts", "]": "shell.key.chat-pane", "\\": "shell.key.rail", f: "shell.key.focus" };
+  const KEY_USE: Record<string, string> = { "/": "shell.key.search", "?": "shell.key.shortcuts", "]": "shell.key.chat-pane", "\\": "shell.key.rail" };
   const PANE_KEYS: Record<string, () => void> = {
     "/": () => openSheet("Search", search, "Close", undefined, { use: "search" }),
     "?": openShortcuts,
     "]": () => toggle("chat"),
     "\\": () => toggle("rail"),
-    f: focus,
   };
   const onKey = (event: KeyboardEvent) => {
     if (!(wide?.matches ?? false) || event.metaKey || event.ctrlKey || event.altKey || modalOpen() || typing(event.target)) return;
@@ -185,7 +182,7 @@ export function mountShell(root: HTMLElement): () => void {
     mountToasts(null);
     applyWidths(null);
     document.documentElement.classList.remove("pane-resizing");
-    root.classList.remove("signed-in", "chat-open", "chat-collapsed", "rail-icons", "desk-focus");
+    root.classList.remove("signed-in", "chat-open", "chat-collapsed", "rail-icons");
     document.documentElement.classList.remove("desktop");
   };
 }
@@ -271,20 +268,6 @@ function alertPill(alert: home.Said): HTMLElement {
     : h("div", { class: cls, attrs: { role: "status", "data-key": `alert-${alert.key}`, "aria-label": alert.label } }, ...parts);
 }
 
-/** Focus: the open card alone. The panes' own controls sit on the panes (panes.ts). */
-function focusToggle(on: boolean, focus: () => void): HTMLElement {
-  return h(
-    "button",
-    {
-      class: "pane-toggle focus-toggle",
-      attrs: { type: "button", "data-use": "shell.header.focus", "aria-pressed": String(on), title: "Focus: the card alone (F)", "aria-label": "Focus" },
-      on: { click: focus },
-    },
-    svg(PANE_ICONS.focus, "pane-toggle-icon"),
-    h("span", { class: "pane-toggle-label" }, "Focus"),
-  );
-}
-
 /** Decide's way back on a wide window, in words. */
 function floorBack(): HTMLElement {
   const toFloor = () => {
@@ -294,7 +277,7 @@ function floorBack(): HTMLElement {
   return h("button", { class: "home-back", attrs: { type: "button", "data-use": "shell.header.floor" }, on: { click: toFloor } }, "‹ Home");
 }
 
-function renderHeader(header: HTMLElement, desk: boolean, focusOn: boolean, focus: () => void): void {
+function renderHeader(header: HTMLElement, desk: boolean): void {
   const back = app.tab === "cards" && desk ? floorBack() : null;
   header.classList.toggle("home-band", !desk);
   if (desk) {
@@ -303,8 +286,6 @@ function renderHeader(header: HTMLElement, desk: boolean, focusOn: boolean, focu
       h(
         "div",
         { class: "topbar-end" },
-        // Focus is the open card alone, so it is Decide's own.
-        app.tab === "cards" ? focusToggle(focusOn, focus) : null,
         // Decide's pane says its stale cards in its own bar.
         ...home.alerts().filter((alert) => !(alert.key === "offline" && app.tab === "cards")).map(alertPill),
         macPill(),

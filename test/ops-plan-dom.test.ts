@@ -67,6 +67,7 @@ const setComing = (coming: Record<string, unknown>[]) => {
 const show = (served: OpsResponse | null, statuses: OpsStatus[] | null = null) => {
   opsData.ops = served;
   opsData.statuses = statuses;
+  opsData.statusesLoaded = served !== null;
   opsData.opsAt = { mono: performance.now(), wall: Date.now() };
   // The mark reads the summary GET /api/summary makes of these records.
   serveSummary();

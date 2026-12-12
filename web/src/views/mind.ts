@@ -7,10 +7,10 @@ import { rivetWords } from "../../../src/shared/names.js";
 import { when } from "../../../src/shared/when.js";
 import * as api from "../api.js";
 import { agentName, hostedPage } from "../cloud-agent.js";
-import { h, keepFocus } from "../dom.js";
+import { button, h, keepFocus } from "../dom.js";
 import { onSessionReset, sameSession } from "../session.js";
 import { infoTip } from "./info-tip.js";
-import { readingFrame, readingNotes, type Reading } from "./reading.js";
+import { failedWords, readingFrame, readingNotes, type Reading } from "./reading.js";
 import { loadMindSetup, mindSetupReading, openMindSetup, paintMindSetup } from "./mind-setup.js";
 import { textScale } from "./chat-text-size.js";
 import { layoutMind, type GroupMark } from "./mind-layout.js";
@@ -185,6 +185,12 @@ class Page {
   private fg: Graph | null = null;
   private colors: Record<string, string> = {};
   private searchTimer = 0;
+  /** The server's search of the typed words failed: an empty list says it couldn't search, never that nothing matches. */
+  private searchFailed = false;
+  /** The server's search of the typed words is still out: an empty list says it is searching. */
+  private searching = false;
+  /** Dots whose words the server failed to give: the sheet says so with Try again, never Reading… for ever. */
+  private readonly unread = new Set<string>();
   private resize: ResizeObserver | null = null;
   private dead = false;
   private view = savedView();
@@ -350,6 +356,7 @@ class Page {
     this.view = view;
     saveView(view);
     this.showView();
+    this.paintHits();
     // What the list narrowed the map shows too; an unnarrowed map stays where it was left.
     if (view === "map") this.update(!!this.q || !!this.mode);
   }
@@ -567,6 +574,8 @@ class Page {
   private search(q: string): void {
     this.q = q;
     window.clearTimeout(this.searchTimer);
+    this.searchFailed = false;
+    this.searching = !!q;
     this.matches = this.localMatches();
     this.update(true);
     this.parts.list.scrollTop = 0;
@@ -577,9 +586,15 @@ class Page {
         .then(({ ids }) => {
           if (this.dead || this.q !== q) return;
           for (const id of ids) if (this.byId.has(id)) this.matches.add(id);
+          this.searching = false;
           this.update(true);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (this.dead || this.q !== q) return;
+          this.searching = false;
+          this.searchFailed = true;
+          this.update(true);
+        });
     }, SEARCH_WAIT_MS);
   }
 
@@ -645,7 +660,29 @@ class Page {
       if (about) parts.push(row(s.key, about, "About this topic"));
       parts.push(...rows.map((n) => row(s.key, n, n.label)));
     }
-    list.replaceChildren(...(parts.length ? parts : [h("p", { class: "mind-note" }, "Nothing here matches.")]));
+    if (this.q && this.searchFailed) {
+      list.replaceChildren(h("p", { class: "mind-note", attrs: { role: "status" } }, this.searchWords()), this.searchRetry(), ...parts);
+      return;
+    }
+    list.replaceChildren(...(parts.length ? parts : [h("p", { class: "mind-note" }, this.searching ? "Searching…" : "Nothing here matches.")]));
+  }
+
+  /** A failed server search: the search couldn't load, or with names matched, that the words search couldn't. */
+  private searchWords(): string {
+    return this.matches.size ? failedWords("the words search") : failedWords("the search");
+  }
+
+  private searchRetry(): HTMLElement {
+    const q = this.q;
+    return button("Try again", () => this.search(q), "primary mind-retry", false, "mind.search.retry");
+  }
+
+  /** The count beside the search; on the map, which has no list to say it, a failed search and its Try again too. */
+  private paintHits(): void {
+    const { hits } = this.parts;
+    const found = !this.q ? "" : this.searching && !this.matches.size ? "Searching…" : `${fmt(this.matches.size)} found`;
+    if (!this.q || !this.searchFailed || this.view === "list") hits.replaceChildren(found);
+    else hits.replaceChildren(this.matches.size ? `${found}. ${this.searchWords()}` : this.searchWords(), " ", this.searchRetry());
   }
 
   private toggleSection(key: string): void {
@@ -681,16 +718,7 @@ class Page {
     sheet.classList.add("is-open");
     sheet.scrollTop = 0;
     this.update(false);
-    if (!words.has(n.id))
-      void api
-        .getMindNode(n.id)
-        .then((said) => {
-          // A page a new map replaced keeps nothing: these words are the old map's.
-          if (this.dead) return;
-          words.set(n.id, said);
-          if (this.sel === n.id) this.paintSheet(n);
-        })
-        .catch(() => {});
+    if (!words.has(n.id)) this.readWords(n);
     const fg = this.fg;
     if (!fg || this.view === "list") return;
     const wide = this.el.classList.contains("is-wide");
@@ -699,6 +727,23 @@ class Page {
     const shiftX = wide ? 190 / z : 0;
     fg.centerAt(n.x! + shiftX, n.y! + shiftY, 500);
     fg.zoom(z, 500);
+  }
+
+  private readWords(n: Dot): void {
+    this.unread.delete(n.id);
+    void api
+      .getMindNode(n.id)
+      .then((said) => {
+        // A page a new map replaced keeps nothing: these words are the old map's.
+        if (this.dead) return;
+        words.set(n.id, said);
+        if (this.sel === n.id) this.paintSheet(n);
+      })
+      .catch(() => {
+        if (this.dead) return;
+        this.unread.add(n.id);
+        if (this.sel === n.id) this.paintSheet(n);
+      });
   }
 
   private paintSheet(n: Dot): void {
@@ -724,7 +769,27 @@ class Page {
         n.written ? h("span", { class: "mind-tag" }, `Written ${when(n.written)}`) : null,
         this.loaded.has(n.id) ? h("span", { class: "mind-tag is-in" }, "In the window now") : null,
       ),
-      said?.desc ? h("p", { class: "mind-desc" }, plain(said.desc)) : said ? null : h("p", { class: "mind-desc is-waiting" }, "Reading…"),
+      said?.desc
+        ? h("p", { class: "mind-desc" }, plain(said.desc))
+        : said
+          ? null
+          : this.unread.has(n.id)
+            ? h(
+                "div",
+                { class: "mind-unread", attrs: { role: "status" } },
+                h("p", { class: "mind-desc" }, failedWords("what this says")),
+                button(
+                  "Try again",
+                  () => {
+                    this.readWords(n);
+                    this.paintSheet(n);
+                  },
+                  "primary mind-retry",
+                  false,
+                  "mind.node.retry",
+                ),
+              )
+            : h("p", { class: "mind-desc is-waiting" }, "Reading…"),
       bodyEl,
       more,
       h("h3", { class: "mind-lh" }, `Links · ${fmt(links.length)}`),
@@ -748,7 +813,7 @@ class Page {
 
   private update(refit: boolean): void {
     const refocus = keepFocus(this.el);
-    this.parts.hits.textContent = this.q ? `${fmt(this.matches.size)} found` : "";
+    this.paintHits();
     this.renderChips();
     this.renderBanner();
     const fg = this.fg;

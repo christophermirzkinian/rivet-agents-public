@@ -371,17 +371,19 @@ export function readAsset(ghBin, repo, id, { max = IMAGE_BYTES_MAX, timeout = 60
       child.kill("SIGKILL");
       reject(new Error("asset download timed out"));
     }, timeout);
-    child.stdout.on("data", (/** @type {Buffer} */ chunk) => {
+    // The error listener first: a spawn refused for too many open files (EMFILE/ENFILE) has no stdout, and its error
+    // rejects here, never an uncaught one that ends the bridge.
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.stdout?.on("data", (/** @type {Buffer} */ chunk) => {
       if (over) return;
       size += chunk.length;
       if (size <= max) return void chunks.push(chunk);
       over = true;
       chunks.length = 0;
       child.kill("SIGKILL");
-    });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
     });
     child.on("close", (code) => {
       clearTimeout(timer);

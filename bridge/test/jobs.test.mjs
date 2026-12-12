@@ -624,6 +624,21 @@ test("job-run: a card check starts, runs on in the background and opens no chat"
   }
 });
 
+test("job-run: a background run that cannot start ends red with the reason and fails, never a pass", async () => {
+  const r = runner({ start: check() });
+  r.d.detach = async (args) => (r.detached.push(args), "spawn node EAGAIN");
+  try {
+    assert.equal(await main(["--manual", ID], r.d), 1);
+    assert.deepEqual(r.puts.map((p) => p.body.state), ["start", "red"]);
+    assert.equal(r.puts[1].url, `http://localhost:5230/api/bridge/jobs/${ID}/runs`);
+    assert.deepEqual([r.puts[1].body.run, r.puts[1].body.manual], ["r-run-0001", true]);
+    assert.match(r.puts[1].body.line, /^The run did not start: spawn node EAGAIN\.$/);
+    assert.ok(!r.out.includes("background\n"));
+  } finally {
+    r.cleanup();
+  }
+});
+
 test("job-run: a check card's plan answer runs the check once, and its look, if still red, on that plan", async () => {
   const r = runner({ start: check(), result: { code: 1, lines: ["boom"], timedOut: false } });
   fs.writeFileSync(path.join(r.home, "agent.json"), JSON.stringify({ setupDone: true, firstPlan: "claude" }));

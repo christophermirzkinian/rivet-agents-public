@@ -15,8 +15,14 @@ export const TYPED_LABEL = "data-typed-label";
 
 /** `text` whose end, `his`, is his own words: that end left as he typed it, the rest read as the page. */
 export function typedEnd(text: string, his: string | null | undefined): Child[] {
-  if (!his || !text.endsWith(his)) return [text];
+  // An older server sends `true` for his words: no end of them is known.
+  if (typeof his !== "string" || !his || !text.endsWith(his)) return [text];
   return [text.slice(0, text.length - his.length), h("span", { attrs: { [TYPED]: "" } }, his)];
+}
+
+/** `text` whose part from `start` to `end` is his own words: that part left as he typed it, the rest read as the page. */
+export function typedSpan(text: string, start: number, end: number): Child[] {
+  return [text.slice(0, start), h("span", { attrs: { [TYPED]: "" } }, text.slice(start, end)), text.slice(end)];
 }
 
 /**
@@ -29,8 +35,8 @@ export function typedLine(
   his: string | null | undefined,
   words: (part: string) => Child[] = (part) => [part],
 ): { attrs: Record<string, string>; children: Child[] } {
-  if (his && his === text) return { attrs: { [TYPED]: "" }, children: words(text) };
-  if (!his || !text.endsWith(his)) return { attrs: {}, children: words(text) };
+  if (typeof his === "string" && his && his === text) return { attrs: { [TYPED]: "" }, children: words(text) };
+  if (typeof his !== "string" || !his || !text.endsWith(his)) return { attrs: {}, children: words(text) };
   return { attrs: {}, children: [...words(text.slice(0, text.length - his.length)), h("span", { attrs: { [TYPED]: "" } }, ...words(his))] };
 }
 

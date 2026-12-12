@@ -9,14 +9,16 @@ import { localDay, when } from "../../../src/shared/when.js";
 import { noTimeYet, slipped, slippedTwice } from "../../../src/shared/words.js";
 import type { SchedulesResponse } from "../../../src/shared/schedules.js";
 import { button, h, type Child } from "../dom.js";
-import { freshPrs, opsData } from "../ops-data.js";
+import { freshPrs, opsData, recordsRead, refreshRecords } from "../ops-data.js";
 import { app } from "../state.js";
 import { comingRowRepo, isStaleComing, shownComingRows } from "./board.js";
 import { dismissedItems, failedItems, opsItem, planWords } from "./ops.js";
 import { bringBack, openStatus, runnerTitle, statusOf, type FailedItem } from "./ops-status.js";
 import { etaWords } from "./plan-time.js";
+import { failedWords, STALE_WORDS } from "./reading.js";
 import { comingDone, comingWhat, prHref, stageLabel } from "./queue-cards.js";
 import { comingIds, comingKey, ownRecord, ownRecords, recordMark } from "../../../src/shared/summary.js";
+import { refreshSchedules, schedulesRead } from "./status-line.js";
 import { openChatSheet } from "./worker-sheet.js";
 
 // Plan, under the desks on the Floor: what is being done, by when and why, what comes next and what was done today.
@@ -323,12 +325,41 @@ export function foldRow(label: string, open: boolean, toggle: () => void, rerend
   );
 }
 
+/** What Plan reads beside Ops, the records and the failing schedules: those never read whose read failed, and whether one kept is old. */
+export function planReads(): { unread: string[]; stale: boolean } {
+  const records = recordsRead();
+  const timed = schedulesRead();
+  return { unread: [records === "failed" ? "who is on what" : null, timed === "failed" ? "the schedules" : null].filter((one) => one !== null), stale: records === "stale" || timed === "stale" };
+}
+
+/** Try again on what Plan reads beside Ops: reads it now, rather than at the next poll. */
+export function retryPlanReads(): void {
+  refreshRecords();
+  refreshSchedules();
+}
+
+/** "a, b and c". */
+export const readList = (items: readonly string[]): string => (items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : (items[0] ?? ""));
+
+/**
+ * Those reads where Plan and Your asks show what they hold: with one never read, that it couldn't load and Try again;
+ * over lists read before, the shared stale line, left out with `stale` false for a screen that shows its own.
+ */
+export function recordsNote(stale = true): HTMLElement[] {
+  const read = planReads();
+  return [
+    ...(stale && read.stale ? [h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS)] : []),
+    ...(read.unread.length ? [h("p", { class: "plan-unread", attrs: { role: "status" } }, failedWords(readList(read.unread))), button("Try again", retryPlanReads, "primary plan-retry", false, "plan.retry")] : []),
+  ];
+}
+
 /** Plan: the breaks you dismissed; what Rivet has in hand, late or not, and what he did today are Your asks' (your-asks.ts). */
 export function planBody(schedules: SchedulesResponse | null, rerender: () => void, now = Date.now()): HTMLElement {
   const plan = planState(schedules, now);
   return h(
     "div",
     { class: "plan" },
+    ...recordsNote(),
     plan.dismissed.length
       ? h(
           "section",

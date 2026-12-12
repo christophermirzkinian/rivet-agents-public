@@ -21,7 +21,7 @@ import { THREAD_MESSAGES_MAX } from "../src/shared/threads.js";
 export interface FakeConversation {
   title?: string;
   /** The title is his own words (his rename). */
-  titleTyped?: true;
+  titleTyped?: string;
   unread?: number;
   needsYou?: boolean;
   links?: Partial<ConversationSummary["links"]>;
@@ -117,7 +117,7 @@ export function fakeServer(messages: ChatMessage[], conversations: Record<string
     return {
       id,
       title: fields.title ?? own(id)[0]?.text.split("\n")[0] ?? id,
-      ...(fields.titleTyped ? { titleTyped: true as const } : {}),
+      ...(fields.titleTyped ? { titleTyped: fields.titleTyped } : {}),
       lastAt: last?.at ?? "2030-01-01T00:00:00.000Z",
       lastFrom: last?.from ?? "rivet",
       lastText: last?.text.split("\n")[0] ?? "",

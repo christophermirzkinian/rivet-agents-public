@@ -28,8 +28,8 @@ export interface SearchItem {
   /** Unique within the results, so a source's copy and the server's never both show. */
   key: string;
   title: string;
-  /** The title is the owner's own words: it shows as he typed it. */
-  titleTyped?: true;
+  /** The end of `title` that is the owner's own words (a conversation he named, a line he typed): as he typed it. */
+  titleTyped?: string;
   detail?: string;
   /** The end of `detail` that is the owner's own words (a conversation he named, a note he typed): as he typed it. */
   detailTyped?: string;

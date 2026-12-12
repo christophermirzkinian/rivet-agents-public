@@ -3,14 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CommandStore } from "../src/server/commandstore.js";
 import type { PushSender } from "../src/server/push.js";
 import type { PushSubscriptionRow } from "../src/server/store.js";
 import { summaryLine, teamTick } from "../src/server/routes/team.js";
 import type { AuditEntry, ChatMessage } from "../src/shared/command.js";
-import { TEAM_ROOM_ID, TEAM_ROOM_KEEP_MS, type ConversationDetail, type ConversationsResponse } from "../src/shared/conversations.js";
+import { TEAM_PER_HOUR, TEAM_ROOM_ID, TEAM_ROOM_KEEP_MS, type ConversationDetail, type ConversationsResponse } from "../src/shared/conversations.js";
 import type { SnapshotWorker } from "../src/shared/workers.js";
 import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, putBoard, startServer, type TestServer } from "./helpers.js";
 
@@ -34,10 +34,12 @@ let sender: FakeSender;
 let cookie: string;
 let seq = 0;
 const clientId = () => `client-${Date.now()}-${(seq += 1)}`;
+const logs: string[] = [];
 
 beforeEach(async () => {
   sender = new FakeSender();
-  server = await startServer(VAPID, { pushSender: sender });
+  logs.length = 0;
+  server = await startServer(VAPID, { pushSender: sender, logs });
   cookie = server.cookie();
   await putBoard(server.base);
   await fetch(`${server.base}/api/push/subscribe`, {
@@ -106,6 +108,41 @@ async function connectBridge(): Promise<{ events(): { event: string; data: Recor
 }
 
 describe("agent messages", () => {
+  it("count against the hour only once written: a failed write spends none of it, and the retry posts and counts once", async () => {
+    const take = vi.spyOn(CommandStore.prototype, "takeAlert");
+    const write = vi.spyOn(CommandStore.prototype, "addChatMessage").mockImplementationOnce(() => {
+      throw new Error("database is locked");
+    });
+    const taken = () => take.mock.calls.filter(([kind]) => kind === "team").length;
+    try {
+      expect((await agent({ id: "toolu_1", from: "duel", to: "monitor", text: "hi" })).status).toBe(500);
+      expect(taken(), "a failed write takes no alert").toBe(0);
+      expect((await agent({ id: "toolu_1", from: "duel", to: "monitor", text: "hi" })).status).toBe(201);
+      expect(taken()).toBe(1);
+      // A count that fails once the line is in still answers 201, so the sender does not post it again.
+      take.mockImplementationOnce(() => {
+        throw new Error("database is locked");
+      });
+      expect((await agent({ id: "toolu_2", from: "duel", to: "monitor", text: "again" })).status).toBe(201);
+      expect((await room()).messages.filter((message) => message.team).map((message) => message.text)).toEqual(["hi", "again"]);
+      expect(logs.some((line) => line.includes("not counted"))).toBe(true);
+    } finally {
+      write.mockRestore();
+      take.mockRestore();
+    }
+  });
+
+  it("are refused once the hour's share is spent, and a refused one writes nothing", async () => {
+    const commands = new CommandStore(server.dataDir);
+    try {
+      for (let n = 0; n < TEAM_PER_HOUR; n += 1) expect(commands.takeAlert("team", new Date(), TEAM_PER_HOUR, 3_600_000)).toBe(true);
+      expect((await agent({ id: "toolu_1", from: "duel", to: "monitor", text: "one too many" })).status).toBe(429);
+      expect(commands.getChatMessage("team-toolu_1")).toBeNull();
+    } finally {
+      commands.close();
+    }
+  });
+
   it("land in the listed Team room on the board token, never unread, pushed or the Chat tab's badge", async () => {
     // Agent Chat is listed before any traffic, so Sam can find it.
     expect((await list()).conversations.find((one) => one.id === TEAM_ROOM_ID)).toMatchObject({ title: "Agent Chat", unread: 0, closed: false });
@@ -271,6 +308,38 @@ describe("hourly summary and the week's keep", () => {
     expect(commands.getAction("e")).toMatchObject({ kind: "send", chat: "tasks-app", text: "" });
     expect(commands.getAction("e")!.quote).toBeUndefined();
     expect(commands.getChatMessage(TEAM_ROOM_ID), "the heading stays").not.toBeNull();
+  });
+
+  it("marks the hour only once its summary line is written, so a failed write is written next tick, and never twice", () => {
+    add("a", "home-build", "monitor", "Shipped faces", "2026-10-06T01:05:00.000Z");
+    const real = commands.addChatMessage.bind(commands);
+    let fail = true;
+    commands.addChatMessage = (message) => {
+      if (fail) {
+        fail = false;
+        throw new Error("database is locked");
+      }
+      return real(message);
+    };
+    expect(() => teamTick(commands, new Date("2026-10-06T02:00:30.000Z"))).toThrow("database is locked");
+    expect(commands.getMeta("team.summary")).toBeNull();
+    expect(teamTick(commands, new Date("2026-10-06T02:01:30.000Z"))!.text).toBe("Last hour: 1 message, 2 chats — home-build: Shipped faces");
+    expect(teamTick(commands, new Date("2026-10-06T02:02:30.000Z")), "once an hour").toBeNull();
+    // Written but not marked: the next tick finds the hour's line by its id, writes none, and returns it to broadcast.
+    add("b", "home-build", "monitor", "More faces", "2026-10-06T02:10:00.000Z");
+    const setMeta = commands.setMeta.bind(commands);
+    let failMark = true;
+    commands.setMeta = (key, value) => {
+      if (failMark) {
+        failMark = false;
+        throw new Error("database is locked");
+      }
+      setMeta(key, value);
+    };
+    expect(() => teamTick(commands, new Date("2026-10-06T03:00:30.000Z"))).toThrow("database is locked");
+    expect(teamTick(commands, new Date("2026-10-06T03:01:30.000Z"))!.text).toBe("Last hour: 1 message, 2 chats — home-build: More faces");
+    expect(commands.getMeta("team.summary")).toBe("2026-10-06T03:00:00.000Z");
+    expect(teamTick(commands, new Date("2026-10-06T03:02:30.000Z")), "once an hour").toBeNull();
   });
 
   it("summaryLine names at most four chats, busiest first", () => {

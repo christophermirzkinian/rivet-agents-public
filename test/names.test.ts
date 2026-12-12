@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { APP_NAME, chatName, checkedAgentName, checkedAppName, RIVET_NAME, hisCutWords, hisOwnWords, hisWords, nameHostedAgent, rivetWords, STORED_NAME, UNNAMED_AGENT } from "../src/shared/names.js";
+import { APP_NAME, chatName, checkedAgentName, checkedAppName, RIVET_NAME, hisCutWords, hisShownWords, hisWords, nameHostedAgent, rivetWords, STORED_NAME, UNNAMED_AGENT } from "../src/shared/names.js";
 
 describe("chatName", () => {
   it("reads the monitor's chat as Rivet and a chat named for the old name with rivet", () => {
@@ -94,36 +94,6 @@ describe("rivetWords", () => {
   });
 });
 
-describe("hisOwnWords", () => {
-  it("takes a typed line, and his plain line, as his own words", () => {
-    expect(hisOwnWords({ text: "Ask Rivet to check", typed: true })).toBe(true);
-    expect(hisOwnWords({ text: "Ask Rivet to check" })).toBe(true);
-    expect(hisOwnWords({ text: "Approved: Rivet fix", typed: true })).toBe(true);
-  });
-
-  it("never takes a tap's line, a card answer, a Talk ask or a backlog Start work as his own words", () => {
-    expect(hisOwnWords({ text: "Fix it: Rivet row" })).toBe(false);
-    // Stop it names the chat as the board holds it (ID_PATTERN): any case, dots, underscores.
-    for (const chat of ["this", "cache.fix", "Ops_fix", "Bolt", "ops-rivet-v2"]) expect(hisOwnWords({ text: `Stop ${chat}: Rivet cache warm-up` })).toBe(false);
-    expect(hisOwnWords({ text: "Stop the Rivet deploy: it is broken" })).toBe(true);
-    expect(hisOwnWords({ text: "Ask Rivet", card: "need-1" })).toBe(false);
-    expect(hisOwnWords({ text: "Rivet check (ask a-12, from Talk)\n- one point\n- two" })).toBe(false);
-    expect(hisOwnWords({ text: "Rivet check (ask a-12, from Talk)" })).toBe(false);
-    expect(hisOwnWords({ text: "Start work on Rivet/rivet #42 (ask a-12). Brief a chat to take it. https://github.com/Rivet/rivet/issues/42" })).toBe(false);
-  });
-
-  it("keeps a line of his that only mentions Talk or an ask in his own words", () => {
-    expect(hisOwnWords({ text: "Did Rivet see it (ask a-12, from Talk) yet?" })).toBe(true);
-    expect(hisOwnWords({ text: "Rivet said\nsomething (ask a-12, from Talk)" })).toBe(true);
-  });
-
-  it("keeps a line with a tag the app filled in whole, so his words after it are never renamed with the tag", () => {
-    expect(hisOwnWords({ text: "About “Rivet login” (card, PR #12): Rivet should keep this", typed: true })).toBe(true);
-    expect(hisOwnWords({ text: "About “Nina” (worker, chat rivet-fix): Rivet check" })).toBe(true);
-    expect(hisOwnWords({ text: "About “Nina” (worker, chat rivet-fix): Rivet check", card: "need-1" })).toBe(false);
-  });
-});
-
 describe("hisWords", () => {
   it("is the whole line of his with no tag, null for a tap's, a card answer's or the server's", () => {
     expect(hisWords({ text: "Ask Rivet to check" })).toBe("Ask Rivet to check");
@@ -131,6 +101,15 @@ describe("hisWords", () => {
     expect(hisWords({ text: "Fix it: Rivet row" })).toBeNull();
     expect(hisWords({ text: "Ask Rivet", card: "need-1" })).toBeNull();
     expect(hisWords({ text: "Stop this: Rivet row" })).toBeNull();
+  });
+
+  it("is null for a Talk ask or a backlog Start work, and keeps a line of his that only mentions Talk, an ask or Stop", () => {
+    // Stop it names the chat as the board holds it (ID_PATTERN): any case, dots, underscores.
+    for (const chat of ["this", "cache.fix", "Ops_fix", "Bolt", "ops-rivet-v2"]) expect(hisWords({ text: `Stop ${chat}: Rivet cache warm-up` })).toBeNull();
+    expect(hisWords({ text: "Rivet check (ask a-12, from Talk)\n- one point\n- two" })).toBeNull();
+    expect(hisWords({ text: "Rivet check (ask a-12, from Talk)" })).toBeNull();
+    expect(hisWords({ text: "Start work on Rivet/rivet #42 (ask a-12). Brief a chat to take it. https://github.com/Rivet/rivet/issues/42" })).toBeNull();
+    for (const text of ["Stop the Rivet deploy: it is broken", "Did Rivet see it (ask a-12, from Talk) yet?", "Rivet said\nsomething (ask a-12, from Talk)"]) expect(hisWords({ text })).toBe(text);
   });
 
   it("is what follows the tags the app filled in: Discuss this, a worker sheet, Rivet's PR opener, Ask Rivet", () => {
@@ -185,5 +164,44 @@ describe("hisWords", () => {
 
   it("keeps a line that only starts like a tag as his whole", () => {
     for (const text of ["About Rivet: is it up?", "About “this” we said: Rivet", "About PR 14: Rivet"]) expect(hisWords({ text })).toBe(text);
+  });
+});
+
+describe("hisShownWords", () => {
+  const tagged = "About “Rivet login” (card, PR #12): Rivet should keep this";
+  const his = "Rivet should keep this";
+
+  it("is what the shown line has after the tags the app filled in", () => {
+    expect(hisShownWords(tagged, tagged, his)).toBe(his);
+    // Shown flattened or cut, his end is what is left of it.
+    expect(hisShownWords("About “Rivet login”  (card, PR #12):\nRivet should…", tagged, his)).toBe("Rivet should…");
+  });
+
+  it("is the whole shown line when the line is all his, and nothing past an empty end or a cut inside the tags", () => {
+    expect(hisShownWords("Rivet, ship…", "Rivet, ship it", "Rivet, ship it")).toBe("Rivet, ship…");
+    expect(hisShownWords("About “Rivet lo…", tagged, his)).toBeUndefined();
+    expect(hisShownWords("About “Rivet login” (card, PR #12): …", tagged, his)).toBeUndefined();
+    expect(hisShownWords("Rivet login", tagged, his)).toBeUndefined();
+    expect(hisShownWords(tagged, tagged, "")).toBeUndefined();
+    expect(hisShownWords(tagged, tagged, null)).toBeUndefined();
+    expect(hisShownWords(tagged, tagged, "something else")).toBeUndefined();
+  });
+
+  it("is the end that is all his words when the surface rewrote the tags, and nothing when it cut them", () => {
+    // A link in the tag the row drops (fallbackTitle).
+    const whole = "About “Rivet fix https://example.com/a” (card): Rivet should keep this";
+    expect(hisShownWords("About “Rivet fix ” (card): Rivet should keep this", whole, his)).toBe(his);
+    expect(hisShownWords("About “Rivet fix ” (card):  Rivet should\nkeep this ", whole, his)).toBe("Rivet should\nkeep this ");
+    expect(hisShownWords("About “Rivet fix ” (card): Rivet should…", whole, his)).toBeUndefined();
+    expect(hisShownWords("About “Rivet fix…", whole, his)).toBeUndefined();
+  });
+
+  it("never takes the agent's words in a cut tag for his, even when they end on the same words", () => {
+    const whole = "About “Fix the Rivet login. Later” (card, PR #3): Rivet login";
+    expect(hisShownWords("About “Fix the Rivet login", whole, "Rivet login")).toBeUndefined();
+  });
+
+  it("takes an older server's `true` for his words as no end of them, never throwing", () => {
+    expect(hisShownWords(tagged, tagged, true as unknown as string)).toBeUndefined();
   });
 });

@@ -72,8 +72,9 @@ export function stageSignal(on: StageSubject, readings: StageReadings): StageSig
 export const signalRepo = (signal: StageSignal): string | undefined => (signal.entry?.pr !== undefined ? signal.entry.repo : (signal.open?.repo ?? signal.merged?.repo ?? signal.entry?.repo));
 
 /**
- * The repo an ask's PR numbers are in: its own, else its chat's box (`rivet ask set` takes no repo, so a project
- * chat's ask has none): its project, else its worktree's repo; with no live chat, the default.
+ * The repo an ask's PR numbers are in: its own, else its chat's box (an ask written before `rivet ask set` took
+ * `--repo` or filled it from its chat's board row may have none): its project, else its worktree's repo; with no live
+ * chat, the default.
  */
 export const askPrRepo = (ask: Pick<Ask, "repo">, w?: Pick<Worker, "project" | "repo">): NonNullable<Ask["repo"]> =>
   ask.repo ?? w?.project ?? w?.repo ?? NO_REPO;

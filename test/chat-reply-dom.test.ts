@@ -44,7 +44,7 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
   if (readHeld && path === "/api/chat") await readHeld;
   return json(path === "/api/chat" ? { messages: history, older: null, labels } : EMPTY_LIST);
 }
-let labels: Record<string, { title: string; titleTyped?: true }>;
+let labels: Record<string, { title: string; titleTyped?: string }>;
 
 let listeners: Record<string, ((event: { data: string }) => void)[]> = {};
 /** While set, a POST, or a read of Chat, waits for it. */
@@ -505,7 +505,7 @@ describe("reply in chat", () => {
       { id: "c7", from: "owner", text: "Stop this: Rivet Ops cleanup", at: "2030-01-01T00:00:07.000Z", status: "replied", threadId: "c3" },
       { id: "h8", from: "rivet", text: "Stopped.", at: "2030-01-01T00:00:08.000Z", threadId: "c1" },
     );
-    labels = { c3: { title: "Rivet's mind", titleTyped: true }, c1: { title: "Rivet Ops" } };
+    labels = { c3: { title: "Rivet's mind", titleTyped: "Rivet's mind" }, c1: { title: "Rivet Ops" } };
     const stop = showRivetWords(document.body);
     try {
       chat.mount(root);

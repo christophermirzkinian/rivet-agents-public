@@ -187,7 +187,7 @@ describe("the Rivet's mind page", () => {
     expect(rows()).toEqual(["Label every pot"]);
     input.value = "nothing has this";
     input.dispatchEvent(new Event("input"));
-    expect(document.querySelector(".mind-list")!.textContent).toBe("Nothing here matches.");
+    expect(document.querySelector(".mind-list")!.textContent).toBe("Searching…");
   });
 
   it("files a memory under its topic whichever way the export kept their one link", async () => {
@@ -332,7 +332,7 @@ describe("the Rivet's mind page", () => {
     expect(document.querySelector(".mind-hits")?.textContent).toBe("1 found");
     input.value = "leaves";
     input.dispatchEvent(new Event("input"));
-    expect(document.querySelector(".mind-hits")?.textContent).toBe("0 found");
+    expect(document.querySelector(".mind-hits")?.textContent).toBe("Searching…");
     await new Promise((resolve) => setTimeout(resolve, 300));
     await settle();
     expect(document.querySelector(".mind-hits")?.textContent).toBe("1 found");

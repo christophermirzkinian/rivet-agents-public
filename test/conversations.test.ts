@@ -350,7 +350,7 @@ describe("conversation card retries", () => {
       app.store.putBoard(board, null);
       expect(commands.cardConversation("retry-answered")).toBeNull();
       // You answer the card in a conversation before the next write; the answer files it there.
-      commands.addChatMessage({ id: "retry-answer", from: "owner", text: "Option A", at: new Date(T0).toISOString() });
+      commands.addChatMessage({ id: "retry-answer", from: "owner", text: "Option A", at: new Date(T0).toISOString(), card: "retry-answered" });
       commands.fileCard({ card: "retry-answered", thread: "retry-answer", via: "answer", stem: null, repo: null, pr: 4863, chat: null, at: new Date(T0).toISOString() });
       fileSpy.mockClear();
       app.store.putBoard(board, null);
@@ -361,6 +361,233 @@ describe("conversation card retries", () => {
       commands.close();
       await app.close();
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  // Closes a test's store and app, then removes its data folder.
+  const shut = async (store: CommandStore, server: ReturnType<typeof createApp>, dir: string): Promise<void> => {
+    store.close();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  };
+
+  it.each(["posted", "answer-filed", "answered-meanwhile", "chat-unread"])(
+    "places a card added again whose placing threw where it now belongs on the next write, unless answered since (%s)",
+    async (before) => {
+      const dataDir = mkdtempSync(join(tmpdir(), "conversation-again-retry-"));
+      const app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+      const commands = new CommandStore(dataDir);
+      const fileSpy = vi.spyOn(CommandStore.prototype, "fileCard");
+      const seqSpy = vi.spyOn(CommandStore.prototype, "chatSeq");
+      const busy = (): never => {
+        throw new Error("database busy");
+      };
+      try {
+        const at = new Date(T0).toISOString();
+        commands.addChatMessage({ id: "again-a", from: "owner", text: "First", at });
+        commands.addChatMessage({ id: "again-b", from: "owner", text: "Second", at });
+        const card = { id: "again-card", kind: "decision" as const, title: "Again card", ask: "Pick one" };
+        // Filed in A before: posted there by a board write, or silently by an answer long ago.
+        if (before === "answer-filed") commands.fileCard({ card: "again-card", thread: "again-a", via: "answer", stem: null, repo: null, pr: null, chat: null, at });
+        else {
+          app.store.putBoard(boardSchema.parse({ ...REPLY_BOARD, needs: [{ ...card, replyTo: "again-a" }] }), null);
+          // From the drop on the chat cannot be read: the last read misses the card's own line in A, which never counts
+          // as one since.
+          if (before === "chat-unread") seqSpy.mockImplementationOnce(busy).mockImplementationOnce(busy);
+          app.store.putBoard(boardSchema.parse({ ...REPLY_BOARD, needs: [] }), null);
+        }
+        expect(commands.cardConversation("again-card")).toMatchObject({ thread: "again-a" });
+        // On the board (again) answering a line of another conversation, and the filing there throws, or the chat is not
+        // read so it waits untried.
+        const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ ...card, replyTo: "again-b" }] });
+        if (before !== "chat-unread") fileSpy.mockImplementationOnce(busy);
+        app.store.putBoard(board, null);
+        expect(commands.cardConversation("again-card")).toMatchObject({ thread: "again-a" });
+        expect([...commands.retryingCards().keys()]).toEqual(["again-card"]);
+        // You answer it in A before the next write: it stays by your answer.
+        if (before === "answered-meanwhile") commands.addChatMessage({ id: "again-answer", from: "owner", text: "Option A", at, card: "again-card", thread: "again-a" });
+        app.store.putBoard(board, null);
+        const filed = commands.cardConversation("again-card")!;
+        expect(filed.thread).toBe(before === "answered-meanwhile" ? "again-a" : "again-b");
+        expect(commands.threadMessages("again-b", 100).messages.filter((message) => message.posted?.id === "again-card").map((message) => message.id)).toEqual(
+          before === "answered-meanwhile" ? [] : [filed.posted],
+        );
+        expect(commands.retryingCards().size).toBe(0);
+      } finally {
+        seqSpy.mockRestore();
+        fileSpy.mockRestore();
+        await shut(commands, app, dataDir);
+      }
+    },
+  );
+
+  it.each(["read", "unread"])("files a new card whose filing threw after a restart between it and the next write (list %s at start)", async (read) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-restart-unfiled-"));
+    let app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const fileSpy = vi.spyOn(CommandStore.prototype, "fileCard");
+    const readSpy = vi.spyOn(CommandStore.prototype, "retryingCards");
+    try {
+      commands.addChatMessage({ id: "unfiled-root", from: "owner", text: "Review cards", at: new Date(T0).toISOString() });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "unfiled-anchor", kind: "decision", title: "Review cards", ask: "Pick one", replyTo: "unfiled-root", pr: 4864 }] });
+      app.store.putBoard(board, null);
+      const home = commands.cardConversation("unfiled-anchor")!.thread;
+      board.needs.push({ id: "unfiled-card", kind: "decision", title: "Try this card", ask: "Pick one", pr: 4864 });
+      fileSpy.mockImplementationOnce(() => {
+        throw new Error("database busy");
+      });
+      app.store.putBoard(board, null);
+      expect(commands.cardConversation("unfiled-card")).toBeNull();
+      expect([...commands.retryingCards().keys()]).toEqual(["unfiled-card"]);
+      await app.close();
+      // A list the start could not read is read on the first write, and never written over meanwhile.
+      if (read === "unread")
+        readSpy.mockImplementationOnce(() => {
+          throw new Error("database busy");
+        });
+      app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+      app.store.putBoard(board, null);
+      app.store.putBoard(board, null);
+      const filed = commands.cardConversation("unfiled-card")!;
+      expect(filed.thread).toBe(home);
+      expect(commands.threadMessages(home, 100).messages.filter((message) => message.posted?.id === "unfiled-card").map((message) => message.id)).toEqual([filed.posted]);
+      expect(commands.retryingCards().size).toBe(0);
+      // The anchor the board had at the restart is never posted again.
+      expect(commands.threadMessages(home, 100).messages.filter((message) => message.posted?.id === "unfiled-anchor")).toHaveLength(1);
+    } finally {
+      readSpy.mockRestore();
+      fileSpy.mockRestore();
+      await shut(commands, app, dataDir);
+    }
+  });
+
+  it("keeps a card tried while the list was unread by its first try when the list is read, so your answer since holds it", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-retry-merge-"));
+    // Unread at the start and on the first write.
+    const busy = (): never => {
+      throw new Error("database busy");
+    };
+    const readSpy = vi.spyOn(CommandStore.prototype, "retryingCards").mockImplementationOnce(busy).mockImplementationOnce(busy);
+    const app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const fileSpy = vi.spyOn(CommandStore.prototype, "fileCard");
+    try {
+      const at = new Date(T0).toISOString();
+      commands.addChatMessage({ id: "merge-root", from: "owner", text: "Cards", at });
+      commands.addChatMessage({ id: "merge-other", from: "owner", text: "Other", at });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "merge-card", kind: "decision", title: "Merge card", ask: "Pick one", replyTo: "merge-other" }] });
+      fileSpy.mockImplementationOnce(() => {
+        throw new Error("database busy");
+      });
+      app.store.putBoard(board, null);
+      expect(commands.cardConversation("merge-card")).toBeNull();
+      // You answer it before the next write, which is the first to read the list.
+      commands.fileCard({ card: "merge-card", thread: "merge-root", via: "answer", stem: null, repo: null, pr: null, chat: null, at });
+      commands.addChatMessage({ id: "merge-answer", from: "owner", text: "Option A", at, card: "merge-card", thread: "merge-root" });
+      app.store.putBoard(board, null);
+      expect(commands.cardConversation("merge-card")).toMatchObject({ thread: "merge-root", via: "answer", posted: null });
+      expect(commands.postedLine("merge-card")).toBeNull();
+      expect(commands.retryingCards().size).toBe(0);
+    } finally {
+      readSpy.mockRestore();
+      fileSpy.mockRestore();
+      await shut(commands, app, dataDir);
+    }
+  });
+
+  it("keeps a card whose filing threw while the list was never read, so a restart still files it", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-retry-unread-restart-"));
+    const busy = (): never => {
+      throw new Error("database busy");
+    };
+    const readSpy = vi.spyOn(CommandStore.prototype, "retryingCards").mockImplementation(busy);
+    let app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const fileSpy = vi.spyOn(CommandStore.prototype, "fileCard");
+    try {
+      const at = new Date(T0).toISOString();
+      commands.addChatMessage({ id: "lost-root", from: "owner", text: "Cards", at });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "lost-anchor", kind: "decision", title: "Cards", ask: "Pick one", replyTo: "lost-root", pr: 4865 }] });
+      app.store.putBoard(board, null);
+      const home = commands.cardConversation("lost-anchor")!.thread;
+      // No replyTo: once known it is skipped on every write, so only the list brings it back.
+      board.needs.push({ id: "lost-card", kind: "decision", title: "Lost card", ask: "Pick one", pr: 4865 });
+      fileSpy.mockImplementationOnce(busy);
+      app.store.putBoard(board, null);
+      expect(commands.cardConversation("lost-card")).toBeNull();
+      await app.close();
+      readSpy.mockRestore();
+      app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+      app.store.putBoard(board, null);
+      const filed = commands.cardConversation("lost-card")!;
+      expect(filed.thread).toBe(home);
+      expect(commands.threadMessages(home, 100).messages.filter((message) => message.posted?.id === "lost-card").map((message) => message.id)).toEqual([filed.posted]);
+      expect(commands.retryingCards().size).toBe(0);
+    } finally {
+      readSpy.mockRestore();
+      fileSpy.mockRestore();
+      await shut(commands, app, dataDir);
+    }
+  });
+
+  it("holds a new card untried while the chat cannot be read, and files it on the first write that reads it, after a restart too", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-retry-chat-unread-"));
+    let app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const fileSpy = vi.spyOn(CommandStore.prototype, "fileCard");
+    const seqSpy = vi.spyOn(CommandStore.prototype, "chatSeq");
+    const busy = (): never => {
+      throw new Error("database busy");
+    };
+    try {
+      const at = new Date(T0).toISOString();
+      commands.addChatMessage({ id: "wait-root", from: "owner", text: "Cards", at });
+      const board = boardSchema.parse({ ...REPLY_BOARD, needs: [{ id: "wait-card", kind: "decision", title: "Wait card", ask: "Pick one", replyTo: "wait-root" }] });
+      seqSpy.mockImplementationOnce(busy).mockImplementationOnce(busy);
+      app.store.putBoard(board, null);
+      app.store.putBoard(board, null);
+      expect(fileSpy).not.toHaveBeenCalled();
+      expect(commands.retryingCards()).toEqual(new Map([["wait-card", null]]));
+      await app.close();
+      app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+      app.store.putBoard(board, null);
+      const filed = commands.cardConversation("wait-card")!;
+      expect(filed.posted).not.toBeNull();
+      expect(commands.threadMessages(filed.thread, 100).messages.filter((message) => message.posted?.id === "wait-card")).toHaveLength(1);
+      expect(commands.retryingCards().size).toBe(0);
+    } finally {
+      seqSpy.mockRestore();
+      fileSpy.mockRestore();
+      await shut(commands, app, dataDir);
+    }
+  });
+
+  it("never posts again a card the list still holds after it was posted, as after a crash mid-write", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "conversation-stale-retry-"));
+    let app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+    const commands = new CommandStore(dataDir);
+    const add = vi.spyOn(CommandStore.prototype, "addChatMessage");
+    try {
+      const at = new Date(T0).toISOString();
+      commands.addChatMessage({ id: "stale-a", from: "owner", text: "First", at });
+      commands.addChatMessage({ id: "stale-b", from: "owner", text: "Second", at });
+      const seq = commands.chatSeq();
+      const card = { id: "stale-card", kind: "decision" as const, title: "Stale card", ask: "Pick one" };
+      app.store.putBoard(boardSchema.parse({ ...REPLY_BOARD, needs: [{ ...card, replyTo: "stale-a" }] }), null);
+      const filed = commands.cardConversation("stale-card")!;
+      expect(filed.posted).not.toBeNull();
+      await app.close();
+      // The write kept it as new before filing it, and never cleared it.
+      commands.setRetryingCards(new Map([["stale-card", seq]]));
+      app = createApp(loadConfig({ RIVET_DATA_DIR: dataDir }), { error: vi.fn() }, { now: () => new Date(T0) });
+      add.mockClear();
+      app.store.putBoard(boardSchema.parse({ ...REPLY_BOARD, needs: [{ ...card, replyTo: "stale-b" }] }), null);
+      expect(add).not.toHaveBeenCalled();
+      expect(commands.cardConversation("stale-card")).toEqual(filed);
+      expect(commands.retryingCards().size).toBe(0);
+    } finally {
+      add.mockRestore();
+      await shut(commands, app, dataDir);
     }
   });
 
@@ -773,9 +1000,10 @@ describe("conversation routes", () => {
     expect(rows.find((row) => row.id === asked)?.ask).toBe("a-glow");
     expect(rows.find((row) => row.id === plain)).not.toHaveProperty("ask");
     const page = (await (await send("GET", "/api/chat", undefined, browser(cookie))).json()) as ChatPage;
+    const titles = { asked: (await open(asked)).conversation.title, plain: (await open(plain)).conversation.title };
     expect(page.labels).toEqual({
-      [asked]: { title: (await open(asked)).conversation.title, titleTyped: true, ask: "a-glow" },
-      [plain]: { title: (await open(plain)).conversation.title, titleTyped: true },
+      [asked]: { title: titles.asked, titleTyped: titles.asked, ask: "a-glow" },
+      [plain]: { title: titles.plain, titleTyped: titles.plain },
       [UPDATES_ID]: { title: "Updates", updates: true },
     });
   });
@@ -919,6 +1147,34 @@ describe("conversation routes", () => {
     expect((await patch(id, { read: true })).status).toBe(200);
     expect((await patch(id, { read: first.id })).status).toBe(200);
     expect((await open(id)).conversation.unread).toBe(0);
+  });
+
+  it("files the card of an answer whose first try threw after its line, when the answer is retried", async () => {
+    await list();
+    expect((await send("PUT", "/api/board", REPLY_BOARD)).status).toBe(200);
+    const commands = new CommandStore(server.dataDir);
+    const fileSpy = vi.spyOn(CommandStore.prototype, "fileCard");
+    try {
+      // Unfiled until answered, so the retry is what files it.
+      expect(commands.cardConversation("billing-cap")).toBeNull();
+      fileSpy.mockImplementationOnce(() => {
+        throw new Error("database is locked");
+      });
+      const body = { clientId: "reply-retry", itemId: "billing-cap", decision: "comment", rev: await revOf(server.base, cookie, "billing-cap"), text: "lower it" };
+      const answered = await send("POST", "/api/replies", body, browser(cookie));
+      expect(answered.status).toBe(201);
+      const { id } = (await answered.json()) as { id: string };
+      expect(commands.getChatMessage(id)).toMatchObject({ from: "owner", card: "billing-cap" });
+      expect(commands.cardConversation("billing-cap")).toBeNull();
+      // The tap retried (same clientId): no second line, and the card is filed where the line is.
+      expect((await send("POST", "/api/replies", body, browser(cookie))).status).toBeLessThan(300);
+      const thread = commands.getChatMessage(id)!.threadId ?? id;
+      expect(commands.cardConversation("billing-cap")).toMatchObject({ thread, via: "answer" });
+      expect((await open(thread)).messages.filter((message) => message.id === id)).toHaveLength(1);
+    } finally {
+      fileSpy.mockRestore();
+      commands.close();
+    }
   });
 
   it("a card answer is your message with the reply's id in the card's conversation, or starts one titled after the card", async () => {
@@ -1300,6 +1556,71 @@ describe("conversation routes", () => {
     expect(await filed("roll-sound-second")).toMatchObject({ id: ask, via: "ask" });
     const second = await answer("roll-sound-second", "the second sound");
     expect((await open(ask)).messages.map((message) => message.id)).toContain(second);
+  });
+
+  it("a dated card id names no PR, and a replyTo naming nothing files a card nowhere rather than by a guess", async () => {
+    await list();
+    const ask = await owner("The dealer table art", { conversation: null });
+    clock.advance(BATCH_QUIET_MS);
+    const card = (id: string, extra: Record<string, unknown> = {}) => send("PUT", `/api/board/needs/${id}`, { kind: "decision", title: `Card ${id}`, ask: "Pick one\nmore", ...extra });
+    const filed = async (id: string) => ((await (await send("GET", `/api/card-conversations/${id}`)).json()) as { conversation: { id: string; via: string } | null }).conversation;
+    // 1104 is both a PR and a date (4 November): a card id may end in either.
+    const day = "1104";
+    const art = `brass-lamp-${day}`;
+    const dated = `copper-kettle-${day}`;
+    expect((await card(art, { replyTo: ask, pr: 1104 })).status).toBe(200);
+    expect(await filed(art)).toMatchObject({ id: ask, via: "reply-to" });
+    // Minted on 4 November, it is no card of that PR's.
+    expect((await card(dated)).status).toBe(200);
+    expect(await filed(dated)).toBeNull();
+    // A short id names no message: never matched by its PR instead.
+    expect((await card("dealer-clear-ready", { replyTo: "d1e9c29a", pr: 1104 })).status).toBe(200);
+    expect(await filed("dealer-clear-ready")).toBeNull();
+    // The CLI is told it was a slip; a card placed nowhere for another reason is not.
+    const slipOf = async (id: string) => ((await (await send("GET", `/api/card-conversations/${id}`)).json()) as { slip?: boolean }).slip;
+    expect(await slipOf("dealer-clear-ready")).toBe(true);
+    expect(await slipOf(dated)).toBeUndefined();
+    // Its full id still files it there; a real PR suffix still matches.
+    expect((await card("dealer-clear-ready-2", { replyTo: ask })).status).toBe(200);
+    expect(await filed("dealer-clear-ready-2")).toMatchObject({ id: ask, via: "reply-to" });
+    expect((await card("dealer-follow-up", { pr: 1104 })).status).toBe(200);
+    expect(await filed("dealer-follow-up")).toMatchObject({ id: ask, via: "pr" });
+    // A replyTo naming a card on the board that is filed nowhere is no slip: it is matched as before.
+    expect((await card("lone-dealer-sound")).status).toBe(200);
+    expect(await filed("lone-dealer-sound")).toBeNull();
+    expect((await card("lone-dealer-sound-2", { replyTo: "lone-dealer-sound", pr: 1104 })).status).toBe(200);
+    expect(await filed("lone-dealer-sound-2")).toMatchObject({ id: ask, via: "pr" });
+    // Placed nowhere by no match, it is still no slip: the CLI never asks for a full id it was given.
+    expect((await card("quiet-bell-chime", { replyTo: "lone-dealer-sound" })).status).toBe(200);
+    expect(await filed("quiet-bell-chime")).toBeNull();
+    expect(await slipOf("quiet-bell-chime")).toBeUndefined();
+    // A say progress card is filed by reply-to with a PR it borrowed: no later card on that PR follows it there.
+    const progress = "upd-0b8f3c1e-6d2a-0c57-0a1e-3f5d7b9c2e41";
+    expect((await card(progress, { replyTo: art, pr: 5555 })).status).toBe(200);
+    expect(await filed(progress)).toMatchObject({ id: ask, via: "reply-to" });
+    expect((await card("ci-red-5555", { pr: 5555 })).status).toBe(200);
+    expect(await filed("ci-red-5555")).toBeNull();
+    // A slip with an ask that owns a conversation still goes to the ask's.
+    expect((await send("POST", "/api/asks", { id: "a-dealer", words: "The dealer table art", replyId: ask, stage: "building" })).status).toBe(201);
+    expect((await card("dealer-chips", { replyTo: "d1e9c29a", askId: "a-dealer" })).status).toBe(200);
+    expect(await filed("dealer-chips")).toMatchObject({ id: ask, via: "ask" });
+    // Answered, the slipped card starts a conversation of its own: its answer is no more guessed by its PR than it was.
+    const rev = await revOf(server.base, cookie, "dealer-clear-ready");
+    const sent = await send("POST", "/api/replies", { clientId: "reply-slip", itemId: "dealer-clear-ready", decision: "comment", rev, text: "Go" }, browser(cookie));
+    expect(sent.status).toBe(201);
+    const reply = ((await sent.json()) as { id: string }).id;
+    expect(await filed("dealer-clear-ready")).toMatchObject({ id: reply, via: "answer" });
+    // A slipped card whose PR an ask links: filed nowhere, but its Round line names the ask's conversation, and so
+    // does the answer's place.
+    const spin = await owner("Spin button fix", { conversation: null });
+    clock.advance(BATCH_QUIET_MS);
+    expect((await send("POST", "/api/asks", { id: "a-spin-slip", words: "Spin button fix", replyId: spin, stage: "building", prs: [777] })).status).toBe(201);
+    expect((await card("spin-fix", { replyTo: "d1e9c29a", pr: 777 })).status).toBe(200);
+    expect(await filed("spin-fix")).toBeNull();
+    expect(await slipOf("spin-fix")).toBe(true);
+    const spinRev = await revOf(server.base, cookie, "spin-fix");
+    expect((await send("POST", "/api/replies", { clientId: "reply-slip-spin", itemId: "spin-fix", decision: "comment", rev: spinRev, text: "Go" }, browser(cookie))).status).toBe(201);
+    expect(await filed("spin-fix")).toMatchObject({ id: spin, via: "answer" });
   });
 
   it("one conversation per thing: a card carries its ask's conversation, a follow-up card joins by stem or PR, and a merge moves the rest", async () => {

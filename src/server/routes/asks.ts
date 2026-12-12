@@ -62,8 +62,8 @@ export function register(router: Router): void {
     // The app's list wears short titles; the CLI's pages through every ask do not, so they queue none.
     const at = now();
     const pins = all ? new Map() : store.boxPins();
-    const typed = store.typedAskIds(asks);
-    const row = (ask: Ask): Ask => ({ ...listRow(ask), ...(typed.has(ask.id) ? { wordsTyped: true as const } : {}) });
+    const typed = store.typedAskWords(asks);
+    const row = (ask: Ask): Ask => ({ ...listRow(ask), ...(typed.has(ask.id) ? { wordsTyped: typed.get(ask.id)! } : {}) });
     const rows = all ? asks.map(row) : asks.map((ask) => ({ ...row(ask), short: titles.of(ask.words, undefined, at, askProject(ask, pins)) }));
     const body: AsksResponse = { asks: rows, ...(all && last && asks.length === limit ? { next: `${last.createdAt},${last.id}` } : {}) };
     json(response, 200, body);

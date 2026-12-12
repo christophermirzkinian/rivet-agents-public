@@ -62,7 +62,7 @@ const NO_REPO = { state: /** @type {const} */ ("skipped"), line: "skipped: no re
  *   with raw, stdout alone, whole and untouched, for a machine read that is never reported or logged
  * @typedef {{ env: NodeJS.ProcessEnv, home: string, now: () => number, fetch: typeof fetch, token: () => Promise<string>,
  *   run: (bin: string, args: string[], opts: { cwd: string, timeoutMs: number, raw?: boolean, env?: NodeJS.ProcessEnv, watch?: (stream: "stdout" | "stderr", line: string) => void }) => Promise<Ran>,
- *   detach: (args: string[]) => void, bin: (name: string) => string, stdout: (s: string) => void, sleep?: (ms: number) => Promise<void> }} Deps
+ *   detach: (args: string[]) => unknown, bin: (name: string) => string, stdout: (s: string) => void, sleep?: (ms: number) => Promise<void> }} Deps
  * @typedef {{ script: string, onRed: "card" | "look" } | { probe: "up", app: string, onRed: "card" }} Check
  * @typedef {{ state: "green" | "red" | "skipped", line: string, log?: string[], ran?: boolean }} Outcome ran: the script itself ran and failed
  */
@@ -525,14 +525,21 @@ export async function main(argv, d) {
   }
   const check = /** @type {Check | undefined} */ (start.job.check);
   if (start.job.kind === "task" || manual || check?.onRed === "card") {
-    d.detach(start.job.kind === "task" ? ["--chat", id, start.run, JSON.stringify({ kind: "task", name: start.job.name, words: start.job.words, ...(onPlan ? { plan: onPlan } : {}) })] : ["--exec", id, start.run, ...(manual ? ["--manual"] : []), ...(onPlan ? ["--plan", onPlan] : [])]);
+    const notStarted = await d.detach(start.job.kind === "task" ? ["--chat", id, start.run, JSON.stringify({ kind: "task", name: start.job.name, words: start.job.words, ...(onPlan ? { plan: onPlan } : {}) })] : ["--exec", id, start.run, ...(manual ? ["--manual"] : []), ...(onPlan ? ["--plan", onPlan] : [])]);
+    // The run the server holds as started ends red with the reason, and this exit fails, never a pass.
+    if (typeof notStarted === "string") {
+      await put(d, id, { run: start.run, state: "red", line: clip(`The run did not start: ${notStarted}.`), ...(manual ? { manual: true } : {}) });
+      return 1;
+    }
     d.stdout("background\n");
     return 0;
   }
   const outcome = await checkAndReport(d, id, start.run, /** @type {Check} */ (check), LOOK_BUDGET_MS, false);
   // Only a script that ran and failed has a cause to look for; the chat is a task run, so the server holds it to those limits.
   const look = outcome.state === "red" && outcome.ran ? await put(d, id, { run: start.run, state: "look", ...runPlan(d, undefined) }) : null;
-  if (look?.go) d.detach(["--chat", id, start.run, JSON.stringify({ kind: "check", name: start.job.name, check, line: outcome.line })]);
+  const lookNotStarted = look?.go ? await d.detach(["--chat", id, start.run, JSON.stringify({ kind: "check", name: start.job.name, check, line: outcome.line })]) : null;
+  // The look the server holds as started ends with the check's red and the reason, as a look that never ran does.
+  if (typeof lookNotStarted === "string") await send(d, id, { run: start.run, state: "red", line: clip(`${outcome.line} The look into it didn't start: ${lookNotStarted}.`) }, "report");
   d.stdout(`${outcome.state}: ${outcome.line}${look && !look.go ? ` (no chat: ${look.note})` : ""}\n`);
   return outcome.state === "green" ? 0 : 1;
 }
@@ -615,13 +622,14 @@ export const spawnRun = (env) => (bin, args, { cwd, timeoutMs, raw = false, env:
       kill("SIGTERM");
       setTimeout(() => kill("SIGKILL"), 10_000).unref();
     }, timeoutMs);
-    child.stdout.on("data", raw ? (/** @type {Buffer} */ chunk) => void stdout.push(chunk) : take("stdout"));
-    child.stderr.on("data", raw ? () => {} : take("stderr"));
     child.on("error", (err) => {
       clearTimeout(timer);
       if (pid) held.children.delete(pid);
       resolve({ code: null, lines: lines([err.message]), timedOut });
     });
+    // A spawn refused for too many open files (EMFILE/ENFILE) has no stdio; its error above ends the run.
+    child.stdout?.on("data", raw ? (/** @type {Buffer} */ chunk) => void stdout.push(chunk) : take("stdout"));
+    child.stderr?.on("data", raw ? () => {} : take("stderr"));
     child.on("close", (code) => {
       clearTimeout(timer);
       if (pid) held.children.delete(pid);
@@ -643,10 +651,18 @@ function realDeps() {
     token: () => (token ??= readToken(exec, "RIVET_BRIDGE_TOKEN")),
     bin: (name) => resolveBin(name),
     stdout: (s) => void process.stdout.write(s),
-    detach: (args) => {
-      const child = spawn(process.execPath, [self, ...args], { detached: true, stdio: "ignore", env: process.env });
-      child.unref();
-    },
+    // Resolves null once the follow-up is running, or the reason it never started, which the run then reports as red:
+    // a spawn error never exits this run before its own handling, and never reads as a pass.
+    detach: (args) =>
+      new Promise((resolve) => {
+        const child = spawn(process.execPath, [self, ...args], { detached: true, stdio: "ignore", env: process.env });
+        child.once("spawn", () => resolve(null));
+        child.once("error", (err) => {
+          process.stderr.write(`job-run: ${args[0]} did not start: ${err.message}\n`);
+          resolve(err.message);
+        });
+        child.unref();
+      }),
     run: spawnRun(env),
   };
 }

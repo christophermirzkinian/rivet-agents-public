@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { takesDecision, threadKey } from "../src/shared/answers.js";
 import { boardSchema, needSchema } from "../src/shared/board.js";
 import type { ChatPage } from "../src/shared/command.js";
+import { CommandStore } from "../src/server/commandstore.js";
 import { UPDATES_ID } from "../src/shared/conversations.js";
 import { HANDLED_DROP_MS, MAX_CARDS, needRev, openBoard, makeCardRoom, UPDATE_KEEP_MS, withoutHandled, withServerFields } from "../src/server/http.js";
 import { boardPayloads, cardPayload, needLevel } from "../src/server/push.js";
@@ -314,6 +315,28 @@ describe("update cards on the board", () => {
     expect(withoutHandled(server.app.store, stored, soon)).toBeNull();
     const kept = withoutHandled(server.app.store, stored, new Date(Date.now() + UPDATE_KEEP_MS + 60_000));
     expect(kept!.needs.map((need) => need.id)).toEqual(["q1"]);
+  });
+
+  it("leaves the owner's comment unmarked when Rivet's note fails to write, so it never reads replied below over nothing", async () => {
+    const send = (text: string) => fetch(`${server.base}/api/board/needs/u1/comments`, { method: "POST", headers: bearer(BOARD_TOKEN), body: JSON.stringify({ text }) });
+    const lines = async () => ((await (await fetch(`${server.base}/api/chat?limit=50`, { headers: browser(cookie) })).json()) as ChatPage).messages.filter((one) => one.id !== UPDATES_ID);
+    expect((await reply("comment", { text: "what broke it?" })).status).toBe(201);
+    const add = vi.spyOn(CommandStore.prototype, "addChatMessage").mockImplementationOnce(() => {
+      throw new Error("database is locked");
+    });
+    expect((await send("the cache")).status).toBe(201);
+    expect((await lines()).map((message) => [message.from, message.ack?.text])).toEqual([["owner", undefined]]);
+    add.mockRestore();
+    // A mark that fails after the note is in still lets the note through.
+    const ack = vi.spyOn(CommandStore.prototype, "setAck").mockImplementationOnce(() => {
+      throw new Error("database is locked");
+    });
+    expect((await send("the cache, fixed")).status).toBe(201);
+    expect((await lines()).map((message) => [message.from, message.text, message.ack?.text])).toEqual([
+      ["owner", "Comment: what broke it?", undefined],
+      ["rivet", "the cache, fixed", undefined],
+    ]);
+    ack.mockRestore();
   });
 
   it("drops a card with options for a handled comment, as it does a question: the comment is its answer", () => {

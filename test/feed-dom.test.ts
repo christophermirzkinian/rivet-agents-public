@@ -9,6 +9,7 @@ import { when } from "../src/shared/when.js";
 import { answeredTab, NOTHING_NEEDS_YOU, openTab } from "../src/shared/words.js";
 import type { CardThread } from "../src/shared/threads.js";
 import type { Worker } from "../src/shared/workers.js";
+import { refreshRecords } from "../web/src/ops-data.js";
 import { readOutbox, remember } from "../web/src/outbox.js";
 import { app, cardState, changed, navStamp, openingTab, readFreshBoard, refresh, resetSession, settleOpening, subscribe, whenSignedOut } from "../web/src/state.js";
 import { cardMenu, closeAnswerSheet, flushHeld, recoverOutbox, resetFeed, showCard, showList, TAP_LOCK_MS } from "../web/src/views/feed.js";
@@ -2038,7 +2039,7 @@ describe("the crew on the feed", () => {
 
   it("keeps the conversation's title on a card's top line as typed when it is the owner's own words, and its label with it", async () => {
     needs = [need("a", "a1"), need("b", "b1")];
-    cardLinks = [{ card: "a", thread: "t-login", title: "Rivet login", titleTyped: true, round: 2 }];
+    cardLinks = [{ card: "a", thread: "t-login", title: "Rivet login", titleTyped: "Rivet login", round: 2 }];
     await signIn();
     const line = root.querySelector<HTMLButtonElement>(".card.top .card-head .card-thread")!;
     expect(line.textContent).toBe("Round 2 · Rivet login");
@@ -2048,6 +2049,11 @@ describe("the crew on the feed", () => {
     await signIn();
     const plain = root.querySelector<HTMLButtonElement>(".card.top .card-head .card-thread")!;
     expect([plain.querySelector("[data-typed]"), plain.hasAttribute("data-typed-label")]).toEqual([null, false]);
+    cardLinks = [{ card: "a", thread: "t-login", title: "About “Rivet login” (card): Rivet login", titleTyped: "Rivet login", round: 2 }];
+    await signIn();
+    const tagged = root.querySelector<HTMLButtonElement>(".card.top .card-head .card-thread")!;
+    expect([tagged.querySelector("[data-typed]")?.textContent, tagged.hasAttribute("data-typed-label")]).toEqual(["Rivet login", true]);
+    expect(tagged.getAttribute("aria-label")).toBe("Round 2 of the conversation About “Rivet login” (card): Rivet login. Open the conversation.");
   });
 
   it.each([
@@ -3199,22 +3205,20 @@ describe("the desktop layout", () => {
     expect(root.querySelector("aside.side .chat")).not.toBeNull();
   });
 
-  it("F collapses everything but the card, and F again brings the panes back as they were", async () => {
-    localStorage.setItem("rivet.desk.layout", JSON.stringify({ chat: true }));
+  it("a Focus an older build saved leaves the panes as they were set, and F does nothing", async () => {
+    localStorage.setItem("rivet.desk.layout", JSON.stringify({ chat: true, rail: "full", focus: true }));
     vi.stubGlobal("EventSource", undefined);
     needs = [need("a", "a1")];
     await signIn();
-    const app = root;
 
-    await press("f");
-    expect(app.classList.contains("desk-focus")).toBe(true);
-    expect(app.classList.contains("rail-icons")).toBe(true);
-    expect(root.querySelector("aside.side .chat")).toBeNull();
-    expect(topId()).toBe("a");
-
-    await press("f");
-    expect(app.classList.contains("desk-focus")).toBe(false);
     expect(root.querySelector("aside.side .chat")).not.toBeNull();
+    expect(root.classList.contains("rail-icons")).toBe(false);
+    expect(root.querySelector(".topbar .focus-toggle, .topbar [aria-label='Focus']")).toBeNull();
+
+    await press("f");
+    expect(root.querySelector("aside.side .chat")).not.toBeNull();
+    expect(root.classList.contains("rail-icons")).toBe(false);
+    expect(topId()).toBe("a");
   });
 
   it("chat's grip resizes it from the keyboard, and double-click puts the default back", async () => {
@@ -3440,7 +3444,7 @@ describe("the desktop layout", () => {
     await signIn();
     await press("?", { shiftKey: true });
     const help = document.querySelector(".sheet[aria-label='Keyboard shortcuts']");
-    expect(help?.textContent).toContain("Focus: the card alone");
+    expect(help?.textContent).not.toContain("Focus");
     expect(help?.textContent).toContain("Show or collapse chat");
     expect(help?.textContent).not.toContain("inner edge");
     const tip = help!.querySelector<HTMLButtonElement>(".shortcuts-title .info-tip")!;
@@ -3524,12 +3528,12 @@ describe("the board's lists", () => {
     };
   });
 
-  it("chat and the rail fold from their own chevrons, the top bar keeps only Focus, and the keys still work", async () => {
+  it("chat and the rail fold from their own chevrons, the top bar holds no pane control, and the keys still work", async () => {
     localStorage.setItem("rivet.desk.layout", JSON.stringify({ chat: true, rail: "full" }));
     vi.stubGlobal("EventSource", undefined);
     needs = [need("a", "a1")];
     await signIn();
-    expect([...root.querySelectorAll(".topbar .pane-toggle")].map((b) => b.getAttribute("aria-label"))).toEqual(["Focus"]);
+    expect(root.querySelector(".topbar .pane-toggle")).toBeNull();
     const fold = (pane: string) => root.querySelector<HTMLButtonElement>(`.pane-fold.fold-${pane}`);
     expect(fold("list")).toBeNull();
     expect(fold("chat")?.getAttribute("aria-label")).toBe("Hide chat");
@@ -4551,10 +4555,19 @@ describe("the cheer for the last card", () => {
   /** The cheer's heading, else what the pane says once it rests with no card open. */
   const title = () => root.querySelector(".clear-title, .decide-none-line, p.decide-none")?.textContent;
   const happy = () => root.querySelector(".clear-rivet")?.classList.contains("is-happy");
+  /** All clear is said only once who is on what has been read, so it reads here. */
+  async function readRecords(): Promise<void> {
+    const served = (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input) === "/api/ops/status" ? Promise.resolve(json({ statuses: [] })) : String(input) === "/api/ops/dismissals" ? Promise.resolve(json({ dismissals: [] })) : fakeFetch(input, init);
+    vi.stubGlobal("fetch", vi.fn(served));
+    refreshRecords();
+    await settle(0);
+  }
 
   it("answering the last waiting card cheers with confetti for a few seconds, then the home screen comes back by itself", async () => {
     needs = [need("a", "a1"), need("b", "b1")];
     await signIn();
+    await readRecords();
     actionButton("Approve").click();
     expect(root.querySelector(".clear")).toBeNull();
     await settle(TAP_LOCK_MS);
@@ -4630,6 +4643,7 @@ describe("the cheer for the last card", () => {
     vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({ matches: query.includes("reduce"), media: query, addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList);
     needs = [need("a", "a1")];
     await signIn();
+    await readRecords();
     actionButton("Approve").click();
     expect(title()).toBe("You cleared them all!");
     expect(root.querySelector(".clear-lede")?.textContent).toBe(NOTHING_NEEDS_YOU);

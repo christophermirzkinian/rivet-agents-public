@@ -75,7 +75,7 @@ import { registerThreads } from "./threads.js";
 import { mayActByCode } from "../answer-acts.js";
 import { guardedInterval } from "../timers.js";
 import { parseRedacted, redactFeed, redactLog, redactScreen, SAY_MEDIA } from "../redact.js";
-import { RIVET_NAME, hisOwnWords, searchNeedles } from "../../shared/names.js";
+import { RIVET_NAME, hisWords, searchNeedles } from "../../shared/names.js";
 
 
 const SMALL_BODY_MAX = 64 * 1024;
@@ -91,6 +91,12 @@ const SAVED_PREFIX = "/api/chat/saved/";
 const SWEEP_MS = 15_000;
 const uploadStartSchema = z.object({ name: z.string().min(1).max(1024), size: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), lastModified: z.number().int() });
 const BATCH_SWEEP_MS = 1_000;
+/**
+ * How long a chat window's sends may keep failing before it stops holding the newer ones, timed from its first failure
+ * so a burst of POSTs never spends it early, on a monotonic clock so a wall clock stepped either way never stretches or
+ * cuts it; the window is named in the log and still goes on the next bridge attach.
+ */
+export const CHAT_SEND_HOLD_MS = 30_000;
 const OUTSTANDING_WINDOW_MS = 24 * 60 * 60_000;
 const OUTSTANDING_MAX = 200;
 /** True when `text` names `word` as a whole word (an ask id, a chat name). */
@@ -125,10 +131,15 @@ const EVENT: Record<ActionKind, string> = {
   models: "models",
 };
 
-/** Up to 120 characters of a message, centred on the match so the header's ranking still finds the term in it. */
-function snippet(text: string, query: string): string {
+/**
+ * Up to 120 characters of a message, centred on the match so the header's ranking still finds the term in it, and its
+ * end that is his own words when the message's end `his` is (hisWords): what the window shows after the tags the app
+ * filled in, all of it when the window starts after them.
+ */
+function snippet(text: string, query: string, his: string | null = null): { text: string; typed?: string } {
   const chars = Array.from(text);
-  if (chars.length <= 120) return text;
+  const tags = his?.trim() ? text.length - his.length : null;
+  if (chars.length <= 120) return { text, ...(tags !== null ? { typed: text.slice(tags) } : {}) };
   // The words found, the old name included when the search said Rivet (searchNeedles).
   const needle = searchNeedles(query.trim()).find((words) => text.toLowerCase().includes(words.toLowerCase())) ?? query.trim();
   const at = text.toLowerCase().indexOf(needle.toLowerCase());
@@ -136,7 +147,11 @@ function snippet(text: string, query: string): string {
   const width = 118;
   const start = Math.max(0, Math.min(match - Math.floor((width - Array.from(needle).length) / 2), chars.length - width));
   const end = start + width;
-  return `${start > 0 ? "…" : ""}${chars.slice(start, end).join("")}${end < chars.length ? "…" : ""}`;
+  const shown = `${start > 0 ? "…" : ""}${chars.slice(start, end).join("")}${end < chars.length ? "…" : ""}`;
+  if (tags === null) return { text: shown };
+  const from = chars.slice(0, start).join("").length;
+  const typed = from >= tags ? shown : shown.slice((start > 0 ? 1 : 0) + tags - from);
+  return { text: shown, ...(typed.replace(/…$/, "").trim() ? { typed } : {}) };
 }
 
 /** How long the owner's Fix it tap lets rivet fix open a chat on a PR another person wrote or pushed to. */
@@ -162,8 +177,13 @@ export function register(router: Router): void {
    * bridge drops a line it already typed).
    */
   let flushCut = false;
-  /** Windows whose send threw: the next run sends them again, in their place among the new ones. */
+  /**
+   * Windows held for the next run: each whose send threw, and every newer one held behind it so the bridge never types
+   * a later window first. The run reads them back from the queue, oldest first, with the new ones in their place.
+   */
   const unsent = new Set<string>();
+  /** When (performance.now) each failing window's sends began failing, how many have failed since, and if it is released. */
+  const sendFailures = new Map<string, { since: number; tries: number; released: boolean }>();
   // A window left open across a restart flushes at once; the bridge gets it on attach.
   flushDue();
   const batchSweep = guardedInterval(flushDue, BATCH_SWEEP_MS, "chat windows", logger);
@@ -275,40 +295,79 @@ export function register(router: Router): void {
     broadcastBatch(lead.id);
   }
 
-  /**
-   * Chat windows: see flushCut and unsent. Nothing is re-sent while flushes keep failing; after a cut, the new windows
-   * go out in order among the old ones; and each window is sent on its own, so one that fails holds up no other and
-   * alone goes again next run. A failure is thrown after the sends, for the timer's guard to log.
-   */
+  /** The chat window sweep: closes the windows now due and sends them; a failure is thrown for the timer's guard to log. */
   function flushDue(): void {
     const time = now();
     const cut = flushCut;
+    // Nothing is re-sent while flushes keep failing: the first run that flushes whole repairs the cut.
     flushCut = true;
     const fresh = commands.flushDue(time.getTime(), time.toISOString());
+    flushCut = cut;
+    const failure = sendWindows(fresh);
+    if (failure !== undefined) throw failure;
+  }
+
+  /**
+   * The one path closed chat windows take to the bridge, from the sweep and from a POST alike, so they go in order.
+   * While anything is held (a cut flush, a failed send), the held windows are read back from the queue first, oldest
+   * first with the new ones in their place; if that read fails the new ones are held too. A window whose send throws
+   * holds every newer one, and goes again next run before them. Once it has failed for CHAT_SEND_HOLD_MS it is named in
+   * the log and released: it holds nothing again, even when a later re-read tries it, and still goes on the next bridge
+   * attach. Returns the first failure, if any.
+   */
+  function sendWindows(fresh: AuditEntry[]): unknown {
     const freshIds = new Set(fresh.map((lead) => lead.id));
     let leads = fresh;
-    let failure: unknown;
-    if (cut || unsent.size) {
+    if (flushCut || unsent.size) {
+      const cut = flushCut;
+      let all: AuditEntry[];
       try {
-        leads = commands.queuedChat().filter((lead) => cut || unsent.has(lead.id) || freshIds.has(lead.id));
-        unsent.clear();
+        all = commands.queuedChat();
       } catch (error) {
-        // The old windows wait for a run that can read them; the new ones still go now.
-        failure = error;
+        for (const id of freshIds) unsent.add(id);
+        return error;
       }
+      leads = all.filter((lead) => cut || unsent.has(lead.id) || freshIds.has(lead.id));
+      flushCut = false;
+      unsent.clear();
+      // A failing window the bridge has since acked, or Cancel took back, is no longer counted. Read against the whole
+      // queue, so a released window still queued keeps its record while other windows are re-read.
+      const queued = new Set(all.map((lead) => lead.id));
+      for (const id of sendFailures.keys()) if (!queued.has(id)) sendFailures.delete(id);
     }
-    flushCut = failure === undefined ? false : cut;
+    // `holding` is the failure that holds every newer window this run; a released window's holds nothing.
+    let holding: unknown;
+    let failure: unknown;
     for (const lead of leads) {
+      if (holding !== undefined) {
+        unsent.add(lead.id);
+        continue;
+      }
       try {
-        // A Town tell or Team Chat post cut short before its ask, as on attach.
+        // A Team room post cut short before its ask, as on attach.
         if (!freshIds.has(lead.id)) ensureAsk(store, lead);
         sendBatch(lead);
+        sendFailures.delete(lead.id);
       } catch (error) {
-        unsent.add(lead.id);
         failure ??= error;
+        const at = performance.now();
+        const failing = sendFailures.get(lead.id) ?? { since: at, tries: 0, released: false };
+        failing.tries += 1;
+        sendFailures.set(lead.id, failing);
+        if (failing.released) continue;
+        const why = error instanceof Error ? error.message : String(error);
+        if (at - failing.since < CHAT_SEND_HOLD_MS) {
+          holding = error;
+          unsent.add(lead.id);
+          if (failing.tries === 1) logger.error(`[chat windows] window ${lead.id} not sent, held with every newer one: ${why}`);
+        } else {
+          failing.released = true;
+          const seconds = Math.round((at - failing.since) / 1000);
+          logger.error(`[chat windows] window ${lead.id} failed ${failing.tries} sends over ${seconds} s, left for the next bridge attach: ${why}`);
+        }
       }
     }
-    if (failure !== undefined) throw failure;
+    return failure;
   }
 
   function logsEvent(repo: string, chat: string, until: number) {
@@ -374,9 +433,9 @@ export function register(router: Router): void {
         bridge.chatWindowMax(),
         bridge.photoRefusal() ? 0 : bridge.chatWindowImages(),
       );
-      if (closed) sendBatch(closed);
-      // Send delay Off: this line's window goes at once.
-      if (sent) sendBatch(sent);
+      // The window this line closed, then (Send delay Off) its own, go at once through the sweep's ordered path:
+      // after any window held before them, and if a send fails they are held for the sweep, never left for an attach.
+      if (closed || sent) sendWindows([closed, sent].filter((lead): lead is AuditEntry => lead !== null));
       broadcast(commands.getChatMessage(entry.id)!);
       // His line under an ask awaiting him answers it: its wait card goes (asks/waits.ts).
       router.deps.refreshWaits();
@@ -614,7 +673,8 @@ export function register(router: Router): void {
     return Object.fromEntries(
       rows.map((row) => {
         const ask = asks.get(row.id)?.[0];
-        return [row.id, { title: rowTitle(row), ...(titleTyped(row) ? { titleTyped: true as const } : {}), ...(ask ? { ask: ask.id } : {}), ...(row.id === UPDATES_ID ? { updates: true } : {}) }];
+        const typed = titleTyped(row);
+        return [row.id, { title: rowTitle(row), ...(typed ? { titleTyped: typed } : {}), ...(ask ? { ask: ask.id } : {}), ...(row.id === UPDATES_ID ? { updates: true } : {}) }];
       }),
     );
   }
@@ -628,20 +688,21 @@ export function register(router: Router): void {
       kind: "message",
       key: `conversation:${hit.id}`,
       title: hit.title,
-      ...(hit.typed ? { titleTyped: true as const } : {}),
+      ...(hit.typed ? { titleTyped: hit.title } : {}),
       detail: "Conversation",
       at: hit.at,
       open: { type: "message", id: hit.id },
     }));
     const said: SearchItem[] = commands.searchChat(query, 20).map((hit) => {
       const name = commands.conversationName(hit.thread);
+      const shown = snippet(hit.text, query, hit.from === "owner" ? hisWords(hit) : null);
       return {
         kind: "message",
         key: `message:${hit.id}`,
-        title: snippet(hit.text, query),
-        ...(hit.from === "owner" && hisOwnWords(hit) ? { titleTyped: true as const } : {}),
+        title: shown.text,
+        ...(shown.typed ? { titleTyped: shown.typed } : {}),
         detail: `${hit.from === "owner" ? "You" : RIVET_NAME} in ${name?.title ?? "a conversation"}`,
-        ...(name?.typed ? { detailTyped: name.title } : {}),
+        ...(name?.typed ? { detailTyped: name.typed } : {}),
         at: hit.at,
         open: { type: "message", id: hit.id },
       };

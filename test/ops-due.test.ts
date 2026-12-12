@@ -159,4 +159,76 @@ describe("work under way says when it will be done and why", () => {
     expect(await cli(["status", "set", "ci", "ci", "--state", "in-progress"])).toBe(2);
     expect(stderr).toMatch(/--state in-progress needs --eta/);
   });
+
+  it("rivet status set --repo names the repo of a chat's --pr, and --repo \"\" removes it", async () => {
+    let stderr = "";
+    const env = { RIVET_BRIDGE_DEV: "1", RIVET_BOARD_TOKEN: BOARD_TOKEN, RIVET_URL: server.base, PATH: "" };
+    const cli = (argv: string[]): Promise<number> => run(argv, { env, stdout: () => undefined, stderr: (s: string) => void (stderr += s) });
+    const OTHER = "example-org/other-repo";
+    const set = ["status", "set", "runner", "gpu-1", "--state", "in-progress", "--eta", "3pm", "--why", "the runner lost its disk"];
+    expect(await cli([...set, "--chat", "other-fix", "--repo", OTHER, "--pr", "12"]), stderr).toBe(0);
+    expect((await list())[0]).toMatchObject({ kind: "runner", key: "gpu-1", chat: "other-fix", repo: OTHER, pr: 12 });
+    expect(await cli([...set, "--repo", "not a repo"])).toBe(2);
+    expect(stderr).toMatch(/--repo is owner\/name/);
+    stderr = "";
+    expect(await cli([...set, "--repo", ""])).toBe(2);
+    expect(stderr).toBe(
+      `rivet: runner gpu-1 is in ${OTHER} with PR #12, which --repo "" would all read as example-org/example-repo's: pass --force to move the record (it also skips the --chat check); nothing was written\n`,
+    );
+    expect((await list())[0]).toMatchObject({ repo: OTHER, pr: 12, version: 1 });
+    // Naming another chat, or none, with no --repo makes the server drop the stored repo: the same move, refused alike.
+    for (const other of ["rivet-fix", ""]) {
+      stderr = "";
+      expect(await cli([...set, "--chat", other])).toBe(2);
+      expect(stderr).toBe(
+        `rivet: runner gpu-1 is in ${OTHER} with PR #12, which --chat ${other || '""'} with no --repo would all read as example-org/example-repo's: pass --repo ${OTHER} to keep them there, or pass --force to move the record (it also skips the --chat check); nothing was written\n`,
+      );
+    }
+    expect((await list())[0]).toMatchObject({ chat: "other-fix", repo: OTHER, pr: 12, version: 1 });
+    expect(await cli([...set, "--chat", "other-fix"]), stderr).toBe(0);
+    expect((await list())[0]).toMatchObject({ chat: "other-fix", repo: OTHER, pr: 12, version: 2 });
+    expect(await cli([...set, "--repo", OTHER]), stderr).toBe(0);
+    expect(await cli([...set, "--repo", "", "--force"]), stderr).toBe(0);
+    expect((await list())[0]).toMatchObject({ pr: 12 });
+    expect((await list())[0]).not.toHaveProperty("repo");
+    // A write naming its own PR moves no stored one.
+    expect(await cli([...set, "--repo", OTHER, "--pr", "13"]), stderr).toBe(0);
+    expect((await list())[0]).toMatchObject({ repo: OTHER, pr: 13 });
+  });
+
+  it("rivet status set checks --chat against its --repo's chats and names --repo in the hint", async () => {
+    let stderr = "";
+    const OTHER = "example-org/other-repo";
+    const town: typeof fetch = async (url, init) =>
+      new URL(String(url)).pathname === "/api/workers" ? Response.json({ workers: [{ chat: "other-fix", repo: OTHER }] }) : fetch(url, init);
+    const env = { RIVET_BRIDGE_DEV: "1", RIVET_BOARD_TOKEN: BOARD_TOKEN, RIVET_URL: server.base, PATH: "" };
+    const cli = (argv: string[]): Promise<number> => run(argv, { env, fetch: town, stdout: () => undefined, stderr: (s: string) => void (stderr += s) });
+    const set = ["status", "set", "runner", "gpu-1", "--state", "backlog", "--chat", "other-fix-fd"];
+    expect(await cli(set)).toBe(2);
+    expect(stderr).toMatch(`did you mean other-fix in ${OTHER}? pass --chat other-fix --repo ${OTHER}, or --force`);
+    stderr = "";
+    expect(await cli([...set, "--repo", "example-org/example-repo"]), stderr).toBe(0);
+    expect(stderr).toMatch("other-fix-fd is not on the Town yet");
+  });
+
+  it("rivet status set --repo is written only to the version it read", async () => {
+    let stderr = "";
+    const OTHER = "example-org/other-repo";
+    expect((await put("runner/gpu-1", { state: "backlog", chat: "other-fix", repo: OTHER })).status).toBe(201);
+    let raced = false;
+    // Another writer gives the record a PR between the CLI's read of it and its write.
+    const racing: typeof fetch = async (url, init) => {
+      const answer = await fetch(url, init);
+      if (!raced && (init?.method ?? "GET") === "GET" && new URL(String(url)).pathname === "/api/ops/status") {
+        raced = true;
+        expect((await put("runner/gpu-1", { state: "backlog", pr: 12 })).status).toBe(200);
+      }
+      return answer;
+    };
+    const env = { RIVET_BRIDGE_DEV: "1", RIVET_BOARD_TOKEN: BOARD_TOKEN, RIVET_URL: server.base, PATH: "" };
+    expect(await run(["status", "set", "runner", "gpu-1", "--state", "backlog", "--repo", ""], { env, fetch: racing, stdout: () => undefined, stderr: (s: string) => void (stderr += s) })).toBe(1);
+    expect(raced).toBe(true);
+    expect(stderr).toMatch(/http 409/);
+    expect((await list())[0]).toMatchObject({ repo: OTHER, pr: 12 });
+  });
 });

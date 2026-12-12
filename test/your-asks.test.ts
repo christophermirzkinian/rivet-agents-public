@@ -30,8 +30,11 @@ describe("Your asks", () => {
   });
 
   it("shows a row's words as you typed them only when the server says they are your typed words", () => {
-    const { open } = askRows([ask("typed", { words: "Rivet, ship it", wordsTyped: true }), ask("mine", { words: "Rivet check" })], NOW);
-    expect(open.map((row) => [row.id, row.typed === true])).toEqual(expect.arrayContaining([["typed", true], ["mine", false]]));
+    const { open } = askRows(
+      [ask("typed", { words: "Rivet, ship it", wordsTyped: "Rivet, ship it" }), ask("mine", { words: "Rivet check" }), ask("tagged", { words: "About PR #12: Rivet ship", wordsTyped: "Rivet ship" })],
+      NOW,
+    );
+    expect(open.map((row) => [row.id, row.typed ?? null])).toEqual(expect.arrayContaining([["typed", "Rivet, ship it"], ["mine", null], ["tagged", "Rivet ship"]]));
   });
 
   it("opens a needs-you ask's card, and says it needs you", () => {

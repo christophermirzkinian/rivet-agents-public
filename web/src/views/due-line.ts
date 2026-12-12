@@ -2,13 +2,13 @@ import "./due-line.css";
 
 import { isFinished, type Ask } from "../../../src/shared/asks.js";
 import { NO_REPO } from "../../../src/shared/repos.js";
-import { showsWords } from "../../../src/shared/short-titles.js";
+import { askShownWords } from "../../../src/shared/short-titles.js";
 import { when } from "../../../src/shared/when.js";
 import { stageWord } from "../../../src/shared/words.js";
 import { getAsks } from "../api.js";
 import { button, h, ICONS, svg } from "../dom.js";
 import { StaleSession } from "../session.js";
-import { TYPED, TYPED_LABEL } from "../rivet-words.js";
+import { shownText, TYPED_LABEL, typedEnd, typedLine } from "../rivet-words.js";
 import { failedWords, STALE_WORDS } from "./reading.js";
 import { closeSheet, openSheet } from "./sheet.js";
 import { openChatSheet } from "./worker-sheet.js";
@@ -67,16 +67,16 @@ export function dueTitle(ask: Ask, conversationTitle?: string | null): string {
   return words.length > TITLE_MAX ? `${words.slice(0, TITLE_MAX - 1).trimEnd()}…` : words;
 }
 
-/** A conversation's title as Chat holds it, and whether it is his own words (ThreadSummary.titleTyped). */
-export type DueConversation = { title: string; typed?: boolean } | null;
+/** A conversation's title as Chat holds it, and its end that is his own words (ThreadSummary.titleTyped). */
+export type DueConversation = { title: string; typed?: string } | null;
 
 /**
- * Whether dueTitle names the ask by his own words: a conversation title of his, or with none and no title of Haiku's,
+ * The end of dueTitle that is his own words: of a conversation title of his, or with none and no title of Haiku's, of
  * his ask's words as he typed them (Ask.wordsTyped). They show as he typed them.
  */
-export function dueTyped(ask: Ask, conversation?: DueConversation): boolean {
-  if (conversation?.title.trim()) return conversation.typed === true;
-  return ask.wordsTyped === true && showsWords(ask.short, ask.words);
+export function dueTyped(ask: Ask, conversation?: DueConversation): string | undefined {
+  if (conversation?.title.trim()) return conversation.typed;
+  return askShownWords(ask, dueTitle(ask));
 }
 
 /**
@@ -124,7 +124,10 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
   const el = h("button", { class: "icon-btn chat-options chat-due", attrs: { type: "button", "data-use": "chat.due.open" }, on: { click: () => (read ? openList() : openFailed()) } });
   el.hidden = true;
   const titleOf = (ask: Ask) => dueTitle(ask, conversationTitle(ask)?.title);
-  const titleEl = (ask: Ask) => h("strong", { attrs: dueTyped(ask, conversationTitle(ask)) ? { [TYPED]: "" } : {} }, titleOf(ask));
+  const titleEl = (ask: Ask) => {
+    const title = typedLine(titleOf(ask), dueTyped(ask, conversationTitle(ask)));
+    return h("strong", { attrs: title.attrs }, ...title.children);
+  };
 
   function paint(): void {
     const now = Date.now();
@@ -149,12 +152,13 @@ export function dueLine(jump: (message: string) => void, conversationTitle: (ask
       return el.setAttribute("aria-label", `${unsure}Nothing has a time. Show what is done and due`);
     }
     const { late, title, time, more, ask } = words;
-    // Its label's other words are fixed and never the old name: his title in it is heard as he typed it.
-    el.toggleAttribute(TYPED_LABEL, dueTyped(ask, conversationTitle(ask)));
+    // Its label's other words are fixed and never the old name: his words in its title are heard as he typed them.
+    const typed = dueTyped(ask, conversationTitle(ask));
+    el.toggleAttribute(TYPED_LABEL, typed !== undefined);
     el.classList.toggle("late", late > 0);
     // A plain clock, no time on it;
     // a screen reader still hears what is next. Never a bare count of late things (words §3d): it says the late time.
-    const said = `${late ? "Late" : "Next"} ${time} · ${title}`;
+    const said = `${late ? "Late" : "Next"} ${time} · ${typed ? shownText(h("span", {}, ...typedEnd(title, typed))) : title}`;
     el.setAttribute("aria-label", `${unsure}${said}${more ? `, ${more} more` : ""}. Show what is done and due`);
   }
 

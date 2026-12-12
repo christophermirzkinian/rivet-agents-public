@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { APP_NAME, STORED_NAME } from "../src/shared/names.js";
 import { probeCloud, resetCloud } from "../web/src/cloud-agent.js";
 import { h, keepFocus } from "../web/src/dom.js";
-import { showRivetWords, shownText, TYPED, TYPED_LABEL, typedEnd } from "../web/src/rivet-words.js";
+import { showRivetWords, shownText, TYPED, TYPED_LABEL, typedEnd, typedLine } from "../web/src/rivet-words.js";
+import { askShownWords, shownTitle } from "../src/shared/short-titles.js";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 let stop: (() => void) | null = null;
@@ -87,6 +88,17 @@ describe("showRivetWords", () => {
     document.body.append(line, other);
     stop = showRivetWords();
     expect([line.textContent, other.textContent]).toEqual(["Rivet in Rivet's mind", "Rivet Ops"]);
+  });
+
+  it("takes an older server's `true` for his words as no end of them: nothing marked, nothing thrown", () => {
+    const old = true as unknown as string;
+    const end = h("p", {}, ...typedEnd("Rivet is true", old));
+    const whole = typedLine("Rivet is true", old);
+    const ask = { words: "About PR #12: Rivet fix it", wordsTyped: old };
+    expect(askShownWords(ask, shownTitle(undefined, ask.words))).toBeUndefined();
+    document.body.append(end, h("p", { attrs: whole.attrs }, ...whole.children));
+    stop = showRivetWords();
+    expect([...document.body.querySelectorAll("p")].map((p) => p.textContent)).toEqual(["Rivet is true", "Rivet is true"]);
   });
 
   it("shows a PR title, a note and a label with the old name as Rivet, on the page and as it changes", async () => {

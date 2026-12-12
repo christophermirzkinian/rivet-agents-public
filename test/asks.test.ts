@@ -759,6 +759,8 @@ describe("an ask from a message", () => {
     chat("msg-4", "Make it bigger", true);
     chat("msg-5", "Ask Rivet", undefined, "need-1");
     chat("msg-6", `Rivet, ${"long ".repeat(MAX_ASK_WORDS / 5)}`, true);
+    chat("msg-7", "About “Rivet login” (card, PR #12): Rivet should keep this", true);
+    chat("msg-8", "About PR #12: ", true);
     commands.close();
     await create({ id: "a-1", from: "msg-1", who: "owner" });
     await create({ id: "a-2", from: "msg-2", who: "owner" });
@@ -768,9 +770,15 @@ describe("an ask from a message", () => {
     await create({ id: "a-6", words: "Rivet, by hand", who: "owner" });
     // A line longer than an ask holds is cut: the cut is still his words.
     expect((await create({ id: "a-7", from: "msg-6", who: "owner" })).words).toMatch(/…$/);
+    // Tags the app filled in before his words: only his words are his; a line of tags alone is none of his.
+    await create({ id: "a-8", from: "msg-7", who: "owner" });
+    await create({ id: "a-9", from: "msg-8", words: "About PR #12:", who: "owner" });
     const typed = (asks: readonly Ask[]) => asks.filter((ask) => ask.wordsTyped).map((ask) => ask.id);
-    expect(typed((await page()).asks).sort()).toEqual(["a-1", "a-2", "a-7"]);
-    expect(typed((await page("?all=1")).asks).sort()).toEqual(["a-1", "a-2", "a-7"]);
+    expect(typed((await page()).asks).sort()).toEqual(["a-1", "a-2", "a-7", "a-8"]);
+    expect(typed((await page("?all=1")).asks).sort()).toEqual(["a-1", "a-2", "a-7", "a-8"]);
+    const words = Object.fromEntries((await page()).asks.map((ask) => [ask.id, ask.wordsTyped]));
+    expect([words["a-1"], words["a-8"]]).toEqual(["Tell Rivet  to ship it", "Rivet should keep this"]);
+    expect(words["a-7"]).toMatch(/^Rivet, long .*…$/);
   });
 });
 
@@ -825,6 +833,26 @@ describe("the CLI's side of asks", () => {
     expect(cards.find((card) => card.id === "ask-a-13-done")?.ask).toBe(`You asked: Close a-13\nDone: ${SAID}`);
     expect(cards.find((card) => card.id === "ask-a-14-done")?.ask).toBe("You asked: Close a-14\nDone: shipped to the Lab for testing today");
     expect(cards.every((card) => card.pr === undefined)).toBe(true);
+  });
+
+  it("rivet ask close parked --issue takes --repo, refused as ask set's is when it would move the ask's PRs", async () => {
+    const { call, out } = cli();
+    const OTHER = "example-org/other-repo";
+    await create({ id: "a-30", words: "Park the OTHER fix" });
+    expect(await call(["ask", "close", "a-30", "parked", "--issue", "77", "--repo", OTHER]), out.stderr).toBe(0);
+    expect(await get("a-30")).toMatchObject({ stage: "parked", issue: 77, repo: OTHER });
+    await create({ id: "a-31", words: "Park the other fix", prs: [12] });
+    expect(await call(["ask", "close", "a-31", "parked", "--issue", "78", "--repo", OTHER])).toBe(2);
+    expect(out.stderr).toBe(
+      `rivet: ask a-31 has PR #12 and no repo, so they are read as its chat's repo while the chat is on the Town and as example-org/example-repo's after: pass --force to name ${OTHER} as theirs; nothing was written\n`,
+    );
+    expect((await get("a-31")).stage).toBe("queued");
+    out.stderr = "";
+    expect(await call(["ask", "close", "a-31", "parked", "--issue", "78", "--repo", "not a repo"])).toBe(2);
+    expect(out.stderr).toMatch(/--repo is owner\/name/);
+    out.stderr = "";
+    expect(await call(["ask", "close", "a-31", "parked", "--issue", "78", "--repo", OTHER, "--force"]), out.stderr).toBe(0);
+    expect(await get("a-31")).toMatchObject({ stage: "parked", issue: 78, repo: OTHER, prs: [12] });
   });
 
   it("moves an ask to needs-you with no card named: the server cards it (asks/waits.ts)", async () => {

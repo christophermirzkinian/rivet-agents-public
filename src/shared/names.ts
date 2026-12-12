@@ -160,12 +160,31 @@ export function hisCutWords(message: { text: string; typed?: true; card?: unknow
 }
 
 /**
- * A line the server keeps as his, whole (a conversation's title, an ask's words, a search hit): no tap's, card answer's
- * or server's line (hisWords). Those carry one mark for the whole text, so a line with app tags before his words keeps
- * the tags too; renaming them would rename his words with them.
+ * The end of `shown`, his line `whole` as a surface shows it (its first line, its spaces flattened, cut short with `…`),
+ * that is his own words, `whole`'s end `his` (hisWords): all of `shown` when `whole` is all his, else what `shown` has
+ * after the same tags, or, where the surface rewrote the tags (a dropped link, a sign it blanks), the end of `shown` that
+ * is all of `his`. None when the cut fell inside the tags or left nothing of his after them.
  */
-export function hisOwnWords(message: { text: string; typed?: true; card?: unknown }): boolean {
-  return hisWords(message) !== null;
+export function hisShownWords(shown: string, whole: string, his: string | null | undefined): string | undefined {
+  // An older server sends `true` for his words.
+  if (typeof his !== "string" || !his.trim() || !whole.endsWith(his)) return undefined;
+  const tags = whole.slice(0, whole.length - his.length).trim();
+  if (!tags) return shown || undefined;
+  const pattern = (text: string) =>
+    text
+      .trim()
+      .split(/\s+/)
+      .map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("\\s+");
+  const lead = new RegExp(`^\\s*${pattern(tags)}\\s+`).exec(shown);
+  if (!lead) {
+    // Only right after the tags' own last word (`(card):`, `—`), so a cut inside the tags that happens to end on
+    // the same words as his never marks the agent's words as his.
+    const end = new RegExp(`(?:^|\\s)${pattern(tags.split(/\s+/).pop() ?? "")}\\s+(?=${pattern(his)}\\s*$)`).exec(shown);
+    return end ? shown.slice(end.index + end[0].length) : undefined;
+  }
+  const rest = shown.slice(lead[0].length);
+  return rest.replace(/…$/, "").trim() ? rest : undefined;
 }
 
 /** What a stored-text search looks for: the words you typed, and with Rivet as the old name stored text may still say. */

@@ -1,12 +1,12 @@
 import type { Ask } from "../../../src/shared/asks.js";
 import { STAGE_LABELS, type ComingStage } from "../../../src/shared/board.js";
 import type { TimelineEvent, TimelineResponse } from "../../../src/shared/ops.js";
-import { fallbackTitle, showsWords, shownTitle } from "../../../src/shared/short-titles.js";
+import { askShownWords, fallbackTitle, shownTitle } from "../../../src/shared/short-titles.js";
 import type { Worker } from "../../../src/shared/workers.js";
 import { IN_HAND, NEEDS_YOU, stageWord } from "../../../src/shared/words.js";
 import { h } from "../dom.js";
 import { MOOD_WORDS, setMood, type Mood } from "../rivet/rivet.js";
-import { TYPED } from "../rivet-words.js";
+import { typedLine, typedSpan } from "../rivet-words.js";
 
 /**
  * The desks come alive: now and then an
@@ -114,6 +114,33 @@ export function agentLines(w: Worker, merges: readonly TimelineEvent[] = [], ask
   return [...new Set(lines)].slice(0, 2);
 }
 
+/**
+ * Where his words stand in an agent's lines about his ask (Ask.wordsTyped): the whole line when its title is all his;
+ * else, after the tags the app filled in, as much of `his` as the line keeps (short flattens and cuts it). A line that
+ * does not hold those tags whole holds none of his.
+ */
+export function typedSpans(lines: readonly string[], title: string, his: string): Map<string, readonly [number, number]> {
+  const flat = (text: string) => text.replace(/\s+/g, " ");
+  const tags = flat(title.slice(0, title.length - his.length));
+  const words = flat(his).trim();
+  const spans = new Map<string, readonly [number, number]>();
+  for (const line of lines) {
+    if (NEWS.test(line)) continue;
+    if (his === title) {
+      spans.set(line, [0, line.length]);
+      continue;
+    }
+    const at = line.indexOf(tags);
+    if (at < 0) continue;
+    const start = at + tags.length;
+    let end = start;
+    while (end < line.length && end - start < words.length && line[end] === words[end - start]) end += 1;
+    const kept = line.slice(start, end).trimEnd();
+    if (kept) spans.set(line, [start, start + kept.length]);
+  }
+  return spans;
+}
+
 export interface Box {
   x: number;
   y: number;
@@ -186,8 +213,11 @@ interface Speaker {
   key: string;
   bot: HTMLElement;
   lines: string[];
-  /** Its lines that name its ask by his words as he typed them (Ask.wordsTyped): they show as he typed them. */
-  typed?: ReadonlySet<string>;
+  /**
+   * Its lines that name its ask by his words as he typed them (Ask.wordsTyped), each with where his words stand in it
+   * (typedSpans).
+   */
+  typed?: ReadonlyMap<string, readonly [number, number]>;
   worker?: Worker;
 }
 
@@ -280,7 +310,9 @@ export function deskLife(
       if (!worker || !bot) continue;
       const ask = askOf(worker);
       const lines = agentLines(worker, merges, ask, row.classList.contains("is-asking"));
-      const typed = ask?.wordsTyped && showsWords(ask.short, ask.words) ? new Set(lines.filter((line) => !NEWS.test(line))) : undefined;
+      const title = ask ? shownTitle(ask.short, ask.words) : "";
+      const his = ask ? askShownWords(ask, title) : undefined;
+      const typed = his ? typedSpans(lines, title, his) : undefined;
       list.push({ key: worker.id, bot, lines, ...(typed ? { typed } : {}), worker });
     }
     return list.filter((one) => one.lines.length);
@@ -296,10 +328,12 @@ export function deskLife(
   /** Measures a bubble beside `by` (the speaker where it is, or will be) and where it would stand; null when it fits nowhere. */
   function fit(who: Speaker, words: string, by: Box, how: SayHow = {}): { bubble: HTMLElement; spot: NonNullable<ReturnType<typeof placeBubble>> } | null {
     const news = NEWS.test(words);
+    const span = who.typed?.get(words);
+    const typed = span && span[1] - span[0] === words.length ? typedLine(words, words) : { attrs: {}, children: span ? typedSpan(words, span[0], span[1]) : [words] };
     const bubble = h(
       "div",
-      { class: `desks-say${who.key === "rivet" ? " is-rivet" : ""}${news ? " is-news" : ""}${how.tone ? ` is-${how.tone}` : ""}`, attrs: who.typed?.has(words) ? { [TYPED]: "" } : {} },
-      words,
+      { class: `desks-say${who.key === "rivet" ? " is-rivet" : ""}${news ? " is-news" : ""}${how.tone ? ` is-${how.tone}` : ""}`, attrs: typed.attrs },
+      ...typed.children,
     );
     layer.append(bubble);
     const base = floor.getBoundingClientRect();

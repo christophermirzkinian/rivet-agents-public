@@ -14,8 +14,8 @@ import { scheduleApi, schedulesStale } from "./schedules.js";
 import { jobDismissed, jobLoose, jobRed, jobsLine, jobsView, jobWaiting, loadJobs, openRedJobs } from "./scheduled.js";
 import { onSessionReset } from "../session.js";
 
-// The "where are we" line at the top of the empty Feed: the numbers the Feed, Ops, the chats list and Schedules already
-// show, one tap each to that screen. Nothing in it is written by Rivet.
+// The "where are we" line: the numbers the Feed, Ops, the chats list and Schedules already show, one tap each to that
+// screen. Nothing in it is written by Rivet. No screen draws the line now: holding it keeps the schedules read Plan uses.
 
 const SCHEDULES_POLL_MS = 60_000;
 
@@ -39,10 +39,22 @@ let schedules: SchedulesResponse | null = null;
  */
 let schedulesSent = 0;
 let schedulesLanded = 0;
+/** The latest read of the schedules failed: the list kept is the last read, or there is none. */
+let schedulesFailed = false;
 onSessionReset(() => {
   schedulesLanded = schedulesSent;
   schedules = null;
+  schedulesFailed = false;
 });
+
+/** The schedules' read where Plan lists the failing ones: "failed" with none read, "stale" over the last list, else null. */
+export function schedulesRead(): "failed" | "stale" | null {
+  if (!schedulesFailed) return null;
+  return schedules ? "stale" : "failed";
+}
+
+/** Try again on the schedules: reads them now, rather than at the next poll. */
+export const refreshSchedules = (): void => void loadSchedules();
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -176,18 +188,25 @@ async function loadSchedules(): Promise<void> {
   const named = () => (countedSchedules() ?? []).map((schedule) => schedule.id).join("|");
   const was = schedulesOwned(count());
   const wasNamed = named();
+  const wasFailed = schedulesFailed;
   const mine = ++schedulesSent;
   try {
     const next = await scheduleApi.get();
     if (mine <= schedulesLanded) return;
     schedulesLanded = mine;
     schedules = next;
+    schedulesFailed = false;
   } catch {
-    // The line leaves the part out until a load works; the Schedules tab says why.
+    // Only the latest read sent counts, and none from before a session reset: an older one failing says nothing.
+    if (mine !== schedulesSent || mine <= schedulesLanded) return;
+    if (!schedulesFailed) {
+      schedulesFailed = true;
+      changed();
+    }
     return;
   }
-  // Plan reads the list too, and lists each failing one under Being done.
-  if (schedulesOwned(count()) !== was || named() !== wasNamed) changed();
+  // Plan reads the list too, and lists each failing one under Being done; it says when a read failed.
+  if (wasFailed || schedulesOwned(count()) !== was || named() !== wasNamed) changed();
   else paint();
 }
 

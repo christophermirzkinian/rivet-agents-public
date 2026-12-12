@@ -257,13 +257,6 @@
   gap: 12px;
 }
 
-/* A narrow header (a 1080–1300 px window with chat open) drops the Focus label; the title stays. */
-@container (max-width: 760px) {
-  .desktop .pane-toggle-label {
-    display: none;
-  }
-}
-
 /* The state stays in words, so it never rests on the dot's colour alone. */
 @container (max-width: 520px) {
   .desktop .topbar .pill-mac {
@@ -811,46 +804,7 @@
   padding: 16px 28px 60px;
 }
 
-/* Pane controls: Focus in the header, the chevron on each pane's edge, a collapsed pane's strip, and the grip that drags a pane's width */
-
-.desktop .pane-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 0 9px;
-  justify-content: center;
-  border: 0;
-  border-radius: 10px;
-  background: none;
-  color: var(--muted);
-  font: inherit;
-  font-size: var(--fs-s);
-  font-weight: 800;
-  cursor: pointer;
-}
-
-.desktop .pane-toggle:hover {
-  background: rgba(255, 255, 255, 0.07);
-  color: var(--text);
-}
-
-.desktop .pane-toggle[aria-pressed="true"] {
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--text);
-}
-
-.desktop .focus-toggle[aria-pressed="true"] {
-  background: var(--apricot);
-  color: #1c0f06;
-}
-
-.desktop .pane-toggle-icon,
-.desktop .pane-toggle-icon svg {
-  width: 20px;
-  height: 20px;
-}
+/* Pane controls: the chevron on each pane's edge, a collapsed pane's strip, and the grip that drags a pane's width */
 
 .pane-fold {
   display: none;

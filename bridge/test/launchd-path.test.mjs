@@ -62,6 +62,7 @@ test("a launchd PATH drops Codex's per-run temp dirs and its package's codex-pat
     run([
       `${home}/accounts/1b9a11f1/home/tmp/arg0/codex-arg0JnmtD5`,
       `${home}/accounts/1b9a11f1/home/tmp/arg0/codex-arg0FJ6PYe/`,
+      `${home}/accounts/1b9a11f1/home/tmp/arg0-macos/codex-arg0oNOVTl`,
       `${home}/.nvm/versions/node/v24.13.1/lib/node_modules/@openai/codex/vendor/aarch64-apple-darwin/codex-path`,
       "/opt/homebrew/bin",
       `${home}/tmp/bin`,

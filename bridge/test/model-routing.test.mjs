@@ -90,8 +90,8 @@ test("models: a pick off the allowed list is refused and nothing is written, and
   inTemp(async (dir) => {
     const h = harness(dir);
     for (const [id, models] of [
-      ["bad1", { ...defaults(), monitor: { model: "gpt-6.1-sol", effort: "high" } }],
-      ["bad2", { ...defaults(), "night-jobs": { model: "gpt-6.1-sol", effort: "max" } }],
+      ["bad1", { ...defaults(), monitor: { model: "gpt-6.3-astra", effort: "high" } }],
+      ["bad2", { ...defaults(), "night-jobs": { model: "gpt-6.3-astra", effort: "max" } }],
       ["bad3", { ...defaults(), "work-chats": { model: "claude-sonnet-5", effort: "high" } }],
       ["bad4", { ...defaults(), extra: { model: "claude-opus-5-5", effort: "high" } }],
       ["bad5", "everything"],
@@ -194,14 +194,14 @@ test("validPicks takes exactly the allowlist", () => {
   assert.deepEqual(validPicks(defaults()), defaults());
   assert.equal(validPicks({ ...defaults(), "review-lens": { model: "claude-haiku-5-5", effort: "high" } }), null);
   assert.equal(validPicks({ ...defaults(), monitor: { model: "opus", effort: "high" } }), null);
-  assert.equal(validPicks({ ...defaults(), "review-lens": { model: "gpt-6.1-sol", effort: "high" } }), null);
-  assert.ok(validPicks({ ...defaults(), "review-lens": { model: "gpt-6.1-sol", effort: "xhigh" } }));
+  assert.equal(validPicks({ ...defaults(), "review-lens": { model: "gpt-6.3-astra", effort: "high" } }), null);
+  assert.ok(validPicks({ ...defaults(), "review-lens": { model: "gpt-6.3-astra", effort: "xhigh" } }));
   assert.ok(validPicks({ ...defaults(), "review-lens": { model: "claude-fable-5-2", effort: "max" } }));
   assert.equal(validPicks({ ...defaults(), "review-lens": { model: "claude-opus-5-5", effort: "low" } }), null);
   assert.equal(validPicks({ ...defaults(), "review-lens": { model: "claude-fable-5-2", effort: "medium" } }), null);
   assert.ok(validPicks({ ...defaults(), "review-lens": { model: "claude-opus-5-5", effort: "high" } }));
   assert.ok(validPicks({ ...defaults(), monitor: { model: "claude-opus-5-5", effort: "low" } }));
-  assert.ok(validPicks({ ...defaults(), "night-jobs": { model: "gpt-6.1-sol", effort: "low" } }));
+  assert.ok(validPicks({ ...defaults(), "night-jobs": { model: "gpt-6.3-astra", effort: "low" } }));
   const { monitor: _, ...missing } = defaults();
   assert.equal(validPicks(missing), null);
   assert.equal(validPicks(null), null);

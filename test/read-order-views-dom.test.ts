@@ -110,11 +110,13 @@ it("reads the live log one at a time, so reads slower than the tick still land a
 it.each([false, true])("keeps newer Ops schedules when the older refresh settles (failure: %s)", async (failure) => {
   const older = deferred<SchedulesResponse>();
   const newer = deferred<SchedulesResponse>();
-  const get = vi.spyOn(scheduleApi, "get").mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+  // Each refresh reads Ops' list, then the status line's copy, which is left unanswered here.
+  const unanswered = new Promise<SchedulesResponse>(() => {});
+  const get = vi.spyOn(scheduleApi, "get").mockReturnValueOnce(older.promise).mockReturnValueOnce(unanswered).mockReturnValueOnce(newer.promise).mockReturnValueOnce(unanswered);
   app.opsPage = "machines";
   void ops.refresh();
   void ops.refresh();
-  expect(get).toHaveBeenCalledTimes(2);
+  expect(get).toHaveBeenCalledTimes(4);
   const snapshot = (name: string): SchedulesResponse => ({ at: new Date().toISOString(), stale: false, items: [{ id: "mac:dev.rivet-agents.test", source: "mac", name, what: "Test", when: "Daily", group: "daily", on: true, lastRun: null, nextRun: null, toggle: { can: true }, runs: [] }], sources: [] });
   newer.resolve(snapshot("Newer schedule"));
   await settle();

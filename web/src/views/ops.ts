@@ -28,12 +28,12 @@ import type { OpsStatusKind } from "../../../src/shared/ops-status.js";
 import { opsStatusKey } from "../../../src/shared/ops-status-key.js";
 import { button, h, keepFocus, type Child } from "../dom.js";
 import { loadPushHealth, pushHealth } from "../push-health.js";
-import { brokenPrs, ciCurrent, failingSchedules, flyCurrent, githubCurrent, healthCurrent, macCurrent, opsAge, opsData, readingAge, refreshOps, watchOps } from "../ops-data.js";
+import { brokenPrs, ciCurrent, failingSchedules, flyCurrent, githubCurrent, healthCurrent, macCurrent, opsAge, opsData, readingAge, recordsRead, refreshOps, refreshRecords, watchOps } from "../ops-data.js";
 import { app, changed, go, refresh as refreshBoard, sameSession, setOpsPage, subscribe, type OpsPage } from "../state.js";
 import { costCard, type PillTone } from "./costs.js";
 import { calm, ciItem, currentAppItem, databaseItem, diskItem, dismissed, macItem, owned, prItem, pushItem, parked, quiet, runnerItem, scheduleItem, shade, type FailedItem } from "./ops-status.js";
 import { nextBody, planBody } from "./ops-plan.js";
-import { countedSchedules, holdStatusLine, releaseStatusLine, schedulesOwned } from "./status-line.js";
+import { countedSchedules, holdStatusLine, refreshSchedules, releaseStatusLine, schedulesOwned } from "./status-line.js";
 import { scheduleApi, scheduleLines, schedulesStale } from "./schedules.js";
 import { jobRed, jobsLine, jobsView, jobWaiting, openRedJobs } from "./scheduled.js";
 import type { SchedulesResponse } from "../../../src/shared/schedules.js";
@@ -44,7 +44,7 @@ import { machinesTrend } from "./machines-trend.js";
 import * as api from "../api.js";
 import { agentName } from "../cloud-agent.js";
 import { accountLines, machinesHead, machinesWorstFirst, usageLead } from "../reading-figures.js";
-import { leadFigure, readingFrame, readingView } from "./reading.js";
+import { failedWords, leadFigure, readingFrame, readingView, STALE_WORDS } from "./reading.js";
 import { onSessionReset } from "../session.js";
 import { latestRead } from "../latest-read.js";
 
@@ -135,8 +135,15 @@ export function refresh(): Promise<unknown> {
     refreshBoard(),
     refreshOps(),
     loadPushHealth(),
-    app.opsPage === "machines" || app.opsPage === "plan" ? loadSchedules() : null,
+    app.opsPage === "machines" || app.opsPage === "plan" ? reloadSchedules() : null,
   ]);
+}
+
+/** Reads the schedules again, with the status line's copy that Plan's note reads (ops-plan.ts planReads). */
+function reloadSchedules(): Promise<void> {
+  const read = loadSchedules();
+  refreshSchedules();
+  return read;
 }
 
 async function loadSchedules(): Promise<void> {
@@ -319,6 +326,16 @@ function machinesRead(ops: OpsResponse | null): boolean {
   return !!ops?.mac;
 }
 
+/**
+ * Machines' rows take who is on them and what was dismissed from the records, apart from Ops: with those never read,
+ * that they couldn't load and Try again; over the last read, the shared stale line, unless the frame already says it.
+ */
+function recordsLine(): HTMLElement[] {
+  const read = recordsRead();
+  if (read === "failed") return [h("p", { class: "plan-unread", attrs: { role: "status" } }, failedWords("who is on what")), button("Try again", refreshRecords, "primary plan-retry", false, "ops.records.retry")];
+  return read === "stale" && !opsData.error ? [h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS)] : [];
+}
+
 function renderOps(el: HTMLElement): void {
   const ops = opsData.ops;
   const page = app.opsPage;
@@ -403,7 +420,7 @@ function pageBody(ops: OpsResponse | null, page: OpsPage): Child[] {
       // A red database leads the page: the Floor's line opens Machines at its top.
       const sections = pageSections(ops, page);
       const databases = sections.filter((el) => el.dataset.section === "databases");
-      return [notices(ops, page), ...databases, boxesEl(ops), machinesTrend(ops), h("div", { class: "ops-grid" }, ...sections.filter((el) => !databases.includes(el))), machineSchedules()];
+      return [notices(ops, page), ...recordsLine(), ...databases, boxesEl(ops), machinesTrend(ops), h("div", { class: "ops-grid" }, ...sections.filter((el) => !databases.includes(el))), machineSchedules()];
     }
     default:
       return [notices(ops, page), h("div", { class: "ops-grid" }, ...pageSections(ops, page))];
@@ -469,14 +486,14 @@ function schedulesEl(): HTMLElement {
       head(null),
       redRow,
       h("p", { class: "empty" }, schedulesError ? "Couldn't read the schedules." : "Loading…"),
-      schedulesError ? button("Try again", () => void loadSchedules(), "ghost", false, "ops.refresh") : null,
+      schedulesError ? button("Try again", () => void reloadSchedules(), "ghost", false, "ops.refresh") : null,
     );
   const stale = schedulesStale(schedules);
   if (!schedules.items.length) return shell(head(null), redRow, h("p", { class: "empty" }, "Nothing scheduled yet."));
   return shell(
     head(schedulesError ? "couldn't refresh" : stale ? `read ${schedules.at ? when(schedules.at) : "earlier"}` : null),
     redRow,
-    schedulesError ? button("Try again", () => void loadSchedules(), "ghost", false, "ops.refresh") : null,
+    schedulesError ? button("Try again", () => void reloadSchedules(), "ghost", false, "ops.refresh") : null,
     h("ul", { class: "ops-lines" }, ...scheduleLines(schedules).map((line) => {
       const schedule = schedules!.items.find((one) => one.id === line.id);
       return lineEl(line.name, `${line.next} · ${line.last}`, stale ? "idle" : shade(schedule ? scheduleItem(schedule) : null, line.tone), { "data-schedule": line.id });

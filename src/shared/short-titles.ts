@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { hisShownWords } from "./names.js";
 import { saysUnsaid, unsay } from "./unsaid-words.js";
 
 // Short row titles. The home rows and the desk bubbles show an ask's or a chat's short title,
@@ -77,24 +78,36 @@ const HIDDEN = new RegExp(`[\\p{Cf}\\p{Default_Ignorable_Code_Point}${String.fro
 // Where unsayChunks marks a dropped word: a character no row title holds (it is taken out of the text first).
 const DROPPED = String.fromCharCode(0);
 const DROPPED_CHUNK = new RegExp(`\\S*${DROPPED}\\S*`, "g");
-// A dropped word that is part of a host or an address: joined to a dot or an at sign, or before a port.
-const HOST_LIKE = new RegExp(`[.@]${DROPPED}|${DROPPED}(?:[.@]|:\\d)`);
+// A dropped word that is part of a host or an address: joined to a dot or an at sign, straight or by a hyphenated part
+// ("<word>-ci.example.com"), or before a port. A full stop with no letter or digit after it ends a sentence, not a host.
+const HOST_PART = "[\\p{L}\\p{N}_-]*";
+const HOST_LIKE = new RegExp(`[.@]${HOST_PART}${DROPPED}|${DROPPED}${HOST_PART}(?:[.@][\\p{L}\\p{N}]|:\\d)`, "u");
 
 /**
  * unsay, and a dropped word's whole chunk (to the spaces around it) when the word is part of a host or an address
- * ("deploy to <word>.local/build", "ssh root@<word>", "<word>:22" all go whole), so no half host stands.
+ * ("deploy to <word>.example.com/build", "ssh root@<word>", "<word>:22" all go whole), so no half host stands. A stop that
+ * ends the sentence after the host stays, so the clause still ends there, unless nothing stands before it. With no
+ * `fill`, what is left is read again as unsay reads it, so a word dropped from between two signs leaves none standing.
  */
 function unsayChunks(text: string, fill: string): string {
-  return unsay(text.replaceAll(DROPPED, ""), DROPPED).replace(DROPPED_CHUNK, (chunk) =>
-    HOST_LIKE.test(chunk) ? fill : chunk.replaceAll(DROPPED, fill),
+  const left = (chunk: string): string => (HOST_LIKE.test(chunk) ? "" : chunk.replaceAll(DROPPED, ""));
+  const out = unsay(text.replaceAll(DROPPED, ""), DROPPED).replace(DROPPED_CHUNK, (chunk: string, at: number, all: string) =>
+    HOST_LIKE.test(chunk)
+      ? fill + (/\S/.test(all.slice(0, at).replace(DROPPED_CHUNK, left)) ? (/[.?!;]$/.exec(chunk)?.[0] ?? "") : "")
+      : chunk.replaceAll(DROPPED, fill),
   );
+  return fill === "" ? unsay(out) : out;
 }
 
 /** A short title as it may be shown: the given one when it is a fit, else the fallback from `words`, cut to `max`. */
 export function shownTitle(title: string | null | undefined, words: string, max = MAX_SHORT_TITLE): string {
   const clean = title?.replace(/\s+/g, " ").trim();
-  return clean && isShowable(clean) ? clean : fallbackTitle(words, max);
+  return clean && fitsRow(clean) ? clean : fallbackTitle(words, max);
 }
+
+// A title shown as given: showable, and with nothing unsay would drop (a word beside a sign, `ⓛⓘⓥⓔᵀᴹ`, which the
+// bridge's reading lets through).
+const fitsRow = (title: string): boolean => isShowable(title) && unsay(title) === title;
 
 /**
  * Whether shownTitle shows `words`, cut, rather than a title of Haiku's. The app's lists serve `short` already shown, so
@@ -102,5 +115,13 @@ export function shownTitle(title: string | null | undefined, words: string, max 
  */
 export function showsWords(title: string | null | undefined, words: string): boolean {
   const clean = title?.replace(/\s+/g, " ").trim();
-  return !(clean && isShowable(clean)) || clean === fallbackTitle(words);
+  return !(clean && fitsRow(clean)) || clean === fallbackTitle(words);
+}
+
+/**
+ * The end of `shown`, an ask's row title, that is his words as he typed them (Ask.wordsTyped, hisShownWords): none when
+ * the row shows a title of Haiku's (showsWords).
+ */
+export function askShownWords(ask: { words: string; short?: string; wordsTyped?: string }, shown: string): string | undefined {
+  return ask.wordsTyped && showsWords(ask.short, ask.words) ? hisShownWords(shown, ask.words, ask.wordsTyped) : undefined;
 }

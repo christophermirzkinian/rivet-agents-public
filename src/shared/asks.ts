@@ -203,10 +203,10 @@ export const askPatchSchema = z
 export type AskEvent = z.infer<typeof askEventSchema>;
 export type DueMove = z.infer<typeof dueMoveSchema>;
 /**
- * `short` and `wordsTyped` are served, never stored: the row's short title, and that its words are his as he typed them
- * (Store.typedAskIds), from GET /api/asks.
+ * `short` and `wordsTyped` are served, never stored: the row's short title, and the end of its words that is his as he
+ * typed them, after any tags the app filled in (Store.typedAskWords), from GET /api/asks.
  */
-export type Ask = z.infer<typeof askSchema> & { short?: string; wordsTyped?: true };
+export type Ask = z.infer<typeof askSchema> & { short?: string; wordsTyped?: string };
 export type AskCreate = z.infer<typeof askCreateSchema>;
 export type AskPatch = z.infer<typeof askPatchSchema>;
 

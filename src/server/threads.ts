@@ -25,7 +25,7 @@ import {
   type ThreadSummary,
 } from "../shared/threads.js";
 import type { StoredStep, ThreadRow } from "./commandstore.js";
-import { hisOwnWords } from "../shared/names.js";
+import { hisShownWords, hisWords } from "../shared/names.js";
 
 // What a thread shows that nobody set: its status from real state (cards, the ask, open chats, open and merged PRs),
 // its project from the ask linked to it, and timeline steps from that ask, merged PRs and your card answers. Worked
@@ -284,13 +284,14 @@ export function rowTitle(row: Pick<ThreadRow, "ownerTitle" | "title" | "aiTitle"
 }
 
 /**
- * rowTitle is the owner's own words: his rename, or his own first line (hisOwnWords by its stored typed mark and card) with
- * no other title.
+ * The end of rowTitle that is the owner's own words: all of his rename, or with no other title what it shows of his own first
+ * line (hisWords by its stored typed mark and card) after any tags the app filled in (hisShownWords).
  */
-export function titleTyped(row: Pick<ThreadRow, "ownerTitle" | "title" | "aiTitle" | "rootFrom" | "rootText" | "rootTyped" | "rootCard">): boolean {
-  if (row.ownerTitle !== null) return true;
+export function titleTyped(row: Pick<ThreadRow, "ownerTitle" | "title" | "aiTitle" | "rootFrom" | "rootText" | "rootTyped" | "rootCard">): string | undefined {
+  if (row.ownerTitle !== null) return row.ownerTitle;
+  if (row.title !== null || row.aiTitle !== null || row.rootFrom !== "owner") return undefined;
   const root = { text: row.rootText, ...(row.rootTyped ? { typed: true as const } : {}), ...(row.rootCard !== null ? { card: row.rootCard } : {}) };
-  return row.title === null && row.aiTitle === null && row.rootFrom === "owner" && hisOwnWords(root);
+  return hisShownWords(threadTitle(row.rootText), row.rootText, hisWords(root));
 }
 
 export function summarize(row: ThreadRow, ask: Ask | undefined, now: Date, facts: Partial<StatusFacts> = {}): ThreadSummary {
@@ -302,10 +303,11 @@ export function summarize(row: ThreadRow, ask: Ask | undefined, now: Date, facts
     lastOwnerAt: row.lastOwnerAt,
   });
   const filed = filedProject(row, ask);
+  const typed = titleTyped(row);
   return {
     id: row.id,
     title: rowTitle(row),
-    ...(titleTyped(row) ? { titleTyped: true as const } : {}),
+    ...(typed ? { titleTyped: typed } : {}),
     status,
     statusFrom: from,
     ...(pr !== undefined ? { statusPr: pr } : {}),
@@ -414,7 +416,7 @@ export function cardThreads(
     if (!owner) return [];
     const answered = answeredOf(owner);
     const round = answered.size - (answered.has(`${card.id}\n${card.rev}`) ? 1 : 0) + 1;
-    return [{ card: card.id, thread: owner.summary.id, title: owner.summary.title, ...(owner.summary.titleTyped ? { titleTyped: true as const } : {}), round }];
+    return [{ card: card.id, thread: owner.summary.id, title: owner.summary.title, ...(owner.summary.titleTyped ? { titleTyped: owner.summary.titleTyped } : {}), round }];
   });
 }
 

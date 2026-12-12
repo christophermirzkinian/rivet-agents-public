@@ -302,11 +302,13 @@ export function readBlobs(gitBin, repo, timeoutMs = 300_000) {
         child.kill("SIGKILL");
         reject(new Error("git_timed_out"));
       }, timeoutMs);
-      child.stdout.on("data", (c) => chunks.push(c));
+      // The error listener first: a spawn refused for too many open files (EMFILE/ENFILE) has no stdio, and its
+      // error rejects here.
       child.on("error", (err) => {
         clearTimeout(timer);
         reject(err);
       });
+      child.stdout?.on("data", (c) => chunks.push(c));
       child.on("close", (code) => {
         clearTimeout(timer);
         if (code !== 0) return reject(new Error(`git cat-file exited ${code}`));
@@ -316,8 +318,8 @@ export function readBlobs(gitBin, repo, timeoutMs = 300_000) {
           reject(err);
         }
       });
-      child.stdin.on("error", () => {});
-      child.stdin.end(oids.map((o) => `${o}\n`).join(""));
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(oids.map((o) => `${o}\n`).join(""));
     });
 }
 

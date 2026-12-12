@@ -328,7 +328,7 @@ describe("the chat sheet as a ticket", () => {
     reads = [logs(["> Tell Rivet it's done", "⏺ Rivet knows."])];
     const stop = showRivetWords(document.body);
     try {
-      openChatPeek(worker, () => facts({ title: "Give Rivet three boxes", titleTyped: true, ask: { ...ask, words: "Give Rivet three boxes.", wordsTyped: true } as never }));
+      openChatPeek(worker, () => facts({ title: "Give Rivet three boxes", titleTyped: "Give Rivet three boxes", ask: { ...ask, words: "Give Rivet three boxes.", wordsTyped: "Give Rivet three boxes." } as never }));
       await settle();
       await settle();
       expect(document.querySelector(".peek-title")!.textContent).toBe("Give Rivet three boxes");
@@ -337,6 +337,26 @@ describe("the chat sheet as a ticket", () => {
       expect(document.querySelector(".peek-act q.peek-words")!.textContent).toBe("Rivet first");
       expect(box().querySelector(".peek-asked")!.textContent).toBe("Typed inTell Rivet it's done");
       expect(box().querySelector(".peek-said")!.textContent).toBe("Rivet knows.");
+    } finally {
+      stop();
+    }
+  });
+
+  it("a title and ask words with a tag the app filled in read the tag renamed and keep only his words as he typed them", async () => {
+    const { showRivetWords } = await import("../web/src/rivet-words.js");
+    reads = [logs([])];
+    const stop = showRivetWords(document.body);
+    try {
+      const words = "About “Rivet login” (card, PR #12): Give Rivet boxes";
+      openChatPeek(worker, () => facts({ title: words, titleTyped: "Give Rivet boxes", ask: { ...ask, words, wordsTyped: "Give Rivet boxes" } as never }));
+      await settle();
+      const title = document.querySelector(".peek-title")!;
+      expect([title.textContent, title.hasAttribute("data-typed")]).toEqual(["About “Rivet login” (card, PR #12): Give Rivet boxes", false]);
+      const asked = document.querySelector('.peek-pane[data-pane="ticket"] .peek-words')!;
+      expect([asked.textContent, asked.hasAttribute("data-typed")]).toEqual(["About “Rivet login” (card, PR #12): Give Rivet boxes", false]);
+      openChatPeek(worker, () => facts({ title: "Rivet login", ask: { ...ask, words: "Rivet login" } as never }));
+      await settle();
+      expect(document.querySelector(".peek-title")!.textContent).toBe("Rivet login");
     } finally {
       stop();
     }
@@ -529,9 +549,9 @@ describe("the ticket's Description: every ask, record or PR the row is about", (
     // Talk, a backlog and agents file asks as his (who "owner"): only wordsTyped proves the words are his.
     const cases = [
       [{ who: "partner" }, "the ask"],
-      [{ why: "A writeup.", wordsTyped: true }, "the ask"],
+      [{ why: "A writeup.", wordsTyped: "Ask a-2" }, "the ask"],
       [{}, "the ask"],
-      [{ wordsTyped: true }, "your words"],
+      [{ wordsTyped: "Ask a-2" }, "your words"],
     ] as const;
     for (const [extra, aside] of cases) {
       const one = mk("a-2", 30, extra);

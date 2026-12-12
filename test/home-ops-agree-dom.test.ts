@@ -53,6 +53,7 @@ function serve(parts: { needs: ReturnType<typeof need>[]; minimised: [string, st
   const board = { updatedAt: NOW, needs: parts.needs, chats: [], coming: parts.coming, shipped: [] };
   app.board = { version: 1, updatedAt: NOW, board, minimised: parts.minimised } as never;
   opsData.statuses = parts.statuses;
+  opsData.statusesLoaded = true;
   app.workers = { at: NOW, workers: [], pushQueue: QUEUE };
   app.summary = summarize({
     needs: parts.needs,
@@ -93,6 +94,7 @@ afterEach(() => {
   app.workers = null;
   app.workersAt = null;
   opsData.statuses = null;
+  opsData.statusesLoaded = false;
   opsData.ops = null;
   vi.unstubAllGlobals();
   vi.useRealTimers();

@@ -357,10 +357,10 @@ test("an ask's --chat a short tail off a live chat's name is refused; one not on
   const tailed = await cli(["ask", "set", "a-7", "--chat", "build-chat-21-fd"], town);
   assert.equal(tailed.code, 2);
   assert.equal(tailed.stderr, "rivet: no chat is named build-chat-21-fd on the Town; did you mean build-chat-21? pass --chat build-chat-21, or --force to write build-chat-21-fd as it is\n");
-  // A set checks the ask's own repo's chats, naming a repo other than the main one; it has no --repo to pass.
+  // A set checks the ask's own repo's chats, naming a repo other than the main one, which the hint names.
   const away = await cli(["ask", "set", "a-9", "--chat", "side-chat-fd"], town);
   assert.equal(away.code, 2);
-  assert.match(away.stderr, /did you mean side-chat in sam\/side-tool\? pass --chat side-chat, or --force to write side-chat-fd as it is\n$/);
+  assert.match(away.stderr, /did you mean side-chat in sam\/side-tool\? pass --chat side-chat --repo sam\/side-tool, or --force to write side-chat-fd as it is\n$/);
   // An open or status reads the main repo's chats unless --repo names another, which the hint then names.
   const opened = await cli(["ask", "open", "glow", "--chat", "side-chat-fd"], town);
   assert.deepEqual([opened.code, opened.stderr], [0, "rivet: note: side-chat-fd is not on the Town yet\n"]);
@@ -409,7 +409,8 @@ test("a status record's or a card's --chat a short tail off a live chat's name i
   server.state.workers = [{ chat: "build-chat-21", repo: "sam/side-tool" }];
   const status = await cli(["status", "set", "disk", "data", "--state", "parked", "--chat", "build-chat-21-fd"], { fetch: server.fetch });
   assert.equal(status.code, 2);
-  assert.match(status.stderr, /did you mean build-chat-21 in sam\/side-tool\? pass --chat build-chat-21, or --force/);
+  // status set takes --repo, so its hint names the chat's repo to pass with it.
+  assert.match(status.stderr, /did you mean build-chat-21 in sam\/side-tool\? pass --chat build-chat-21 --repo sam\/side-tool, or --force/);
   const card = await cli(["card", "add", "c1", "--kind", "update", "--title", "Done", "--chat", "build-chat-21-fd"], { fetch: server.fetch });
   assert.equal(card.code, 2);
   assert.match(card.stderr, /did you mean build-chat-21 in sam\/side-tool\?/);
@@ -435,12 +436,14 @@ test("ask open, status, close and list against the asks routes", async () => {
   const fromMessage = await cli(["ask", "open", "--from", "m_9", "--id", "a-20", "--who", "rivet", "--json"], { fetch: server.fetch });
   assert.equal(fromMessage.code, 0, fromMessage.stderr);
   assert.deepEqual(server.state.calls.at(-1)?.body, { id: "a-20", who: "rivet", from: "m_9" });
+  // a-8 names its repo, so the --repo below keeps its PRs where they are (another repo would need --force).
+  for (const a of server.state.asks) if (a.id === "a-8") a.repo = "example-org/other-repo";
   assert.deepEqual([JSON.parse(fromMessage.stdout).words, JSON.parse(fromMessage.stdout).replyId], ["make the font bigger", "m_9"]);
 
-  const status = await cli(["ask", "status", "a-8", "building", "--note", "relayed", "--pr", "256", "--card", "card-255", "--repo", "example-org/example-repo"], { fetch: server.fetch });
+  const status = await cli(["ask", "status", "a-8", "building", "--note", "relayed", "--pr", "256", "--card", "card-255", "--repo", "example-org/other-repo"], { fetch: server.fetch });
   assert.equal(status.stdout, "a-8 building, due 1:30pm, version 2\n");
   assert.deepEqual(server.state.calls.at(-1), {
-    method: "PATCH", path: "/api/asks/a-8", body: { stage: "building", note: "relayed", cardId: "card-255", repo: "example-org/example-repo", prs: [256] }, ifMatch: undefined,
+    method: "PATCH", path: "/api/asks/a-8", body: { stage: "building", note: "relayed", cardId: "card-255", repo: "example-org/other-repo", prs: [256] }, ifMatch: undefined,
   });
 
   const stale = await cli(["ask", "close", "a-8", "shipped", "--if-match", "1"], { fetch: server.fetch });

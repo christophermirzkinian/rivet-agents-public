@@ -67,7 +67,7 @@ describe("the model picks schema", () => {
       "hard-problem": { model: "claude-fable-5-2", effort: "high" },
       "small-jobs": { model: "claude-haiku-5-5", effort: "medium" },
       "daily-jobs": opusHigh,
-      "night-jobs": { model: "gpt-6.1-sol", effort: "high" },
+      "night-jobs": { model: "gpt-6.3-astra", effort: "high" },
     });
     expect(jobOf("daily-jobs")!.models).toEqual(["claude-opus-5-5", "claude-fable-5-2"]);
   });
@@ -79,24 +79,24 @@ describe("the model picks schema", () => {
 
   it("GPT on reviews takes only Extra high, Opus and Fable there High to Max, and GPT on night jobs Low to Extra high", () => {
     const reviews = jobOf("review-lens")!;
-    expect(effortsFor("gpt-6.1-sol", reviews)).toEqual(["xhigh"]);
-    for (const effort of ["low", "medium", "high", "max"]) expect(modelPicksSchema.safeParse(pick("review-lens", "gpt-6.1-sol", effort)).success).toBe(false);
-    expect(modelPicksSchema.safeParse(pick("review-lens", "gpt-6.1-sol", "xhigh")).success).toBe(true);
+    expect(effortsFor("gpt-6.3-astra", reviews)).toEqual(["xhigh"]);
+    for (const effort of ["low", "medium", "high", "max"]) expect(modelPicksSchema.safeParse(pick("review-lens", "gpt-6.3-astra", effort)).success).toBe(false);
+    expect(modelPicksSchema.safeParse(pick("review-lens", "gpt-6.3-astra", "xhigh")).success).toBe(true);
     for (const model of ["claude-opus-5-5", "claude-fable-5-2"]) {
       expect(effortsFor(model, reviews)).toEqual(["high", "xhigh", "max"]);
       for (const effort of ["low", "medium"]) expect(modelPicksSchema.safeParse(pick("review-lens", model, effort)).success).toBe(false);
       expect(modelPicksSchema.safeParse(pick("review-lens", model, "high")).success).toBe(true);
     }
     expect(effortsFor("claude-opus-5-5", jobOf("monitor")!)).toEqual(["low", "medium", "high", "xhigh", "max"]);
-    expect(effortsFor("gpt-6.1-sol", jobOf("night-jobs")!)).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(effortsFor("gpt-6.3-astra", jobOf("night-jobs")!)).toEqual(["low", "medium", "high", "xhigh"]);
     expect(defaultPicks()["review-lens"]).toEqual({ model: "claude-opus-5-5", effort: "high" });
   });
 
   it("the effort follows the model: kept if the new model takes it, else the job's, else the new model's highest", () => {
     const reviews = jobOf("review-lens")!;
-    expect(effortOnModel(reviews, "gpt-6.1-sol", "high")).toBe("xhigh");
+    expect(effortOnModel(reviews, "gpt-6.3-astra", "high")).toBe("xhigh");
     expect(effortOnModel(reviews, "claude-opus-5-5", "xhigh")).toBe("xhigh");
-    expect(effortOnModel(jobOf("night-jobs")!, "gpt-6.1-sol", "low")).toBe("low");
+    expect(effortOnModel(jobOf("night-jobs")!, "gpt-6.3-astra", "low")).toBe("low");
     expect(effortOnModel(jobOf("monitor")!, "claude-fable-5-2", "max")).toBe("max");
   });
 
@@ -104,8 +104,8 @@ describe("the model picks schema", () => {
     expect(modelPicksSchema.safeParse(pick("work-chats", "claude-sonnet-5", "high")).success).toBe(false);
     expect(modelPicksSchema.safeParse(pick("work-chats", "opus", "high")).success).toBe(false);
     expect(modelPicksSchema.safeParse(pick("review-lens", "claude-haiku-5-5", "high")).success).toBe(false);
-    expect(modelPicksSchema.safeParse(pick("monitor", "gpt-6.1-sol", "high")).success).toBe(false);
-    expect(modelPicksSchema.safeParse(pick("night-jobs", "gpt-6.1-sol", "max")).success).toBe(false);
+    expect(modelPicksSchema.safeParse(pick("monitor", "gpt-6.3-astra", "high")).success).toBe(false);
+    expect(modelPicksSchema.safeParse(pick("night-jobs", "gpt-6.3-astra", "max")).success).toBe(false);
     expect(modelPicksSchema.safeParse(pick("monitor", "claude-opus-5-5", "turbo")).success).toBe(false);
   });
 
@@ -125,7 +125,7 @@ describe("saving the picks", () => {
     expect((await post(body, { ...browser(cookie), origin: "https://evil.example" })).status).toBe(403);
     expect((await post(body, bearer(BOARD_TOKEN))).status).toBe(403);
     expect((await post({ jobs: defaultPicks() })).status).toBe(400);
-    expect((await post({ ...body, jobs: pick("monitor", "gpt-6.1-sol", "high") })).status).toBe(400);
+    expect((await post({ ...body, jobs: pick("monitor", "gpt-6.3-astra", "high") })).status).toBe(400);
     expect((await post({ ...body, jobs: pick("review-lens", "claude-opus-5-5", "low") })).status).toBe(400);
     expect((await post({ ...body, jobs: pick("review-lens", "claude-fable-5-2", "medium") })).status).toBe(400);
     expect((await post({ ...body, extra: true })).status).toBe(400);
@@ -223,7 +223,7 @@ describe("the bridge's report", () => {
     const after = await settings();
     expect(after.current?.monitor).toEqual({ model: "claude-fable-5-2", effort: "xhigh" });
     expect(after.current?.["review-lens"]).toEqual({ model: "claude-opus-5-5", effort: "high", fromDefault: true });
-    expect(after.current?.["night-jobs"]).toEqual({ model: "gpt-6.1-sol", effort: "high", fromDefault: true });
+    expect(after.current?.["night-jobs"]).toEqual({ model: "gpt-6.3-astra", effort: "high", fromDefault: true });
     expect(after.updated).toEqual(updated);
     expect(after.status).toEqual(status);
     expect(after.reportedAt).toEqual(expect.any(String));

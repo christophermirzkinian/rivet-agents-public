@@ -52,7 +52,7 @@ function stubServer() {
     const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
     if (u.pathname.startsWith("/api/card-conversations/")) {
       const card = decodeURIComponent(u.pathname.slice("/api/card-conversations/".length));
-      return reply(200, { card, conversation: state.filed[card] ?? null });
+      return reply(200, { card, conversation: state.filed[card] ?? null, ...(state.slips?.includes(card) ? { slip: true } : {}) });
     }
     const merging = /^\/api\/conversations\/([^/]+)\/merge$/.exec(u.pathname);
     if (merging && method === "POST") {
@@ -500,6 +500,13 @@ test("card add --reply-to files it in your ask's conversation and says where; co
   // A decision nothing links: the CLI says your answer would start a new one; an update card nothing links says nothing.
   const loose = await cli(["card", "add", "kids-cooking", "--title", "Pick one", "--ask", "Which?"], { fetch: server.fetch });
   assert.match(loose.stderr, /card kids-cooking joins no conversation yet: your answer starts a new one\. Pass --reply-to/);
+  // A --reply-to the server reads as naming nothing is a slip, a short id most likely: the writer is told to use the
+  // full id. One naming something real that still placed the card nowhere gets the usual line, never the slip's.
+  const real = await cli(["card", "add", "dealer-real", "--title", "Ready?", "--ask", "Which?", "--reply-to", "lone-dealer-sound"], { fetch: server.fetch });
+  assert.match(real.stderr, /card dealer-real joins no conversation yet: your answer starts a new one\./);
+  server.state.slips = ["dealer-ready"];
+  const short = await cli(["card", "add", "dealer-ready", "--title", "Ready?", "--ask", "Which?", "--reply-to", "d1e9c29a"], { fetch: server.fetch });
+  assert.equal(short.stderr, "rivet: card dealer-ready joins no conversation: --reply-to d1e9c29a names no message or filed card (a short id?). Write it again with the full id.\n");
   const update = await cli(["card", "add", "upd-note", "--kind", "update", "--title", "Merged"], { fetch: server.fetch });
   assert.equal(update.code, 0, update.stderr);
   assert.equal(update.stderr, "");

@@ -6,7 +6,7 @@ import type { PullRequest } from "../../../src/shared/ops.js";
 import { linkedAsks, movingMerges, prWhat, shownAsk } from "../../../src/shared/ask-links.js";
 import type { Ask, AskStage } from "../../../src/shared/asks.js";
 import { STAGE_LABELS, type ServedNeed } from "../../../src/shared/board.js";
-import { fallbackTitle, showsWords, shownTitle } from "../../../src/shared/short-titles.js";
+import { askShownWords, fallbackTitle, shownTitle } from "../../../src/shared/short-titles.js";
 import { isRepo } from "../../../src/shared/repos.js";
 import { when } from "../../../src/shared/when.js";
 import type { Worker } from "../../../src/shared/workers.js";
@@ -19,13 +19,14 @@ import { isGotIt, isUpdate } from "../../../src/shared/answers.js";
 import { h, ICONS, svg } from "../dom.js";
 import { opsData, watchOps } from "../ops-data.js";
 import { MOOD_WORDS, rivet, type Mood } from "../rivet/rivet.js";
-import { shownText, TYPED, TYPED_LABEL } from "../rivet-words.js";
+import { shownText, TYPED_LABEL, typedEnd } from "../rivet-words.js";
 import { app, boardRead, countedCards, crewLapsed, deck, isWorking, readAgain, subscribe } from "../state.js";
 import { openChatPeek, type PeekFacts } from "./chat-peek.js";
 import { openBacklog } from "./backlog-sheet.js";
 import { askingCards, cardsOf, openDecideFor } from "./decide-sheet.js";
 import { deskLife, layoutBox, mapComing, mapSaid, mapStage } from "./desks-life.js";
 import { clearWords } from "./progress-mark.js";
+import { failedWords, STALE_WORDS } from "./reading.js";
 import { openRivetSummary } from "./rivet-summary.js";
 import { closeTallSheet, leaveTallSheet, openTallSheet } from "./sheet.js";
 import { askTime, bubbleOf, movingNow, openAsks, watchAsks } from "./your-asks.js";
@@ -149,7 +150,8 @@ export const underWay = (): Worker[] => {
 /** A neutral face until the board has loaded; then asking while cards wait on you, working while any agent is live, else the word for Ops. */
 export function rivetMood(): Mood {
   const ops = clearWords().mood;
-  if (ops === "thinking") return ops;
+  // Unread records keep him from happy only: cards waiting and live agents still show.
+  if (ops === "thinking" && boardRead() !== "loaded") return ops;
   // A Got it card and an update card opened are news, so they never make him asking, as they never count as needing
   // him (state.needsYou).
   if (countedCards().some((need) => !isUpdate(need) && !isGotIt(need))) return "asking";
@@ -271,7 +273,7 @@ export function peekFacts(id: string): PeekFacts | null {
   return {
     worker: w,
     title: rowTitle(w, ask, TWO_LINES),
-    ...(ask?.wordsTyped && showsWords(ask.short, ask.words) ? { titleTyped: true as const } : {}),
+    ...(ask?.wordsTyped ? { titleTyped: askShownWords(ask, rowTitle(w, ask, TWO_LINES)) } : {}),
     project: projectName(homeOf(w)),
     ...(shown ? { ask: shown } : {}),
     asks: linked,
@@ -311,7 +313,7 @@ function agentRow(w: Worker, i: number, asks: readonly Ask[], now: number, crew:
   // The page's CSP takes no style attribute, so the fill is sized through the CSSOM.
   if (fill && progress !== undefined) fill.style.width = `${Math.round(progress * 100)}%`;
   const title = rowTitle(w, ask, oneLine ? undefined : TWO_LINES);
-  const typed = ask?.wordsTyped && showsWords(ask.short, ask.words);
+  const typed = ask ? askShownWords(ask, title) : undefined;
   return h(
     "div",
     { class: `desk-agent${oneLine ? " is-line" : ""}${mood === "asking" ? " is-asking" : ""}${holds ? " has-card" : " has-chat"}${late ? " is-late" : ""}`, attrs: { "data-agent": w.id } },
@@ -322,7 +324,7 @@ function agentRow(w: Worker, i: number, asks: readonly Ask[], now: number, crew:
       h(
         "span",
         { class: "desk-agent-what" },
-        typed ? h("span", { attrs: { [TYPED]: "" } }, title) : title,
+        ...typedEnd(title, typed),
         w.boxGuess ? h("span", { class: "desk-agent-guess", attrs: { role: "img", "aria-label": "Its project is a guess", title: "Its project is a guess" } }, "?") : null,
       ),
       h("span", { class: `desk-agent-meta${said.tone && said.tone !== "due" ? ` is-${said.tone}` : ""}` }, said.text),
@@ -342,7 +344,7 @@ function agentRow(w: Worker, i: number, asks: readonly Ask[], now: number, crew:
             type: "button",
             "data-use": "desks.worker.open-chat",
             ...(typed
-              ? { "aria-label": shownText(h("span", {}, `${chatName(w.chat)}: `, h("span", { attrs: { [TYPED]: "" } }, title), ". Open its chat")), [TYPED_LABEL]: "" }
+              ? { "aria-label": shownText(h("span", {}, `${chatName(w.chat)}: `, ...typedEnd(title, typed), ". Open its chat")), [TYPED_LABEL]: "" }
               : { "aria-label": `${chatName(w.chat)}: ${title}. Open its chat` }),
           },
           // From the "N more" sheet, the chat sheet opens once that sheet's Back has landed.
@@ -428,7 +430,9 @@ export function mountDesks(): { el: HTMLElement; paint: () => void; stop: () => 
     // less the counted cards is the minimised ones, with or without a summary read.
     const small = deck().length - countedCards().length;
     const read = boardRead();
-    const word = mood === "thinking" ? clearWords().title : mood === "happy" ? (small ? allMinimised(small) : MOOD_WORDS.clear) : MOOD_WORDS[mood];
+    // Thinking: the one line says what is unread, over the minimised cards' heading (clearWords puts it in the lede then).
+    const thinking = mood === "thinking" ? clearWords(small) : null;
+    const word = thinking ? thinking.lede || thinking.title : mood === "happy" ? (small ? allMinimised(small) : MOOD_WORDS.clear) : MOOD_WORDS[mood];
     // A tap on Rivet opens his sheet: Copy summary and his chat.
     const home = h(
       "button",
@@ -472,8 +476,21 @@ export function mountDesks(): { el: HTMLElement; paint: () => void; stop: () => 
     });
     // A first read that failed: one way to read it again, beside his desk rather than in it (his desk is a button).
     const retry = read === "failed" ? h("button", { class: "btn desks-retry", attrs: { type: "button", "data-use": "desks.retry" }, on: { click: () => void readAgain() } }, "Try again") : null;
+    // A failed read of the crew: with none read, the map says it couldn't load it, with Try again (not while the
+    // board's own read failed, which has its own); over the last read, the stale line.
+    const failedNote =
+      app.workersFailed && !app.workers && read !== "failed"
+        ? h(
+            "div",
+            { class: "desks-unread", attrs: { role: "status" } },
+            h("p", { class: "desks-chats" }, failedWords("the crew")),
+            h("button", { class: "btn desks-retry", attrs: { type: "button", "data-use": "desks.crew.retry" }, on: { click: () => void readAgain() } }, "Try again"),
+          )
+        : null;
     const floor = [
       h("div", { class: "desks-home" }, home, retry),
+      ...(failedNote ? [failedNote] : []),
+      ...(app.workersFailed && app.workers ? [h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS)] : []),
       ...(desks.length ? [h("div", { class: "desks-grid" }, ...desks)] : []),
       ...(rest.length ? [h("button", { class: "desks-more", attrs: { type: "button", "data-use": "desks.more" }, on: { click: openRest } }, `${rest.length} more ›`)] : []),
       // Every project's name under the boxes, the quiet ones dimmed. A tap opens its backlog.

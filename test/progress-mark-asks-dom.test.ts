@@ -27,7 +27,8 @@ let el: HTMLElement;
 async function mountWith(served: Ask[]): Promise<void> {
   app.workers = { at: new Date(NOW).toISOString(), workers: [], pushQueue: QUEUE };
   app.summary = summarize({ needs: [], minimised: new Map(), board: null, crew: { workers: [], lapsed: false }, asks: served, statuses: [], queue: QUEUE, prs: [], merged: [], now: NOW });
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ asks: served }), { status: 200, headers: { "content-type": "application/json" } })));
+  // One answer for every read: the records beside the asks read too, so the mark counts the asks alone.
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ asks: served, statuses: [], dismissals: [], holds: [] }), { status: 200, headers: { "content-type": "application/json" } })));
   asks.mount(el);
   await vi.waitFor(() => expect(asks.openAsks().map((one) => one.id)).toEqual(served.map((one) => one.id)));
 }

@@ -100,12 +100,22 @@ describe("Anything I asked not done?", () => {
   it("shows a title of his typed words as he typed them, never a short line made for it", () => {
     // The app's list serves every ask a short title: until Haiku names it, the fallback of its words.
     const rows = notDone(
-      [ask("a", { wordsTyped: true, short: fallbackTitle("Ask a") }), ask("b", { wordsTyped: true, short: "Cards count" }), ask("c", { short: fallbackTitle("Ask c") }), ask("d", { wordsTyped: true })],
+      [ask("a", { wordsTyped: "Ask a", short: fallbackTitle("Ask a") }), ask("b", { wordsTyped: "Ask b", short: "Cards count" }), ask("c", { short: fallbackTitle("Ask c") }), ask("d", { wordsTyped: "Ask d" })],
       NOW,
     );
-    expect(rows.map((row) => [row.id, row.typed === true]).sort()).toEqual([["a", true], ["b", false], ["c", false], ["d", true]]);
+    expect(rows.map((row) => [row.id, row.typed ?? null]).sort()).toEqual([["a", "Ask a"], ["b", null], ["c", null], ["d", "Ask d"]]);
     const list = notDoneList(rows);
     expect(list.querySelectorAll(".chat-not-done-title[data-typed]")).toHaveLength(2);
+  });
+
+  it("marks only his words after a tag the app filled in, and none when the cut leaves none of them", () => {
+    const tagged = "About “Rivet login” (card, PR #12): Rivet should keep this";
+    const long = `About “${"Rivet ".repeat(20)}” (card, PR #12): mine`;
+    const rows = notDone([ask("a", { words: tagged, wordsTyped: "Rivet should keep this" }), ask("b", { words: long, wordsTyped: "mine" })], NOW);
+    const list = notDoneList(rows);
+    const title = list.querySelector('[data-ask="a"] .chat-not-done-title')!;
+    expect([title.hasAttribute("data-typed"), title.querySelector("[data-typed]")?.textContent]).toEqual([false, "Rivet should keep this"]);
+    expect(list.querySelector('[data-ask="b"] [data-typed]')).toBeNull();
   });
 
   it("titles a row by the ask's short line, else its first line, clipped", () => {

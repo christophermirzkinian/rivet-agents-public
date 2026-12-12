@@ -203,7 +203,8 @@ button.ask-row {
   }
 }
 
-.asks-empty {
+.asks-empty,
+.plan-unread {
   margin: 0 2px 8px;
   color: var(--muted);
   font-size: var(--fs-body);

@@ -520,7 +520,7 @@ describe("a thing's lines in Chat", () => {
   });
 
   it("a Stop it line, and its confirm hint, keep a title of his as he typed it, and only that", async () => {
-    server.conversations.set("k1", { ...server.conversations.get("k1")!, title: "Rivet results row", titleTyped: true });
+    server.conversations.set("k1", { ...server.conversations.get("k1")!, title: "Rivet results row", titleTyped: "Rivet results row" });
     server.messages.push(owner("s9", "k1", 31, { text: "Stop results-row: Rivet results row" }), owner("s8", "g1", 32, { text: "Stop this: Rivet other row" }));
     await onChat();
     const body = (id: string) => root.querySelector<HTMLElement>(`.chat-msg[data-id="${id}"] .chat-body`)!;
@@ -532,6 +532,18 @@ describe("a thing's lines in Chat", () => {
     const hint = sheet()!.querySelector<HTMLElement>(".sheet-hint")!;
     expect(hint.textContent).toContain("Stop results-row: Rivet results row");
     expect(hint.textContent).toContain(" to Rivet in this line's conversation.");
+    expect([...hint.querySelectorAll("[data-typed]")].map((one) => one.textContent)).toEqual(["Rivet results row"]);
+  });
+
+  it("a Stop it line, and its confirm hint, on a title with a tag the app filled in keep only his words as he typed them", async () => {
+    const title = "About “Rivet x” (card): Rivet results row";
+    server.conversations.set("k1", { ...server.conversations.get("k1")!, title, titleTyped: "Rivet results row" });
+    server.messages.push(owner("s9", "k1", 31, { text: `Stop results-row: ${title}` }));
+    await onChat();
+    const body = root.querySelector<HTMLElement>('.chat-msg[data-id="s9"] .chat-body')!;
+    expect([body.hasAttribute("data-typed"), [...body.querySelectorAll("[data-typed]")].map((one) => one.textContent)]).toEqual([false, ["Rivet results row"]]);
+    moreOn("k2").querySelector<HTMLButtonElement>('[data-use="chat.more.stop"]')!.click();
+    const hint = sheet()!.querySelector<HTMLElement>(".sheet-hint")!;
     expect([...hint.querySelectorAll("[data-typed]")].map((one) => one.textContent)).toEqual(["Rivet results row"]);
   });
 

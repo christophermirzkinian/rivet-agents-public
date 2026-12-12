@@ -7,12 +7,6 @@ import { needYou } from "../../../src/shared/words.js";
 // pane itself, not the top bar), the slim strip a collapsed pane leaves behind, and the grip that drags a pane's
 // width. The layout itself lives in desk-layout.ts.
 
-export const PANE_ICONS = {
-  rail: '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M9 4.5v15" stroke="currentColor" stroke-width="2.2"/></svg>',
-  chat: '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M14.5 4.5v15" stroke="currentColor" stroke-width="2.2"/></svg>',
-  focus: '<svg viewBox="0 0 24 24"><path d="M4 9V5.5A1.5 1.5 0 015.5 4H9M15 4h3.5A1.5 1.5 0 0120 5.5V9M20 15v3.5a1.5 1.5 0 01-1.5 1.5H15M9 20H5.5A1.5 1.5 0 014 18.5V15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
-} as const;
-
 export function wideRail(): boolean {
   return window.matchMedia?.(WIDE_RAIL_QUERY).matches ?? false;
 }

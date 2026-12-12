@@ -25,7 +25,6 @@ const GROUPS: [string, [string[], string][]][] = [
     [
       [["]"], "Show or collapse chat"],
       [["\\"], "Labels or icons on the left rail"],
-      [["F"], "Focus: the card alone"],
     ],
   ],
   [

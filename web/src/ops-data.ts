@@ -26,6 +26,13 @@ export const opsData = {
   ownerHolds: null as OwnerHold[] | null,
   /** The tickets chats set from their briefs (GET /api/tickets); null until loaded. */
   tickets: null as TicketRecord[] | null,
+  /** The latest read of each of these failed: what shows is the last read, or with none, that it couldn't load. */
+  statusesFailed: false,
+  dismissalsFailed: false,
+  ownerHoldsFailed: false,
+  ticketsFailed: false,
+  /** Whether a list of dismissals has loaded: none read and none dismissed look the same. */
+  dismissalsLoaded: false,
   /** Each linked account's status (GET /api/connectors); null until loaded. A failed load keeps the last. */
   connectors: null as ConnectorsResponse | null,
   connectorsFailed: false,
@@ -52,6 +59,15 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
+type ReadFlag = "statusesFailed" | "dismissalsFailed" | "ownerHoldsFailed" | "ticketsFailed";
+
+/** Notes whether a read failed, repainting only when that changes. */
+function readFailed(flag: ReadFlag, failed: boolean): void {
+  if (opsData[flag] === failed) return;
+  opsData[flag] = failed;
+  notify();
+}
+
 const STATUSES_TIMEOUT_MS = 10_000;
 let statusesLoad: AbortController | null = null;
 let statusesCurrent = (): boolean => false;
@@ -70,11 +86,15 @@ function loadStatuses(): void {
     .getOpsStatuses(load.signal)
     .then((answer) => {
       if (load.signal.aborted || !current()) return;
+      // An answer with no list is a failed read, never an empty one.
+      if (!Array.isArray(answer?.statuses)) return readFailed("statusesFailed", true);
       opsData.statuses = answer.statuses;
       opsData.statusesLoaded = true;
+      opsData.statusesFailed = false;
       notify();
     })
-    .catch(() => {})
+    // A read dropped for a newer one, or by a new session, is no failure; one cut off by its time limit is.
+    .catch(() => statusesLoad === load && current() && readFailed("statusesFailed", true))
     .finally(() => {
       clearTimeout(timer);
       if (statusesLoad === load) statusesLoad = null;
@@ -108,14 +128,17 @@ function loadDismissals(): void {
   void api
     .getOpsDismissals(load.signal)
     .then((answer) => {
-      if (load.signal.aborted || !current() || !Array.isArray(answer?.dismissals)) return;
+      if (load.signal.aborted || !current()) return;
+      if (!Array.isArray(answer?.dismissals)) return readFailed("dismissalsFailed", true);
       if (turn !== dismissalsTurn || dismissalWrites) return;
+      opsData.dismissalsLoaded = true;
+      readFailed("dismissalsFailed", false);
       // Only a change repaints: the load runs on every Ops refresh.
       if (JSON.stringify(answer.dismissals) === JSON.stringify(opsData.dismissals)) return;
       opsData.dismissals = answer.dismissals;
       notify();
     })
-    .catch(() => {})
+    .catch(() => dismissalsLoad === load && current() && readFailed("dismissalsFailed", true))
     .finally(() => {
       clearTimeout(timer);
       if (dismissalsLoad === load) dismissalsLoad = null;
@@ -134,13 +157,15 @@ function loadOwnerHolds(): void {
   void api
     .getOwnerHolds(load.signal)
     .then((answer) => {
-      if (load.signal.aborted || !current() || !Array.isArray(answer?.holds)) return;
+      if (load.signal.aborted || !current()) return;
+      if (!Array.isArray(answer?.holds)) return readFailed("ownerHoldsFailed", true);
+      readFailed("ownerHoldsFailed", false);
       // Only a change repaints: the load runs on every Ops refresh.
       if (JSON.stringify(answer.holds) === JSON.stringify(opsData.ownerHolds)) return;
       opsData.ownerHolds = answer.holds;
       notify();
     })
-    .catch(() => {})
+    .catch(() => ownerHoldsLoad === load && current() && readFailed("ownerHoldsFailed", true))
     .finally(() => {
       clearTimeout(timer);
       if (ownerHoldsLoad === load) ownerHoldsLoad = null;
@@ -159,12 +184,14 @@ function loadTickets(): void {
   void api
     .getTickets(load.signal)
     .then((answer) => {
-      if (load.signal.aborted || !current() || !Array.isArray(answer?.tickets)) return;
+      if (load.signal.aborted || !current()) return;
+      if (!Array.isArray(answer?.tickets)) return readFailed("ticketsFailed", true);
+      readFailed("ticketsFailed", false);
       if (JSON.stringify(answer.tickets) === JSON.stringify(opsData.tickets)) return;
       opsData.tickets = answer.tickets;
       notify();
     })
-    .catch(() => {})
+    .catch(() => ticketsLoad === load && current() && readFailed("ticketsFailed", true))
     .finally(() => {
       clearTimeout(timer);
       if (ticketsLoad === load) ticketsLoad = null;
@@ -377,6 +404,24 @@ function expireReadings(): void {
 
 /** Loads the statuses now (a fix being opened checks for its chat sooner than the minute's poll). */
 export const refreshStatuses = loadStatuses;
+export const refreshTickets = loadTickets;
+
+/**
+ * The records Plan and Your asks read beside Ops (statuses and dismissals; his holds are the Agents view's alone):
+ * "failed" while one has never been read and its read failed, "stale" while the last read of one failed over a list read
+ * before, else null.
+ */
+export function recordsRead(): "failed" | "stale" | null {
+  if ((opsData.statusesFailed && !opsData.statusesLoaded) || (opsData.dismissalsFailed && !opsData.dismissalsLoaded)) return "failed";
+  return opsData.statusesFailed || opsData.dismissalsFailed ? "stale" : null;
+}
+
+/** Try again on the records: reads them now, rather than at the next poll. */
+export function refreshRecords(): void {
+  loadStatuses();
+  loadDismissals();
+  loadOwnerHolds();
+}
 
 /** Calls `listener` whenever the data changes, with no poll of its own: for a sheet that only reads the statuses. */
 export function watchStatuses(listener: () => void): () => void {
@@ -387,7 +432,7 @@ export function watchStatuses(listener: () => void): () => void {
 
 /** Forgets the previous session's Ops, so a new shell shows Loading until its own read lands. */
 export function resetOps(): void {
-  Object.assign(opsData, { ops: null, timeline: null, statuses: null, statusesLoaded: false, dismissals: [], ownerHolds: null, tickets: null, connectors: null, connectorsFailed: false, connectorsAbsent: false, error: null, timelineError: false, at: 0, opsAt: { mono: 0, wall: 0 } });
+  Object.assign(opsData, { ops: null, timeline: null, statuses: null, statusesLoaded: false, dismissals: [], ownerHolds: null, tickets: null, statusesFailed: false, dismissalsFailed: false, ownerHoldsFailed: false, ticketsFailed: false, dismissalsLoaded: false, connectors: null, connectorsFailed: false, connectorsAbsent: false, error: null, timelineError: false, at: 0, opsAt: { mono: 0, wall: 0 } });
   if (expiry !== null) window.clearTimeout(expiry);
   expiry = null;
   statusesLoad?.abort();
@@ -396,6 +441,8 @@ export function resetOps(): void {
   dismissalsLoad = null;
   ownerHoldsLoad?.abort();
   ownerHoldsLoad = null;
+  ticketsLoad?.abort();
+  ticketsLoad = null;
   connectorsLoad?.abort();
   connectorsLoad = null;
 }

@@ -236,6 +236,11 @@ function migrate(db: DatabaseSync): void {
   db.exec(`CREATE TABLE IF NOT EXISTS card_conversations (
     card TEXT PRIMARY KEY, thread TEXT NOT NULL, via TEXT NOT NULL, posted TEXT,
     stem TEXT, repo TEXT, pr INTEGER, chat TEXT, at TEXT NOT NULL)`);
+  // New cards a board write is filing, and those whose filing threw before it landed, tried again on the next write: kept
+  // here so a restart between the two never takes one for a card the board already had. `seq` is the newest chat line
+  // when it was first tried, so a line showing or answering it since is told from an older one; null while the chat
+  // could not be read, and the card waits, untried, for a write that can read it.
+  db.exec("CREATE TABLE IF NOT EXISTS card_retries (card TEXT PRIMARY KEY, seq INTEGER)");
   // An older page's conversation for each issue (the page is gone and nothing adds to it): `root`
   // is a message of it, so a merge needs no rewrite. Kept: such a thread stays whole, out of splitPlan, until retention.
   db.exec("CREATE TABLE IF NOT EXISTS find_work_conversations (repo TEXT NOT NULL, issue INTEGER NOT NULL, root TEXT NOT NULL, PRIMARY KEY (repo, issue))");
@@ -499,6 +504,8 @@ export const SILENT_FILINGS: readonly string[] = ["answer", "say"];
  * `ask-`: sayCard (routes/command.ts) mints both; a conversations test fails if they part.
  */
 export const SAY_OUTCOME_PREFIX = "out-";
+/** The ids sayCard mints (`upd-`, `out-` or `ask-` and a UUID), as SQLite GLOBs: a progress card is filed by reply-to. */
+export const SAY_CARD_GLOBS: readonly string[] = ["upd", "out", "ask"].map((kind) => `${kind}-????????-????-????-????-????????????`);
 
 /** One conversation splitting off: its root message, the conversation it leaves, and the messages and cards that move. */
 export interface SplitGroup {
@@ -920,11 +927,14 @@ export class CommandStore {
     ).flatMap((row) => (typeof row.text === "string" ? [{ text: row.text, head: typeof row.head === "string" ? row.head : null }] : []));
   }
 
-  /** Chat lines the bridge has not typed yet, oldest first: each window's lead with the whole window, never a member. */
+  /**
+   * Chat lines the bridge has not typed yet, oldest first: each window's lead with the whole window, never a member. In
+   * the order they were stored, never by their time, which a wall clock stepped back would put out of order.
+   */
   queuedChat(): AuditEntry[] {
     return (
       this.db
-        .prepare("SELECT * FROM audit WHERE kind = 'chat' AND status = 'queued' AND (batch_id IS NULL OR batch_id = id) ORDER BY at, rowid")
+        .prepare("SELECT * FROM audit WHERE kind = 'chat' AND status = 'queued' AND (batch_id IS NULL OR batch_id = id) ORDER BY rowid")
         .all() as Row[]
     ).map((row) => this.combined(toEntry(row)));
   }
@@ -1149,6 +1159,52 @@ export class CommandStore {
       .run(message, card);
   }
 
+  /** The new cards a board write could not file, to be tried again on the next, each with its `chatSeq` then. */
+  retryingCards(): Map<string, number | null> {
+    return new Map(
+      (this.db.prepare("SELECT card, seq FROM card_retries").all() as Row[]).map((row) => [row.card as string, row.seq === null ? null : Number(row.seq)]),
+    );
+  }
+
+  /** Replaces the cards to be tried again on the next board write. */
+  setRetryingCards(cards: ReadonlyMap<string, number | null>): void {
+    this.writeRetryingCards(cards, true);
+  }
+
+  /** Adds cards to be tried again, leaving the others the list holds; a card's seq once known is never changed. */
+  addRetryingCards(cards: ReadonlyMap<string, number | null>): void {
+    this.writeRetryingCards(cards, false);
+  }
+
+  private writeRetryingCards(cards: ReadonlyMap<string, number | null>, replace: boolean): void {
+    const insert = this.db.prepare(
+      "INSERT INTO card_retries (card, seq) VALUES (?, ?) ON CONFLICT (card) DO UPDATE SET seq = excluded.seq WHERE card_retries.seq IS NULL",
+    );
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (replace) this.db.prepare("DELETE FROM card_retries").run();
+      for (const [card, seq] of cards) insert.run(card, seq);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** The newest chat line's seq (0 with none). */
+  chatSeq(): number {
+    return Number((this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM chat_messages").get() as Row).seq);
+  }
+
+  /** Whether a line after `seq` shows `card` (Rivet's) or answers it (yours), in any conversation. */
+  cardLineSince(card: string, seq: number): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM chat_messages WHERE seq > ?1 AND media IS NOT NULL AND (json_extract(media, '$.card') = ?2 OR json_extract(media, '$.posted.id') = ?2) LIMIT 1")
+        .get(seq, card) !== undefined
+    );
+  }
+
   /**
    * Cards filed by a board write whose line was never recorded: the write threw after the filing, so the next board
    * write finishes it, after a restart too. An answer's or a say card's filing posts no line on purpose.
@@ -1177,7 +1233,9 @@ export class CommandStore {
 
   /**
    * The conversation of the newest card filed with the same stem, PR or chat (the first of those that matches), for a
-   * card whose writer named none. Server-owned conversations never take one.
+   * card whose writer named none. Server-owned conversations never take one. A say card's filing is no sign: it is
+   * filed where the owner's line is (an outcome or question card) or the conversation it mentions (a progress card),
+   * with a PR and chat taken from the ask it names or its text, which may be another conversation's.
    */
   filedLike(match: { stem: string | null; repo: string; pr: number | null; chat: string | null }): { thread: string; via: "stem" | "pr" | "chat" } | null {
     const tries: ["stem" | "pr" | "chat", string, unknown[]][] = [];
@@ -1192,7 +1250,7 @@ export class CommandStore {
     if (match.pr !== null) tries.push(["pr", "pr = ? AND lower(COALESCE(repo, ?)) = lower(?)", [match.pr, NO_REPO, match.repo]]);
     if (match.chat !== null) tries.push(["chat", "chat = ? AND lower(COALESCE(repo, ?)) = lower(?)", [match.chat, NO_REPO, match.repo]]);
     for (const [via, where, args] of tries) {
-      for (const row of this.db.prepare(`SELECT thread FROM card_conversations WHERE ${where} ORDER BY at DESC, rowid DESC LIMIT 5`).all(...(args as string[])) as Row[]) {
+      for (const row of this.db.prepare(`SELECT thread FROM card_conversations WHERE via != 'say' AND ${SAY_CARD_GLOBS.map(() => "card NOT GLOB ?").join(" AND ")} AND ${where} ORDER BY at DESC, rowid DESC LIMIT 5`).all(...SAY_CARD_GLOBS, ...(args as string[])) as Row[]) {
         const thread = this.threadOf(row.thread as string);
         if (thread && !SEED_IDS.includes(thread)) return { thread, via };
       }
@@ -1803,8 +1861,8 @@ export class CommandStore {
     return this.conversationName(id)?.title ?? null;
   }
 
-  /** conversationTitle, and whether it is your own words (titleTyped). */
-  conversationName(id: string): { title: string; typed: boolean } | null {
+  /** conversationTitle, and its end that is your own words (titleTyped). */
+  conversationName(id: string): { title: string; typed?: string } | null {
     const row = this.db
       .prepare(
         `SELECT m.sender, m.text, t.owner_title, t.title, t.ai_title, json_extract(a.request, '$.typed') AS typed, json_extract(m.media, '$.card') AS card
@@ -1814,10 +1872,8 @@ export class CommandStore {
     if (!row) return null;
     const titles = { ownerTitle: (row.owner_title as string | null) ?? null, title: (row.title as string | null) ?? null, aiTitle: (row.ai_title as string | null) ?? null };
     const root = { rootFrom: row.sender as ChatMessage["from"], rootText: row.text as string, rootTyped: Number(row.typed) === 1, rootCard: typeof row.card === "string" ? row.card : null };
-    return {
-      title: (titles.ownerTitle ?? titles.title ?? titles.aiTitle) ?? threadTitle(row.text as string),
-      typed: titleTyped({ ...titles, ...root }),
-    };
+    const typed = titleTyped({ ...titles, ...root });
+    return { title: (titles.ownerTitle ?? titles.title ?? titles.aiTitle) ?? threadTitle(row.text as string), ...(typed ? { typed } : {}) };
   }
 
   /**
@@ -2007,6 +2063,16 @@ export class CommandStore {
     if (Number(row.n) >= limit) return false;
     this.db.prepare("INSERT INTO alerts (kind, at) VALUES (?, ?)").run(kind, at.toISOString());
     return true;
+  }
+
+  /**
+   * Whether `takeAlert` would record one more alert of `kind` at `at`; writes nothing. A caller checks this, writes its
+   * message, then takes the alert, so a message that fails to write spends none of the window's share.
+   */
+  alertRoom(kind: string, at: Date, limit: number, windowMs: number): boolean {
+    const since = new Date(at.getTime() - windowMs).toISOString();
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE kind = ? AND at > ?").get(kind, since) as { n: number };
+    return Number(row.n) < limit;
   }
 
   /**

@@ -1,6 +1,6 @@
 /**
- * How the owner has arranged the desktop layout: which side panes are open, how wide they are, and whether Focus mode
- * (the open card alone) is on. It is kept per device and survives a reload. The phone layout never reads it.
+ * How the owner has arranged the desktop layout: which side panes are open and how wide they are. It is kept per device
+ * and survives a reload. The phone layout never reads it.
  */
 
 export type Pane = "rail" | "chat";
@@ -9,15 +9,13 @@ export interface DeskLayout {
   /** "auto" shows the menu's names on every computer window; "icons" folds it. */
   rail: "auto" | "full" | "icons";
   chat: boolean;
-  /** The open card alone: every side pane is collapsed until Focus is turned off. */
-  focus: boolean;
   /** Chat's dragged width in px; null keeps the default. */
   chatW: number | null;
 }
 
 export const WIDE_RAIL_QUERY = "(min-width: 1080px)";
 export const WIDTHS = { chat: { min: 300, max: 640 } } as const;
-export const DEFAULT_LAYOUT: DeskLayout = { rail: "auto", chat: true, focus: false, chatW: null };
+export const DEFAULT_LAYOUT: DeskLayout = { rail: "auto", chat: true, chatW: null };
 
 const KEY = "rivet.desk.layout";
 /** Before the layout was kept as a whole, only chat's open state was. */
@@ -28,7 +26,10 @@ export function clampWidth(pane: "chat", px: number): number {
   return Math.round(Math.min(max, Math.max(min, px)));
 }
 
-/** A stored layout, with anything missing or malformed replaced by its default. */
+/**
+ * A stored layout, with anything missing or malformed replaced by its default. A "focus" an older build saved is
+ * dropped now Focus mode is gone: Focus never changed the panes it hid, so they show as set.
+ */
 export function parseLayout(raw: string | null, oldChat: string | null = null): DeskLayout {
   let saved: Partial<Record<keyof DeskLayout, unknown>> = {};
   try {
@@ -42,32 +43,21 @@ export function parseLayout(raw: string | null, oldChat: string | null = null): 
   return {
     rail: saved.rail === "full" || saved.rail === "icons" ? saved.rail : "auto",
     chat: flag(saved.chat, oldChat !== "closed"),
-    focus: flag(saved.focus, false),
     chatW: width("chat", saved.chatW),
   };
 }
 
-/** Whether a pane shows open right now. Focus collapses every one of them. */
+/** Whether a pane shows open right now. */
 export function paneOpen(layout: DeskLayout, pane: Pane, wideRail: boolean): boolean {
-  if (layout.focus) return false;
   if (pane === "rail") return layout.rail === "auto" ? wideRail : layout.rail === "full";
   return layout[pane];
 }
 
-/**
- * Opens or collapses one pane. In Focus mode every pane shows collapsed, so toggling one leaves Focus with the others
- * still collapsed and that one open: what the owner sees changes by exactly that pane.
- */
+/** Opens or collapses one pane. */
 export function togglePane(layout: DeskLayout, pane: Pane, wideRail: boolean): DeskLayout {
-  const base = layout.focus ? { ...layout, focus: false, rail: "icons" as const, chat: false } : layout;
-  const open = !paneOpen(base, pane, wideRail);
-  if (pane === "rail") return { ...base, rail: open ? "full" : "icons" };
-  return { ...base, [pane]: open };
-}
-
-/** Focus mode on or off; off brings back the panes as they were. */
-export function toggleFocus(layout: DeskLayout): DeskLayout {
-  return { ...layout, focus: !layout.focus };
+  const open = !paneOpen(layout, pane, wideRail);
+  if (pane === "rail") return { ...layout, rail: open ? "full" : "icons" };
+  return { ...layout, [pane]: open };
 }
 
 let current: DeskLayout | null = null;

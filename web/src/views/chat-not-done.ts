@@ -3,13 +3,13 @@
 import "./chat-not-done.css";
 
 import { isFinished, type Ask } from "../../../src/shared/asks.js";
-import { showsWords } from "../../../src/shared/short-titles.js";
+import { askShownWords } from "../../../src/shared/short-titles.js";
 import { when } from "../../../src/shared/when.js";
 import { noTimeYet, stageWord } from "../../../src/shared/words.js";
 import { ApiError, getAsks } from "../api.js";
 import { describe, h } from "../dom.js";
 import { latestRead } from "../latest-read.js";
-import { TYPED } from "../rivet-words.js";
+import { typedLine } from "../rivet-words.js";
 import { onSessionReset } from "../session.js";
 import { openSheet } from "./sheet.js";
 import { flash } from "./toast.js";
@@ -21,8 +21,8 @@ onSessionReset(() => reads.invalidate());
 export interface NotDoneRow {
   id: string;
   title: string;
-  /** The title is his ask's words as he typed them (Ask.wordsTyped): it shows as he typed it. */
-  typed?: true;
+  /** The end of the title that is his ask's words as he typed them (Ask.wordsTyped): it shows as he typed it. */
+  typed?: string;
   stage: string;
   /** "Late: due 8:30am", "Due 5:00pm" or "No time yet". */
   time: string;
@@ -48,7 +48,9 @@ export function notDone(asks: readonly Ask[], now: number): NotDoneRow[] {
   return open.map((ask) => {
     const late = isLate(ask);
     const time = ask.dueAt === undefined ? noTimeYet() : late ? `Late: due ${when(ask.dueAt, now)}` : `Due ${when(ask.dueAt, now)}`;
-    return { id: ask.id, title: titleOf(ask), ...(ask.wordsTyped && showsWords(ask.short, ask.words) ? { typed: true as const } : {}), stage: stageWord(ask.stage, ask.stageAt, now), time, late };
+    const title = titleOf(ask);
+    const typed = askShownWords(ask, title);
+    return { id: ask.id, title, ...(typed ? { typed } : {}), stage: stageWord(ask.stage, ask.stageAt, now), time, late };
   });
 }
 
@@ -58,14 +60,15 @@ export function notDoneList(rows: readonly NotDoneRow[]): HTMLElement {
   return h(
     "ul",
     { class: "chat-not-done", attrs: { "aria-label": "Not done yet" } },
-    ...rows.map((row) =>
-      h(
+    ...rows.map((row) => {
+      const title = typedLine(row.title, row.typed);
+      return h(
         "li",
         { class: `chat-not-done-row${row.late ? " is-late" : ""}`, attrs: { "data-ask": row.id } },
-        h("span", { class: "chat-not-done-title", attrs: row.typed ? { [TYPED]: "" } : {} }, row.title),
+        h("span", { class: "chat-not-done-title", attrs: title.attrs }, ...title.children),
         h("span", { class: "chat-not-done-meta" }, `${row.stage} · ${row.time}`),
-      ),
-    ),
+      );
+    }),
   );
 }
 

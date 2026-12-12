@@ -104,9 +104,16 @@ const ask = (id: string, over: Partial<Ask> = {}): Ask => ({
   ...over,
 });
 
-// The home as it is once the board has loaded; a test of the first read sets app.board back to null itself.
+// The home as it is once the board has loaded; a test of the first read sets app.board back to null itself. Who is on
+// what reads as empty, so it never keeps Rivet thinking; any other read goes on as it would.
+const otherReads = globalThis.fetch;
 beforeEach(() => {
   app.board = { version: 1, updatedAt: at(0), board: { updatedAt: at(0), needs: [], coming: [], chats: [], shipped: [] } } as never;
+  opsData.statusesFailed = false;
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/api/ops/status") return Promise.resolve(new Response(JSON.stringify({ statuses: [] }), { headers: { "content-type": "application/json" } }));
+    return otherReads(input, init);
+  });
 });
 
 afterEach(() => {
@@ -158,8 +165,8 @@ describe("the desks", () => {
   it("shows a row's ask words as he typed them only while they are his typed words and no short line stands in", () => {
     // The app's list serves every ask a short title: until the titler names it, the fallback of its words.
     ASKS.open = [
-      ask("mine", { chat: "side-a", stage: "building", words: "Ask Rivet mine", short: "Ask Rivet mine", wordsTyped: true }),
-      ask("short", { chat: "side-b", stage: "building", wordsTyped: true, short: "Side row" }),
+      ask("mine", { chat: "side-a", stage: "building", words: "Ask Rivet mine", short: "Ask Rivet mine", wordsTyped: "Ask Rivet mine" }),
+      ask("short", { chat: "side-b", stage: "building", wordsTyped: "Ask short", short: "Side row" }),
     ];
     crew(worker("b", "Otto", { chat: "side-a", project: SIDE }), worker("c", "Ivy", { chat: "side-b", project: SIDE }));
     const el = mount();
@@ -170,7 +177,19 @@ describe("the desks", () => {
     expect(taps.map((tap) => tap.hasAttribute("data-typed-label"))).toEqual([true, false]);
     expect(taps[0]!.getAttribute("aria-label")).toMatch(/: Ask Rivet mine\. Open its chat$/);
     // The chat sheet a row opens heads it with the same title, marked the same way.
-    expect([peekFacts("b")?.titleTyped, peekFacts("c")?.titleTyped]).toEqual([true, undefined]);
+    expect([peekFacts("b")?.titleTyped, peekFacts("c")?.titleTyped]).toEqual(["Ask Rivet mine", undefined]);
+    ASKS.open = [];
+  });
+
+  it("marks only his words after a tag the app filled in on a row, and its open-chat label keeps only them as he typed them", () => {
+    ASKS.open = [ask("tagged", { chat: "side-a", stage: "building", words: "About “Rivet” (card): Rivet mine", wordsTyped: "Rivet mine" })];
+    crew(worker("b", "Otto", { chat: "side-a", project: SIDE }));
+    const el = mount();
+    const what = el.querySelector<HTMLElement>(`.desk[data-desk="${SIDE}"] .desk-agent-what`)!;
+    expect([what.textContent, what.hasAttribute("data-typed"), what.querySelector("[data-typed]")?.textContent]).toEqual(["About “Rivet” (card): Rivet mine", false, "Rivet mine"]);
+    const tap = el.querySelector(`.desk[data-desk="${SIDE}"] [data-use="desks.worker.open-chat"]`)!;
+    expect([tap.hasAttribute("data-typed-label"), tap.getAttribute("aria-label")]).toEqual([true, expect.stringMatching(/: About “Rivet” \(card\): Rivet mine\. Open its chat$/)]);
+    expect(peekFacts("b")?.titleTyped).toBe("Rivet mine");
     ASKS.open = [];
   });
 

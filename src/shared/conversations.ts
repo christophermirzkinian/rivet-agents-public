@@ -120,7 +120,7 @@ export interface ConversationSummary {
   id: string;
   title: string;
   /** As ThreadSummary.titleTyped. */
-  titleTyped?: true;
+  titleTyped?: string;
   lastAt: string;
   lastFrom: ChatMessage["from"];
   /** The newest message's first line; "Photo" or "Video" when it has no text. */

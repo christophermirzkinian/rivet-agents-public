@@ -63,10 +63,17 @@ export function registerTeamRoom(router: Router, commands: CommandStore, broadca
       return;
     }
     const at = now();
-    if (!commands.takeAlert("team", at, TEAM_PER_HOUR, HOUR_MS)) throw new HttpError(429, "too many team messages this hour");
+    if (!commands.alertRoom("team", at, TEAM_PER_HOUR, HOUR_MS)) throw new HttpError(429, "too many team messages this hour");
     commands.ensureTeamRoom(at.toISOString());
     const { from, to } = parsed.data;
     const message = commands.addChatMessage({ id, from: "rivet", text: clip(parsed.data.text, TEAM_TEXT_MAX), at: at.toISOString(), thread: TEAM_ROOM_ID, team: { from, to } });
+    // Counted once the line is in, so a write that fails spends none of the hour's share; best effort, as the line is
+    // in and a retry would only find it a duplicate.
+    try {
+      commands.takeAlert("team", at, TEAM_PER_HOUR, HOUR_MS);
+    } catch (error) {
+      router.deps.logger.error("team message posted but not counted", error instanceof Error ? error.message : "unknown");
+    }
     broadcast(message);
     // Read from the text the room keeps, so a time the owner cannot see in the room never moves an ask.
     keepPromise({ from, to, text: message.text }, at);
@@ -88,17 +95,20 @@ export function registerTeamRoom(router: Router, commands: CommandStore, broadca
 
   const tick = () => {
     const at = now();
-    const summary = teamTick(commands, at);
-    if (summary) broadcast(summary);
-    retentionTick(commands, at);
-  };
-  const timer = setInterval(() => {
+    // Each on its own: a summary that keeps failing to write is tried each tick, and must not stop the hourly sweep.
     try {
-      tick();
+      const summary = teamTick(commands, at);
+      if (summary) broadcast(summary);
     } catch {
       // The next tick tries again; a summary is never worth a crash.
     }
-  }, TICK_MS);
+    try {
+      retentionTick(commands, at);
+    } catch {
+      // Likewise the sweep.
+    }
+  };
+  const timer = setInterval(tick, TICK_MS);
   timer.unref();
   router.onClose(() => clearInterval(timer));
 }
@@ -109,8 +119,12 @@ export function teamTick(commands: CommandStore, at: Date): ChatMessage | null {
   const hour = new Date(Math.floor(time / HOUR_MS) * HOUR_MS).toISOString();
   commands.pruneTeamRoom(new Date(time - TEAM_ROOM_KEEP_MS).toISOString());
   if (commands.getMeta(TEAM_SUMMARY_KEY) === hour) return null;
-  commands.setMeta(TEAM_SUMMARY_KEY, hour);
   const line = summaryLine(commands.teamMessages(new Date(Date.parse(hour) - HOUR_MS).toISOString(), hour));
-  if (line === null) return null;
-  return commands.addChatMessage({ id: `team-summary-${hour.slice(0, 13)}`, from: "rivet", text: line, at: at.toISOString(), thread: TEAM_ROOM_ID });
+  // The line first, under the hour's own id, then the mark: a line that fails to write (or a read that fails) leaves the
+  // hour open for the next tick, and one written but not marked is found by its id, not written twice, and returned so
+  // it is broadcast then.
+  const id = `team-summary-${hour.slice(0, 13)}`;
+  const message = line === null ? null : (commands.getChatMessage(id) ?? commands.addChatMessage({ id, from: "rivet", text: line, at: at.toISOString(), thread: TEAM_ROOM_ID }));
+  commands.setMeta(TEAM_SUMMARY_KEY, hour);
+  return message;
 }

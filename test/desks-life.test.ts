@@ -6,7 +6,10 @@ import type { Ask } from "../src/shared/asks.js";
 import type { TimelineEvent, TimelineResponse } from "../src/shared/ops.js";
 import type { Worker } from "../src/shared/workers.js";
 
-const { agentLines, mergedBy, placeBubble, recentMerges, short } = await import("../web/src/views/desks-life.js");
+const { agentLines, mergedBy, placeBubble, recentMerges, short, typedSpans } = await import("../web/src/views/desks-life.js");
+const { askShownWords, shownTitle } = await import("../src/shared/short-titles.js");
+const { typedSpan } = await import("../web/src/rivet-words.js");
+const { h } = await import("../web/src/dom.js");
 const { mountDesks } = await import("../web/src/views/desks.js");
 const { app, changed } = await import("../web/src/state.js");
 const { opsData } = await import("../web/src/ops-data.js");
@@ -64,6 +67,38 @@ describe("what an agent says", () => {
     const older = agentLines({ ...otto, prs: [419, 420] }, [merge(419, 2, { title: "Search polish" })], row({ prs: [420], progress: 0.4 }));
     expect(older).toEqual(["Building: Search box polish", "Search box polish: 40% done"]);
     for (const line of agentLines(otto, [], row({ dueAt: new Date(NOW + 3600_000).toISOString() }))) expect(line).not.toMatch(TIMEY);
+  });
+
+  it("marks his words wherever they stand in a line about his ask, after the tags the app filled in, as far as a cut keeps them", () => {
+    const at = new Date(NOW).toISOString();
+    const row = (words: string, wordsTyped: string, over: Partial<Ask> = {}): Ask =>
+      ({ id: "1", words, wordsTyped, who: "owner", stage: "building", prs: [], dueHistory: [], timeline: [], createdAt: at, stageAt: at, updatedAt: at, version: 1, ...over }) as Ask;
+    const otto = worker("o", "Otto");
+    const marked = (ask: Ask) => {
+      const title = shownTitle(ask.short, ask.words);
+      const lines = agentLines(otto, [], ask);
+      const spans = typedSpans(lines, title, askShownWords(ask, title)!);
+      return lines.map((line) => {
+        const span = spans.get(line);
+        if (!span) return [line, null];
+        const el = h("p", {}, ...typedSpan(line, span[0], span[1]));
+        return [line, el.querySelector("[data-typed]")!.textContent, el.textContent === line];
+      });
+    };
+    expect(marked(row("About PR #12: Rivet fix it", "Rivet fix it", { progress: 0.4 }))).toEqual([
+      ["Building: About PR #12: Rivet fix it", "Rivet fix it", true],
+      ["About PR #12: Rivet fix it: 40% done", "Rivet fix it", true],
+    ]);
+    // A cut keeps the start of his words, and only that is his: the row title's own cut, or the bubble's (short).
+    const long = "Rivet, move the banner buttons down and make the chips bigger";
+    expect(marked(row(`About PR #12: ${long}`, long))).toEqual([["Building: About PR #12: Rivet, move the…", "Rivet, move the…", true]]);
+    const line = short(`Building: About PR #12: ${long}`);
+    const [span] = [...typedSpans([line], `About PR #12: ${long}`, long).values()];
+    expect([line, line.slice(span![0], span![1])]).toEqual(["Building: About PR #12: Rivet, move the banner buttons down…", "Rivet, move the banner buttons down"]);
+    // A cut inside the tags leaves none of his words.
+    expect(typedSpans(["Building: About “Rivet login…"], "About “Rivet login” (card): fix it", "fix it").size).toBe(0);
+    // Untagged, the line is all his, as before.
+    expect([...typedSpans(["Building: Please fix it"], "Please fix it", "Please fix it")]).toEqual([["Building: Please fix it", [0, 23]]]);
   });
 
   it("makes nothing up: a record with nothing to say says nothing", () => {

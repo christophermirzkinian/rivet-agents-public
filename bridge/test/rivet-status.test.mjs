@@ -364,6 +364,24 @@ test("an item whose chat is running or still opening is refused; a closed chat g
   assert.equal(runner.made[0].name, "fix-ci-ci.yml-2");
 });
 
+test("fix --by another writer leaves the monitor's own record naming a closed chat while its done-by is ahead", async () => {
+  const held = { kind: "ci", key: "ci.yml", state: "in-progress", by: "mon", chat: "fix-ci-ci.yml", dueAt: "2026-10-01T03:00:00.000Z", since: NOW, updatedAt: NOW, version: 3 };
+  const env = { ...FIX_ENV, RIVET_MONITOR_CHAT: "mon" };
+  const gone = () => fakeRunner({ chats: [{ name: "fix-ci-ci.yml", status: "finished", state: "gone" }] });
+  const refused = gone();
+  const out = await cli(["fix", "ci", "ci.yml", "--by", "rivet"], { env, fetch: stubServer([held]).fetch, runner: refused });
+  assert.equal(out.code, 1);
+  assert.equal(out.stderr, "rivet: ci ci.yml is already owned: in-progress by mon until 2026-10-01T03:00:00.000Z, its chat fix-ci-ci.yml closed (--by mon re-dispatches it): no fix chat opens\n");
+  assert.deepEqual(refused.made, []);
+  // The monitor's re-dispatch (bare or --by the monitor), a passed done-by, another writer's record or no monitor named: a new chat.
+  for (const [args, seed, e] of [[[], held, env], [["--by", "mon"], held, env], [["--by", "rivet"], { ...held, dueAt: "2026-10-01T01:59:00.000Z" }, env], [["--by", "rivet"], { ...held, by: "another-chat" }, env], [["--by", "rivet"], held, FIX_ENV]]) {
+    const runner = gone();
+    const opened = await cli(["fix", "ci", "ci.yml", ...args], { env: e, fetch: stubServer([seed]).fetch, runner });
+    assert.equal(opened.code, 0, opened.stderr);
+    assert.equal(runner.made[0].name, "fix-ci-ci.yml-2");
+  }
+});
+
 test("fix refuses work under way with no chat named by someone else, and opens on its own pick-up's record", async () => {
   // A record naming its owner and no chat must not get a second chat.
   const owned = { kind: "pr", key: "42", state: "investigating", by: "another-chat", since: NOW, updatedAt: NOW, version: 3 };

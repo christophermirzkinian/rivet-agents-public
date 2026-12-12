@@ -8,7 +8,7 @@ import { askMark, movingAsk, type MovingReadings } from "../../../src/shared/sum
 import { when } from "../../../src/shared/when.js";
 import { doneAt, NEEDS_YOU, noTimeYet, slipped, slippedTwice, stageWord } from "../../../src/shared/words.js";
 import { getAsks } from "../api.js";
-import { TYPED } from "../rivet-words.js";
+import { typedLine } from "../rivet-words.js";
 import { agentName } from "../cloud-agent.js";
 import { localDay } from "../day.js";
 import { button, h } from "../dom.js";
@@ -17,7 +17,7 @@ import { onSessionReset } from "../session.js";
 import { app, crewLapsed, sameSession, subscribe } from "../state.js";
 import { showCard, showSegment } from "./feed.js";
 import { failedWords, STALE_WORDS } from "./reading.js";
-import { fixedToday, foldRow, ownRows, type PlanRow, type PlanState } from "./ops-plan.js";
+import { fixedToday, foldRow, ownRows, planReads, readList, recordsNote, retryPlanReads, type PlanRow, type PlanState } from "./ops-plan.js";
 import { dismissable, dismissItem, offersDismiss } from "./ops-status.js";
 import { openChatSheet } from "./worker-sheet.js";
 
@@ -29,8 +29,8 @@ export type AskTone = "needs" | "moved" | "asked" | "due" | "finished";
 export interface AskRow {
   id: string;
   title: string;
-  /** The title is your own words, an ask you made: it shows as you typed it. */
-  typed?: true;
+  /** The end of the title that is your own words, an ask you made (Ask.wordsTyped): it shows as you typed it. */
+  typed?: string;
   right: string | null;
   tone: AskTone | null;
   /** The stage, the PR and the chat, one line. */
@@ -182,7 +182,7 @@ function goOf(ask: Ask): AskRow["go"] {
   return ask.stage === "needs-you" ? { needs: true } : null;
 }
 
-const typedAsk = (ask: Ask): Pick<AskRow, "typed"> => (ask.wordsTyped ? { typed: true } : {});
+const typedAsk = (ask: Ask): Pick<AskRow, "typed"> => (ask.wordsTyped ? { typed: ask.wordsTyped } : {});
 
 function openRow(ask: Ask, now: number): AskRow {
   return {
@@ -295,7 +295,7 @@ function rowsNow(now: number): AskRows {
  * time as its row says it, its title and its tap. It picks from the rows as listed, so a record standing in for its
  * pick-up ask gives the record's current deadline, never the ask's first one.
  */
-export function dueSoon(now: number, withinMs: number): { time: string; title: string; typed?: true; open: (() => void) | null } | null {
+export function dueSoon(now: number, withinMs: number): { time: string; title: string; typed?: string; open: (() => void) | null } | null {
   const rows = rowsNow(now);
   const byId = new Map((asks ?? []).map((ask) => [ask.id, ask] as const));
   const soon = (at: number) => at > now && at <= now + withinMs;
@@ -312,7 +312,7 @@ export function dueSoon(now: number, withinMs: number): { time: string; title: s
       return record?.dueAt && soon(at) ? [{ at, time: `by ${when(record.dueAt, now)}`, row }] : [];
     })
     .sort((a, b) => a.at - b.at)[0];
-  return next ? { time: next.time, title: next.row.title, ...(next.row.typed ? { typed: true as const } : {}), open: go(next.row) } : null;
+  return next ? { time: next.time, title: next.row.title, ...(next.row.typed ? { typed: next.row.typed } : {}), open: go(next.row) } : null;
 }
 
 /** Calls `fn` after each read of the asks; returns its stop. */
@@ -377,7 +377,8 @@ function subEl(row: AskRow): HTMLElement | null {
 }
 
 function rowEl(row: AskRow): HTMLElement {
-  const parts = [h("span", { class: "ask-title", attrs: row.typed ? { [TYPED]: "" } : {} }, row.title), whenEl(row), subEl(row), row.progress !== null ? bar(row.progress) : null];
+  const title = typedLine(row.title, row.typed);
+  const parts = [h("span", { class: "ask-title", attrs: title.attrs }, ...title.children), whenEl(row), subEl(row), row.progress !== null ? bar(row.progress) : null];
   const open = go(row);
   // A moved time or a time asked for is a sentence: it takes its own line under the title, so the title stays whole.
   const cls = `ask-row${row.tone === "moved" || row.tone === "asked" ? " is-long" : ""}${row.counted ? " is-counted" : ""}`;
@@ -407,18 +408,23 @@ function render(): void {
   const held = rows.own.flatMap((row) => (row.tone === "needs" ? [`${row.id} needs`] : row.counted ? [`${row.id} counted`] : []));
   if (held.some((id) => !ownCounted.has(id))) ownOpen = true;
   ownCounted = new Set(held);
-  const unread = failedNote();
+  // One stale line and one Try again for Your asks' own read and the reads beside Ops it shows from: with the asks
+  // unread their note names the others too, and its Try again reads them all.
+  const plan = planReads();
+  const unread = failedNote(plan.unread);
   host.replaceChildren(
     h(
       "section",
       { class: "your-asks", attrs: { "data-section": "asks", "aria-label": "Your asks" } },
-      staleNote(),
+      (asks && failed) || plan.stale ? h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS) : null,
       // Unread, the head gives no count (a 0 would say nothing is in hand).
       h("h2", { class: "asks-head" }, unread ? "In hand" : `In hand · ${rows.open.length}`),
       ...(unread ?? []),
       rows.open.length ? h("ul", { class: "asks-rows" }, ...rows.open.map(rowEl)) : asks ? h("p", { class: "asks-empty" }, "Nothing in hand. Ask in Chat and it shows here.") : null,
       rows.still.length ? named(foldRow(`Not moving · ${rows.still.length}`, stillOpen, () => (stillOpen = !stillOpen), render), "still", rows.still) : null,
       stillOpen && rows.still.length ? h("ul", { class: "asks-rows" }, ...rows.still.map(rowEl)) : null,
+      // The agent's own and Done today are read from the Ops records: a failed read of those says so above them.
+      ...(unread ? [] : recordsNote(false)),
       rows.own.length ? named(foldRow(`${agentName()}'s own · ${rows.own.length}`, ownOpen, () => (ownOpen = !ownOpen), render), "own", rows.own) : null,
       ownOpen && rows.own.length ? h("ul", { class: "asks-rows" }, ...rows.own.map(rowEl)) : null,
       rows.finished.length ? h("h2", { class: "asks-head" }, `Done today · ${rows.finished.length}`) : null,
@@ -458,14 +464,15 @@ function retry(): void {
   render();
 }
 
-/** With no asks read and the read failed: the words and Try again in place of the list. */
-function failedNote(): HTMLElement[] | null {
+/** With no asks read and the read failed: the words and Try again in place of the list, for `others` unread too. */
+function failedNote(others: readonly string[]): HTMLElement[] | null {
   if (asks || !failed) return null;
-  return [h("p", { class: "asks-empty", attrs: { role: "status" } }, failedWords("your asks")), button("Try again", retry, "primary asks-retry", loading, "asks.retry")];
+  const again = () => {
+    retry();
+    if (others.length) retryPlanReads();
+  };
+  return [h("p", { class: "asks-empty", attrs: { role: "status" } }, failedWords(readList(["your asks", ...others]))), button("Try again", again, "primary asks-retry", loading, "asks.retry")];
 }
-
-/** Over asks read before, a failed refresh's shared stale line. */
-const staleNote = (): HTMLElement | null => (asks && failed ? h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS) : null);
 
 export function mount(el: HTMLElement): void {
   unmount();

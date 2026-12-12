@@ -18,7 +18,7 @@ import { PROJECTS, WORKSHOPS, type Workshop } from "../../../src/shared/workshop
 import * as api from "../api.js";
 import { pinBox } from "./box-pin.js";
 import { h, ICONS, svg } from "../dom.js";
-import { TYPED } from "../rivet-words.js";
+import { TYPED, typedLine } from "../rivet-words.js";
 import { rivet } from "../rivet/rivet.js";
 import { mediaName } from "./card-media.js";
 import { fetchDocument } from "./documents.js";
@@ -58,8 +58,8 @@ import { askTime, watchAsks } from "./your-asks.js";
 export interface PeekFacts {
   worker: Worker;
   title: string;
-  /** The title is his ask's words as he typed them, as its map row shows them: it shows as he typed it. */
-  titleTyped?: true;
+  /** The end of the title that is his ask's words as he typed them, as its map row shows them: it shows as he typed it. */
+  titleTyped?: string;
   project: string;
   /** The box the row sits in; its sheet's Bucket chips mark it. */
   place?: Workshop;
@@ -167,6 +167,7 @@ const openLine = (id: string) =>
 
 /** One linked ask in the Description: its writeup as written, then his words, its id, who asked, and where it came from and the row's PRs it names. */
 function askView(ask: Ask, facts: PeekFacts): HTMLElement {
+  const words = typedLine(ask.words, ask.wordsTyped);
   const link = askSourceLink(ask, askLine(ask), facts.chats);
   const prs = linkedPrs(ask, facts.worker, facts.chats ?? [], facts.merged ?? []);
   const source = link
@@ -178,7 +179,7 @@ function askView(ask: Ask, facts: PeekFacts): HTMLElement {
     "div",
     { class: "peek-ask" },
     ask.why ? h("p", { class: "peek-writeup" }, ask.why) : null,
-    h("p", {}, h("q", { class: "peek-words", attrs: ask.wordsTyped ? { [TYPED]: "" } : {} }, ask.words)),
+    h("p", {}, h("q", { class: "peek-words", attrs: words.attrs }, ...words.children)),
     h("p", { class: "peek-from" }, `${ask.id} · ${askedBy(ask)}`),
     source || prs.length ? h("p", { class: "peek-sources" }, source, ...prs.map((pr) => prChip(pr.number, pr.repo))) : null,
   );
@@ -575,8 +576,9 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
   let stripKey = "";
   const paint = () => {
     facts = read() ?? facts;
-    title.textContent = facts.title;
-    title.toggleAttribute(TYPED, facts.titleTyped === true);
+    const named = typedLine(facts.title, facts.titleTyped);
+    title.replaceChildren(...named.children.flatMap((one) => (one ? [one] : [])));
+    title.toggleAttribute(TYPED, named.attrs[TYPED] !== undefined);
     sub.textContent = [chatName(facts.worker.chat), facts.project].filter(Boolean).join(" · ");
     const chipsNow: HTMLElement[] = [];
     if (facts.stage) chipsNow.push(h("span", { class: "peek-chip peek-stage" }, dot(facts.stageKey ?? "building"), facts.stage));

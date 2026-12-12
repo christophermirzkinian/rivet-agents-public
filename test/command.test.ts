@@ -379,6 +379,24 @@ describe("chat", () => {
     expect(rankSearch(zucchini, "zucchini", Date.now())).toHaveLength(1);
   });
 
+  it("chat search marks only his words after the tags the app filled in, in the window it shows", async () => {
+    const tag = "About “Rivet login” (card, PR #12): ";
+    const long = `${"ddddddddd ".repeat(20).trimEnd()} the paprika ${"eeeeeeeee ".repeat(20).trimEnd()}`;
+    const longTag = `About “quince ${"fffffffff ".repeat(20).trimEnd()}” (card, PR #12): mine`;
+    for (const text of [`${tag}Rivet, the kumquat`, "Rivet, a whole yuzu", `${tag}${long}`, longTag]) {
+      expect((await post("/api/chat", { clientId: clientId(), text, typed: true })).status).toBe(202);
+    }
+    const search = async (q: string) =>
+      ((await (await fetch(`${server.base}/api/chat/search?q=${encodeURIComponent(q)}`, { headers: { cookie } })).json()) as { results: SearchItem[] }).results.filter((item) => item.key.startsWith("message:"));
+    expect((await search("kumquat")).map((item) => [item.title, item.titleTyped])).toEqual([[`${tag}Rivet, the kumquat`, "Rivet, the kumquat"]]);
+    expect((await search("yuzu")).map((item) => [item.title, item.titleTyped])).toEqual([["Rivet, a whole yuzu", "Rivet, a whole yuzu"]]);
+    // A window that starts after the tags is all his; one that ends inside them marks nothing.
+    const paprika = (await search("paprika"))[0]!;
+    expect(paprika.title).toMatch(/^…[d ]+ the paprika [e ]+…$/);
+    expect(paprika.titleTyped).toBe(paprika.title);
+    expect((await search("quince"))[0]).not.toHaveProperty("titleTyped");
+  });
+
   it("a reply goes out through the quiet-hours push with its own key", async () => {
     const notify = vi.spyOn(server.app.push, "notify");
     const said = await fetch(`${server.base}/api/bridge/say`, { method: "POST", headers: bearer(BOARD_TOKEN), body: JSON.stringify({ text: "done", new: true }) });

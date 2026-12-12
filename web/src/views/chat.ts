@@ -204,11 +204,11 @@ function dayOf(t: number): string {
 const SHOWN_STATES: ReadonlySet<string> = new Set(["collecting", "unconfirmed", "failed", "cancelled"]);
 
 /** What Chat knows of a line's conversation: ChatPage.labels, else its row in the list. */
-export type LabelSource = { title?: string; titleTyped?: true; ask?: string; updates?: boolean };
+export type LabelSource = { title?: string; titleTyped?: string; ask?: string; updates?: boolean };
 
-/** The end of chatLabel that is your own words: a title you gave it or your own first line, as you typed it. */
+/** The end of chatLabel that is your own words: a title you gave it or your own first line's words, as you typed them. */
 const labelTyped = (source: LabelSource | null | undefined): string | undefined =>
-  source?.titleTyped && !source.updates ? source.title?.trim() || undefined : undefined;
+  typeof source?.titleTyped === "string" && !source.updates && source.title?.trim() ? source.titleTyped.trim() || undefined : undefined;
 
 /** The grey label over a run of Rivet's lines: its ask and title, its title, "Update" for Updates; null with nothing known. */
 export function chatLabel(source: LabelSource | null | undefined): string | null {
@@ -897,9 +897,9 @@ const STOP_LINE = /^Stop [A-Za-z0-9._-]+: /;
 function hisEnd(message: Pick<ChatMessage, "text" | "typed" | "card">, source: LabelSource | null | undefined): string | null {
   const his = hisWords(message);
   if (his !== null || message.card) return his;
-  const title = labelTyped(source);
+  const end = labelTyped(source);
   const stop = STOP_LINE.exec(message.text);
-  return title && stop && message.text.slice(stop[0].length) === title ? title : null;
+  return end && stop && message.text.slice(stop[0].length) === source?.title?.trim() ? end : null;
 }
 
 /** A message the server has not stored yet (no `seq`) is the newest of its millisecond. */
@@ -1538,7 +1538,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
       const id = threadOf(message);
       const named = chatLabels.get(id) ?? summaryOf(id);
       const title = named?.title?.trim();
-      return title ? { title, typed: named?.titleTyped === true } : null;
+      return title ? { title, ...(typeof named?.titleTyped === "string" && named.titleTyped.trim() ? { typed: named.titleTyped.trim() } : {}) } : null;
     },
   );
   dueSlot.replaceWith(due.el);
@@ -1836,6 +1836,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
       quoted,
       run,
       labelOf([message]),
+      labelTyped(labelSourceOf([message])) ?? null,
       message.id === lit,
       appOnly(message),
       card ? [card.id, card.rev, isUpdate(card), shutAnswers(card)] : null,
@@ -1993,7 +1994,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     const thing = !ownsNoCard(id) && summary?.updates !== true;
     const facts = thing ? thingFacts([...messages.values()].filter((one) => threadOf(one) === id), allCards(), summary) : null;
     const title = (summary?.title ?? chatLabels.get(id)?.title)?.trim() || "Conversation";
-    const titleTyped = labelTyped(summary?.title?.trim() ? summary : chatLabels.get(id)) === title;
+    const titleTyped = labelTyped(summary?.title?.trim() ? summary : chatLabels.get(id));
     const flat = (text: string) => text.replace(/\s+/g, " ").trim();
     // His line's end that is his own words: the whole line marks the title, a part of it only that part (typedLine).
     const his = !theirs && !message.posted && !answer ? hisEnd(message, labelSourceOf([message])) : null;
@@ -2348,7 +2349,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
   }
 
   /** Stop it asks first, then tells Rivet in thing `id`'s conversation; there is no stop of a chat but his. */
-  function confirmStop(id: string, chat: string | null, title: string, titleTyped: boolean): void {
+  function confirmStop(id: string, chat: string | null, title: string, titleTyped: string | undefined): void {
     const words = stopText(chat, title);
     openSheet(
       chat ? `Ask ${agentName()} to stop ${chatName(chat)}?` : `Ask ${agentName()} to stop this?`,
@@ -2356,7 +2357,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
         // A title he gave the conversation, or his own first line, shows in the hint as he typed it.
         mount: (body) =>
           body.replaceChildren(
-            h("p", { class: "sheet-hint" }, "Sends “", ...typedEnd(words, titleTyped ? title : null), `” to ${agentName()} in this line's conversation. He stops the chat and says so.`),
+            h("p", { class: "sheet-hint" }, "Sends “", ...typedEnd(words, titleTyped), `” to ${agentName()} in this line's conversation. He stops the chat and says so.`),
           ),
         unmount: () => {},
       },

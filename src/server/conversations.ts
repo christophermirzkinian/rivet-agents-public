@@ -66,11 +66,14 @@ const UNSTEMMED = /^(upd|ask|merged|deployed)-/;
  * left once that, a date and round markers (`-2`, `-v3`, `-r11`, `-8b`, `-step1`, `-part3`) are cut, so
  * `signup-forms-v3-4861` and `signup-forms-4861` are one topic, as are `login-flow-5` and `login-flow-r12-4859`. A
  * stem under five characters, or an id the server or monitor mints (`upd-…`, `ask-…`), names no topic.
+ * A four-digit tail that reads as a month and day is the day the id was made, never a PR number: it stays in the stem,
+ * so only that id's own cards match it.
  */
 export function cardKey(id: string): { stem: string | null; pr: number | null } {
   let rest = id.toLowerCase();
   // A dated id (a daily report) is that day's alone.
   if (UNSTEMMED.test(rest) || /-\d{4}-\d{2}-\d{2}$/.test(rest)) return { stem: null, pr: null };
+  if (/-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.test(rest)) return { stem: rest, pr: null };
   const pr = /-(\d{4,6})$/.exec(rest);
   if (pr) rest = rest.slice(0, pr.index);
   for (let cut = rest.replace(/-(?:v|r|round|part|step)?\d{1,3}[a-z]?$/, ""); cut !== rest; cut = rest.replace(/-(?:v|r|round|part|step)?\d{1,3}[a-z]?$/, "")) rest = cut;
@@ -218,7 +221,7 @@ export function conversationSummary(
   return {
     id: thread.id,
     title: thread.title,
-    ...(thread.titleTyped ? { titleTyped: true as const } : {}),
+    ...(thread.titleTyped ? { titleTyped: thread.titleTyped } : {}),
     lastAt: thread.lastAt,
     lastFrom: thread.lastFrom,
     lastText: thread.lastText,

@@ -95,7 +95,9 @@ Each lens is a fresh context that did not author the change, with its own result
 one combined review. Use the `reviewer` agent, or another reviewer you trust, with no
 memory of the work. Brief it with the PR goal, the full diff, the binding constraints,
 and: *refute the change; return findings only, each with file, line and a concrete
-failure scenario; never summarise or approve.* Ask for `severity`, `file`, `line`,
+failure scenario; never summarise or approve.* A changed doc, skill or user-copy line
+the code contradicts is a finding; it is material only when it meets the material list
+below. Ask for `severity`, `file`, `line`,
 `scenario` and `material` per finding, plus `checked`. Never review in the authoring
 context; escalate instead.
 

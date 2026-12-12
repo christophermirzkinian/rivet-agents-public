@@ -2,7 +2,7 @@ import { MIN_QUERY, type SearchItem } from "../../../src/shared/search.js";
 import * as cmd from "../command-api.js";
 import { maybeWhen } from "../../../src/shared/when.js";
 import { h, svg, type Child } from "../dom.js";
-import { TYPED, typedEnd } from "../rivet-words.js";
+import { typedEnd, typedLine } from "../rivet-words.js";
 
 // Chat's own search: one bar over conversation titles and message text, from /api/chat/search.
 // A hit opens its conversation at that message. The bar is made once per mount, so a redraw of the list never takes
@@ -17,6 +17,12 @@ function detailOf(hit: SearchItem): Child[] {
   const at = maybeWhen(hit.at);
   if (!hit.detail) return [at ?? ""];
   return [...typedEnd(hit.detail, hit.detailTyped), at ? ` · ${at}` : null];
+}
+
+/** A hit's title, the end of it that is his own words as he typed them. */
+function titleOf(hit: SearchItem): HTMLElement {
+  const title = typedLine(hit.title, hit.titleTyped);
+  return h("span", { class: "chat-search-title", attrs: title.attrs }, ...title.children);
 }
 
 export interface ChatSearch {
@@ -76,7 +82,7 @@ export function chatSearch(open: (id: string, whole: boolean) => void, changed: 
               attrs: { type: "button", "data-open": hit.open.type === "message" ? hit.open.id : "", "data-use": "chat.search.hit" },
               on: { click: () => pick(hit) },
             },
-            h("span", { class: "chat-search-title", attrs: hit.titleTyped ? { [TYPED]: "" } : {} }, hit.title),
+            titleOf(hit),
             h("span", { class: "chat-search-detail" }, ...detailOf(hit)),
           ),
         ),

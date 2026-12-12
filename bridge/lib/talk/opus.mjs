@@ -136,12 +136,16 @@ export function openSession({ bin, spawn = nodeSpawn, env = withoutRivetTokens(p
     turn?.end(true);
   });
   child.stdin?.on("error", () => {});
-  const lines = readline.createInterface({ input: /** @type {import("node:stream").Readable} */ (child.stdout) });
-  lines.on("line", (raw) => {
-    const read = readStreamLine(raw);
-    if (typeof read === "string") turn?.push(read);
-    else if (read) turn?.end(read.end.error);
-  });
+  // A spawn refused for too many open files (EMFILE/ENFILE) has no stdout: its error above closes the session, as
+  // talk/fable.mjs does.
+  if (child.stdout) {
+    const lines = readline.createInterface({ input: child.stdout });
+    lines.on("line", (raw) => {
+      const read = readStreamLine(raw);
+      if (typeof read === "string") turn?.push(read);
+      else if (read) turn?.end(read.end.error);
+    });
+  }
 
   /**
    * The answer to `text`, piece by piece, as the model writes it.

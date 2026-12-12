@@ -6,7 +6,7 @@ import { agentName, needsPlan, paintAiTag, planNames } from "../cloud-agent.js";
 import { h, ICONS, keepFocus, svg } from "../dom.js";
 import { opsData, watchOps } from "../ops-data.js";
 import { rivet, setMood, type Mood } from "../rivet/rivet.js";
-import { TYPED, TYPED_LABEL } from "../rivet-words.js";
+import { shownText, TYPED_LABEL, typedEnd, typedLine } from "../rivet-words.js";
 import { app, boardRead, changed, go, navigated, setOpsPage, subscribe } from "../state.js";
 import * as chat from "./chat.js";
 import { askingCards, openCards, openDecide } from "./decide-sheet.js";
@@ -131,8 +131,8 @@ export interface Said {
   /** The part never cut: the time of a job due. */
   lead: string | null;
   text: string;
-  /** The text is your own words (an ask you made): it shows as you typed it. */
-  typed?: true;
+  /** The end of the text that is your own words (an ask you made): it shows as you typed it. */
+  typed?: string;
   label: string;
   open: (() => void) | null;
 }
@@ -167,7 +167,8 @@ function said(now: number): Said | null {
   const job = asks.dueSoon(now, HOUR_MS);
   if (job) {
     const time = job.time.charAt(0).toUpperCase() + job.time.slice(1);
-    return { key: "due", tone: "due", lead: time, text: job.title, ...(job.typed ? { typed: true as const } : {}), label: `${time}: ${job.title}`, open: job.open };
+    const title = job.typed ? shownText(h("span", {}, ...typedEnd(job.title, job.typed))) : job.title;
+    return { key: "due", tone: "due", lead: time, text: job.title, ...(job.typed ? { typed: job.typed } : {}), label: `${time}: ${title}`, open: job.open };
   }
   // Machines only: a phone with notifications off is a Machines row too, but no machine, and Settings mends it. A
   // fault you parked stays calm here as on Plan (ops-status.ts parked).
@@ -204,10 +205,11 @@ function paintLine(el: HTMLElement): void {
 }
 
 function pill(now: Said): HTMLElement {
+  const text = typedLine(now.text, now.typed);
   const parts = [
     h("span", { class: "home-line-dot", attrs: { "aria-hidden": "true" } }),
     now.lead ? h("span", { class: "home-line-lead" }, now.lead, " ·") : null,
-    h("span", { class: "home-line-text", attrs: now.typed ? { [TYPED]: "" } : {} }, now.text),
+    h("span", { class: "home-line-text", attrs: text.attrs }, ...text.children),
     now.open ? h("span", { class: "home-line-more", attrs: { "aria-hidden": "true" } }, "›") : null,
   ];
   const cls = `home-line-say t-${now.tone}`;

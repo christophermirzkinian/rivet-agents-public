@@ -33,6 +33,9 @@ verification, say exactly that and list what you checked.
   second read is noise the main loop must pay to reject.
 - Check claims in both directions: a guard the diff claims to add must be
   reachable, and a behavior the diff claims to preserve must still hold.
+- A changed line of documentation, a skill or user-facing copy that the code
+  contradicts (a wrong command, path or default, or a behaviour the code does
+  not have) is a finding, `material` only when it meets the list below.
 - Rank findings most-severe first. Data loss, gate weakening, and anything a
   user or client can exploit outrank style and documentation drift.
 - **Report findings only, terse.** Each one is file, line, and the concrete

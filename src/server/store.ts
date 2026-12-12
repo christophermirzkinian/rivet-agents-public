@@ -17,7 +17,7 @@ import { isWorkshop, type Workshop } from "../shared/workshops.js";
 import { toTalk, toTalkLine } from "./talk.js";
 import { mayActByCode } from "./answer-acts.js";
 import { stemOf, WAIT_PREFIX, yesKey } from "./asks/waits.js";
-import { hisOwnWords } from "../shared/names.js";
+import { hisShownWords, hisWords } from "../shared/names.js";
 
 // Loaded through createRequire rather than a static import: Vite 5's builtin
 // list predates `node:sqlite`, so under vitest a static import is resolved as a
@@ -814,20 +814,21 @@ export class Store {
   }
 
   /**
-   * Which of `asks` are worded as he typed them (Ask.wordsTyped): made from a chat line of his (`message:<id>`) that is
-   * his own words (hisOwnWords, by its stored typed mark and card), with the ask's words still that line's, or its cut.
-   * Who an ask names proves nothing: agents, Talk and a backlog file asks as his, and a change may reword one.
+   * The end of each of `asks`' words that is his as he typed it (Ask.wordsTyped), by id: made from a chat line of his
+   * (`message:<id>`) that is his own words (hisWords, by its stored typed mark and card), with the ask's words still that
+   * line's, or its cut, and some of his left after the tags the app filled in (hisShownWords). Who an ask names proves
+   * nothing: agents, Talk and a backlog file asks as his, and a change may reword one.
    */
-  typedAskIds(asks: readonly Pick<Ask, "id" | "words" | "source">[]): Set<string> {
+  typedAskWords(asks: readonly Pick<Ask, "id" | "words" | "source">[]): Map<string, string> {
     const from = new Map<string, Pick<Ask, "id" | "words">[]>();
     for (const ask of asks) {
       if (!ask.source?.startsWith("message:")) continue;
       const id = ask.source.slice("message:".length);
       from.set(id, [...(from.get(id) ?? []), ask]);
     }
-    if (!from.size) return new Set();
+    if (!from.size) return new Map();
     const tables = this.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('audit', 'chat_messages')").get() as Row;
-    if (Number(tables.n) !== 2) return new Set();
+    if (Number(tables.n) !== 2) return new Map();
     const rows = this.db
       .prepare(
         `SELECT m.id, m.text, json_extract(m.media, '$.card') AS card, json_extract(a.request, '$.typed') AS typed FROM chat_messages m
@@ -836,13 +837,18 @@ export class Store {
       )
       .all(JSON.stringify([...from.keys()])) as Row[];
     const flat = (text: string) => text.replace(/\s+/g, " ").trim();
-    const typed = new Set<string>();
+    const typed = new Map<string, string>();
     for (const row of rows) {
       const text = String(row.text);
-      if (!hisOwnWords({ text, ...(Number(row.typed) === 1 ? { typed: true as const } : {}), ...(row.card ? { card: row.card } : {}) })) continue;
+      const his = hisWords({ text, ...(Number(row.typed) === 1 ? { typed: true as const } : {}), ...(row.card ? { card: row.card } : {}) });
+      if (his === null) continue;
       // POST /api/asks cuts a line longer than MAX_ASK_WORDS to this.
       const cut = text.length > MAX_ASK_WORDS ? `${text.slice(0, MAX_ASK_WORDS - 1)}…` : null;
-      for (const ask of from.get(String(row.id)) ?? []) if (flat(text) === flat(ask.words) || ask.words === cut) typed.add(ask.id);
+      for (const ask of from.get(String(row.id)) ?? []) {
+        if (flat(text) !== flat(ask.words) && ask.words !== cut) continue;
+        const end = hisShownWords(ask.words, text, his);
+        if (end) typed.set(ask.id, end);
+      }
     }
     return typed;
   }

@@ -523,10 +523,14 @@ describe("the band's one line", () => {
 
   it("shows a job's title and label as you typed them only while the server says they are your typed words", async () => {
     mount();
-    await serveAsks([{ ...job("soon", 30), wordsTyped: true }]);
+    await serveAsks([{ ...job("soon", 30), wordsTyped: "Job soon" }]);
     expect([say()!.hasAttribute("data-typed-label"), say()!.querySelector(".home-line-text")!.hasAttribute("data-typed")]).toEqual([true, true]);
     await serveAsks([job("soon", 30)]);
     expect([say()!.hasAttribute("data-typed-label"), say()!.querySelector(".home-line-text")!.hasAttribute("data-typed")]).toEqual([false, false]);
+    await serveAsks([{ ...job("soon", 30), words: "About “Rivet bar” (card): Rivet ship", wordsTyped: "Rivet ship" }]);
+    const text = say()!.querySelector(".home-line-text")!;
+    expect([say()!.hasAttribute("data-typed-label"), text.hasAttribute("data-typed"), text.querySelector("[data-typed]")?.textContent]).toEqual([true, false, "Rivet ship"]);
+    expect(say()!.getAttribute("aria-label")).toMatch(/: About “Rivet bar” \(card\): Rivet ship$/);
   });
   const runnerDown = () => {
     opsData.ops = {

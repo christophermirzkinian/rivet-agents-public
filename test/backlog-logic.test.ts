@@ -153,9 +153,15 @@ describe("backlogOf", () => {
 
   it("marks an ask row typed only while it shows his typed words, not a short line", () => {
     // The backlog serves every ask a short title: until Haiku names it, the fallback of its words.
-    const asks = [ask("a-1", { wordsTyped: true, short: "Ask a-1" }), ask("a-2", { wordsTyped: true, short: "Cards count" }), ask("a-3", { short: "Ask a-3" })];
+    const asks = [ask("a-1", { wordsTyped: "Ask a-1", short: "Ask a-1" }), ask("a-2", { wordsTyped: "Ask a-2", short: "Cards count" }), ask("a-3", { short: "Ask a-3" })];
     const rows = backlogOf(MS, data([], asks), [], NOW).sections.find((one) => one.id === "asks")!.rows;
-    expect(rows.map((row) => [row.key, row.typed === true]).sort()).toEqual([["ask-a-1", true], ["ask-a-2", false], ["ask-a-3", false]]);
+    expect(rows.map((row) => [row.key, row.typed ?? null]).sort()).toEqual([["ask-a-1", "Ask a-1"], ["ask-a-2", null], ["ask-a-3", null]]);
+  });
+
+  it("marks only his words after a tag the app filled in on an ask row, as far as its cut shows them", () => {
+    const words = "About PR #12: someone should fix it";
+    const rows = backlogOf(MS, data([], [ask("a-1", { words, wordsTyped: "someone should fix it" })]), [], NOW).sections.find((one) => one.id === "asks")!.rows;
+    expect(rows.map((row) => [row.title, row.typed])).toEqual([["About PR #12: someone should…", "someone should…"]]);
   });
 });
 

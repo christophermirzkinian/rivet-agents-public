@@ -33,7 +33,7 @@ import {
   THREAD_STATUSES,
 } from "../bridge/lib/threads.mjs";
 import { isChatName, isId } from "../bridge/lib/validate.mjs";
-import { defaultRepo, repoAllowlist } from "../src/shared/repos.ts";
+import { defaultRepo, NO_REPO, repoAllowlist } from "../src/shared/repos.ts";
 
 const UPDATE = "update";
 /** Who an ask is from: the server's asks schema (src/shared/asks.ts ASK_WHO). */
@@ -81,17 +81,23 @@ export const USAGE = `Rivet's board, asks, replies and chats from the command li
                                              record one of your asks; prints its id (default a-<next number>). --from
                                              makes it from your message (the server takes your words from it when none are given)
   rivet ask set <id> [--stage s] [--due <when>] [--why "<one line>"] [--progress 0-1] [--note t] [--chat c] [--pr N]...
-                 [--card <id>] [--force] [--done "<short item>"]... [--media <png|jpg|mp4> [--poster <png|jpg>]]
+                 [--repo owner/name] [--card <id>] [--force] [--done "<short item>"]... [--media <png|jpg|mp4> [--poster <png|jpg>]]
                                              change an ask; prints its stage and due time. --due is minutes ("90"), a
                                              clock time (3pm, 15:30, tonight) in RIVET_TIME_ZONE or the system zone, or ISO,
                                              at most 7 days out; a time later than the promised one by over 10 minutes is a
-                                             move and needs --why; needs-you raises no card: put what you must answer on its own card
+                                             move and needs --why; needs-you raises no card: put what you must answer on its own card.
+                                             --repo is the repo the ask's PRs and issue are in (the main one when it names
+                                             none), so a chat outside the main repo names its own. On set, status and close a
+                                             --repo other than the one an ask with PRs or an issue names, any --repo for one
+                                             that names none, or one for an ask that cannot be read, needs --force
   rivet ask status <id> <stage> [--note text] [--chat c] [--pr N]... [--repo owner/name] [--card <id>] [--force]
                                              a --chat that is a live chat's name with a short tail added is refused here,
                                              on status set and on card add and edit, naming the chat it may be; --force
                                              writes it as given
-  rivet ask close <id> shipped|done|parked [--issue N] [--note text] [--done "<short item>"]... [--media <png|jpg|mp4>]
+  rivet ask close <id> shipped|done|parked [--issue N] [--repo owner/name] [--force] [--note text] [--done "<short item>"]...
+                 [--media <png|jpg|mp4>]
                                              parked needs --issue; a close records the ask, and done posts one Done card.
+                                             --repo is the repo of the ask's issue and PRs, as on ask set.
                                              The Done card (from close done, set --stage done or status <id> done) says
                                              what you asked, then what is done: up to 3 --done items, each one short
                                              line in plain English with no PR numbers, and --media, one still (png or
@@ -149,8 +155,14 @@ Card flags: --kind (default decision; a card is for what you must confirm or cho
   image: --still; ask "a-N": --ask-id).
   A card add or edit whose text the redactor would change (a key, a token, a password, an escape code, a line it
                    would hide whole) is refused before anything is sent: the refusal names only the field, the line and the rule
-  rivet status set <kind> <key> --state <s> [--note t] [--eta t] [--why t] [--cause t --prevent t] [--chat c] [--pr N] [--issue N] [--by c] [--force]
+  rivet status set <kind> <key> --state <s> [--note t] [--eta t] [--why t] [--cause t --prevent t] [--chat c] [--repo owner/name] [--pr N] [--issue N]
+                 [--by c] [--force]
                                              what is being done about a failed Ops item; the app shows it as the item's pill.
+                                             --repo is the chat's repo, which its --pr and --issue are in: without it, under
+                                             a key naming no repo (app, runner, volume, schedule), they are read as the main
+                                             repo's. A --chat other than the stored one with no --repo drops the stored repo.
+                                             A --repo, or such a --chat, that would read a stored PR or issue as another
+                                             repo's, or a --repo for an item that cannot be read, needs --force.
                                              investigating and in-progress need --eta (minutes, a local time like 3pm or
                                              3:30pm, tonight, or ISO; at most 24h out unless --by is the monitor) and --why.
                                              An item that ran late is set fixed only with --cause (what held it up) and
@@ -163,8 +175,10 @@ Card flags: --kind (default decision; a card is for what you must confirm or cho
                                              open the item's fix chat (Ops' Fix it, Coming's Start it as kind coming) with a
                                              brief, and set its status to investigating naming that chat. Refused (rc 1, one
                                              line naming the owner, nothing written) when its status is under way naming a
-                                             chat that is open, or naming no chat by someone other than --by, or for a PR
-                                             when a live chat has its branch checked out (unread: a warning, and it opens).
+                                             chat that is open, or naming no chat by someone other than --by, or set by
+                                             the monitor with its done-by ahead and a --by given not the monitor's, or
+                                             for a PR when a live chat has its branch checked out (unread: a warning,
+                                             and it opens).
                                              A PR's chat opens only when the owner wrote it and every push and commit on
                                              it is his, as GitHub says now (anything unread is not), or on his own Fix it
                                              tap in the app (the server's record of it): its chat would run that code.
@@ -282,16 +296,16 @@ const MAX_FIX_TITLE = 300;
 const FIX_ETA = "60";
 const FIX_WHY = "Rivet is looking into it";
 const PR_HOLDS_MS = 60_000;
-const STATUS_FLAGS = { "--state": "state", "--note": "note", "--eta": "eta", "--why": "why", "--cause": "cause", "--prevent": "prevent", "--chat": "chat", "--pr": "pr", "--issue": "issue", "--by": "by" };
+const STATUS_FLAGS = { "--state": "state", "--note": "note", "--eta": "eta", "--why": "why", "--cause": "cause", "--prevent": "prevent", "--chat": "chat", "--repo": "repo", "--pr": "pr", "--issue": "issue", "--by": "by" };
 const CLAIM_FLAGS = { "--chat": "chat", "--pr": "pr", "--note": "note", "--ttl": "ttlMinutes" };
 const CLAIM_ID_RE = /^c-[1-9]\d{0,14}$/;
 const COST_FLAGS = { "--name": "name", "--aud": "aud", "--kind": "kind", "--note": "note", "--group": "group", "--checked": "checkedAt" };
 const COST_SERVICE_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const ASK_FLAGS = {
   open: { "--who": "who", "--from": "from", "--stage": "stage", "--due": "due", "--why": "why", "--reply": "replyId", "--card": "cardId", "--chat": "chat", "--repo": "repo", "--id": "id" },
-  set: { "--stage": "stage", "--due": "due", "--why": "why", "--progress": "progress", "--note": "note", "--chat": "chat", "--card": "cardId" },
+  set: { "--stage": "stage", "--due": "due", "--why": "why", "--progress": "progress", "--note": "note", "--chat": "chat", "--card": "cardId", "--repo": "repo" },
   status: { "--note": "note", "--chat": "chat", "--card": "cardId", "--repo": "repo" },
-  close: { "--issue": "issue", "--note": "note" },
+  close: { "--issue": "issue", "--note": "note", "--repo": "repo" },
   list: { "--status": "stage", "--stage": "stage" },
 };
 const COMMAND_NAMES = ["board", "card", "media", "ask", "status", "fix", "claim", "cost", "hold", "unhold", "thread", "conversation", "replies", "handled", "verify", "chat"];
@@ -483,7 +497,7 @@ export function parseArgs(argv) {
       if (!last) throw new UsageError("--primary modifies the --link before it");
       last.primary = true;
     } else if (o.cmd === "card" && o.sub === "add" && a === "--replace") o.replace = true;
-    else if (a === "--force" && ((o.cmd === "card" && (o.sub === "add" || o.sub === "edit")) || (o.cmd === "ask" && (o.sub === "open" || o.sub === "set" || o.sub === "status")) || (o.cmd === "status" && o.sub === "set"))) o.force = true;
+    else if (a === "--force" && ((o.cmd === "card" && (o.sub === "add" || o.sub === "edit")) || (o.cmd === "ask" && (o.sub === "open" || o.sub === "set" || o.sub === "status" || o.sub === "close")) || (o.cmd === "status" && o.sub === "set"))) o.force = true;
     else if (o.cmd === "card" && o.sub === "note" && a === "--text") o.fields.text = take();
     else if (o.cmd === "card" && o.sub === "edit" && a === "--unset") {
       const field = take();
@@ -569,7 +583,8 @@ function checkStatus(o, count) {
     if (line && (!line.trim() || line.length > max || /[\x00-\x1f\x7f]/.test(line))) throw new UsageError(`${flag} is one line of 1 to ${max} characters`);
   }
   if (f.chat && !isChatName(f.chat)) throw new UsageError("--chat must be a chat name");
-  const by = /** @type {string | undefined} */ (f.by);
+  if (f.repo && !REPO_RE.test(/** @type {string} */ (f.repo))) throw new UsageError("--repo is owner/name");
+  const by =/** @type {string | undefined} */ (f.by);
   if (by !== undefined && (!by.trim() || by.length > 100 || /[\x00-\x1f\x7f]/.test(by))) throw new UsageError("--by is one line of 1 to 100 characters");
 }
 
@@ -954,9 +969,30 @@ async function status(o, d) {
     done(o, d, `${kind} ${key} cleared`, { kind, key, cleared: true });
     return 0;
   }
-  if (typeof o.fields.chat === "string" && o.fields.chat && !o.force && (await chatNearMiss(c, d, o.fields.chat, undefined, false))) return 2;
+  const repo = /** @type {string | undefined} */ (o.fields.repo);
+  const chat = /** @type {string | undefined} */ (o.fields.chat);
+  // As ask set's --repo: a record's PR and issue are read as its repo's, the main one's when it names none, so a --repo
+  // that changes it is refused unless --force while they stay, and is written only to the version the check read. A
+  // --chat other than the stored one with no --repo changes it too: the server then drops the stored repo.
+  /** @type {string | undefined} */
+  let pin;
+  if ((repo !== undefined || chat !== undefined) && !o.force) {
+    const main = mainRepo(d) ?? "the main repo";
+    const flag = repo !== undefined ? `--repo ${repo || '""'}` : `--chat ${chat || '""'} with no --repo`;
+    // An unread record stops a --repo; a --chat alone is written as before, as callers without a status read rely on.
+    const stored = await storedStatus(c, kind, key);
+    if (stored === undefined && repo !== undefined) throw new UsageError(`${kind} ${key} could not be read, so whether ${flag} moves its PR or issue is not known: pass --force to write it as given (it also skips the --chat check); nothing was written`);
+    const had = typeof stored?.repo === "string" && stored.repo ? stored.repo : main;
+    // The server's own rule (routes/ops-status.ts applied): a named chat other than the stored one, with no repo, drops it.
+    const next = repo !== undefined ? repo || main : (chat === "" ? null : chat) !== stored?.chat ? main : had;
+    const held = [...(stored?.pr && o.fields.pr === undefined ? [`PR #${stored.pr}`] : []), ...(stored?.issue && o.fields.issue === undefined ? [`issue #${stored.issue}`] : [])];
+    if (had !== next && held.length)
+      throw new UsageError(`${kind} ${key} is in ${had} with ${held.join(", ")}, which ${flag} would all read as ${next}'s: ${repo === undefined ? `pass --repo ${had} to keep them there, or ` : ""}pass --force to move the record (it also skips the --chat check); nothing was written`);
+    if (had !== next && stored && Number.isSafeInteger(stored.version)) pin = String(stored.version);
+  }
+  if (chat && !o.force && (await chatNearMiss(c, d, chat, repo === "" ? (mainRepo(d) ?? undefined) : repo, true))) return 2;
   const body = Object.fromEntries(Object.entries(o.fields).map(([field, value]) => [field, value === "" && field !== "state" && field !== "by" ? null : value]));
-  const doc = await c.write("PUT", pathname, body, o.ifMatch);
+  const doc = await c.write("PUT", pathname, body, o.ifMatch ?? pin);
   done(o, d, `${kind} ${key} ${doc.state}, version ${doc.version}`, doc);
   return 0;
 }
@@ -1501,6 +1537,8 @@ async function sayConversation(c, d, id, body) {
   const doc = res?.ok ? await res.json().catch(() => null) : null;
   if (!doc) return d.stderr(`rivet: could not read card ${id}'s conversation\n`);
   if (doc.conversation) return d.stderr(`rivet: card ${id} is in conversation "${sanitizeLine(String(doc.conversation.title ?? doc.conversation.id), MAX_THREAD_TITLE)}" (${doc.conversation.id}, by ${doc.conversation.via})\n`);
+  // A --reply-to the server reads as naming nothing: a short id, most likely.
+  if (doc.slip === true && typeof body.replyTo === "string") return d.stderr(`rivet: card ${id} joins no conversation: --reply-to ${sanitizeLine(body.replyTo, 80)} names no message or filed card (a short id?). Write it again with the full id.\n`);
   if (body.kind === UPDATE) return;
   d.stderr(`rivet: card ${id} joins no conversation yet: your answer starts a new one. Pass --reply-to <your ask's message id> when it answers an ask.\n`);
 }
@@ -1841,10 +1879,33 @@ function askLine(a, now, zone) {
 async function ask(o, d) {
   const c = await connect(d);
   const f = o.fields;
-  // An open names its repo, the main one unless --repo; a status or set keeps the ask's own repo unless --repo (a set has
-  // none), so it checks that one, and every repo's chats when the ask cannot be read.
+  // An open names its repo, the main one unless --repo; a status or set keeps the ask's own repo unless --repo, so it
+  // checks that one, and every repo's chats when the ask cannot be read.
   const repo = /** @type {string | undefined} */ (f.repo);
-  if (typeof f.chat === "string" && f.chat && !o.force && (o.sub === "open" || o.sub === "set" || o.sub === "status") && (await chatNearMiss(c, d, f.chat, o.sub === "open" ? (repo ?? defaultRepo(d.env) ?? undefined) : (repo ?? (await askRepo(c, d, o.args[0]))), o.sub !== "set"))) return 2;
+  const checked = typeof f.chat === "string" && f.chat && !o.force && (o.sub === "open" || o.sub === "set" || o.sub === "status");
+  const changes = o.sub === "set" || o.sub === "status" || o.sub === "close";
+  const stored = changes && (repo !== undefined ? !o.force : checked) ? await storedAsk(c, o.args[0]) : undefined;
+  // An ask has one repo for all its PRs and its issue: a --repo naming another would read them all as that repo's, so it
+  // is refused unless --force, and so is a --repo for an ask that cannot be read. An ask with PRs or an issue and no repo
+  // has them read as its live chat's repo, else the main one's, so any --repo may move them.
+  /** @type {string | undefined} */
+  let pin;
+  if (repo !== undefined && !o.force && changes) {
+    const skips = o.sub === "close" ? "" : " (it also skips the --chat check)";
+    if (!stored) throw new UsageError(`ask ${o.args[0]} could not be read (or does not exist), so whether --repo ${repo} moves its PRs or issue is not known: pass --force to write it as given${skips}; nothing was written`);
+    const had = typeof stored.repo === "string" && stored.repo ? stored.repo : undefined;
+    const held = [...(Array.isArray(stored.prs) ? stored.prs.map((pr) => `PR #${pr}`) : []), ...(stored.issue ? [`issue #${stored.issue}`] : [])];
+    if (had !== repo && held.length)
+      throw new UsageError(
+        had
+          ? `ask ${o.args[0]} is in ${had} with ${held.join(", ")}, which --repo ${repo} would all read as that repo's: pass --force to move the ask${skips}; nothing was written`
+          : `ask ${o.args[0]} has ${held.join(", ")} and no repo, so they are read as its chat's repo while the chat is on the Town and as ${mainRepo(d) ?? "the main repo"}'s after: pass --force to name ${repo} as theirs${skips}; nothing was written`,
+      );
+    // A --repo that changes the repo of an ask with nothing in it yet is written only to the version the check read, so a
+    // PR or issue another writer gave it since is refused (409), not moved; one naming its own repo moves nothing.
+    if (had !== repo && Number.isSafeInteger(stored.version)) pin = String(stored.version);
+  }
+  if (checked && (await chatNearMiss(c, d, /** @type {string} */ (f.chat), repo ?? (o.sub === "open" ? (mainRepo(d) ?? undefined) : askRepo(d, stored)), o.sub === "open" || stored !== undefined))) return 2;
   if (o.sub === "open") {
     const rest = {
       ...(o.args[0] !== undefined ? { words: o.args[0] } : {}),
@@ -1894,7 +1955,7 @@ async function ask(o, d) {
         d.stderr(`rivet: the picture did not go up (${error instanceof Error ? error.message : "error"}); closing the ask without it\n`);
       }
     }
-    const doc = await c.write("PATCH", `/api/asks/${encodeURIComponent(id)}`, body, o.ifMatch);
+    const doc = await c.write("PATCH", `/api/asks/${encodeURIComponent(id)}`, body, o.ifMatch ?? pin);
     done(o, d, `${id} ${askLine(doc, d.now(), timeZone(d.env))}, version ${doc.version}`, doc);
     return 0;
   }
@@ -1906,21 +1967,55 @@ async function ask(o, d) {
 }
 
 /**
- * The repo an ask is in (the main one when it names none), or undefined when it cannot be read, so the check takes
- * every repo's chats.
- * @param {{ request: (method: string, pathname: string) => Promise<Response> }} c @param {Deps} d @param {unknown} id
- * @returns {Promise<string | undefined>}
+ * An ask as the server holds it, or undefined when it cannot be read.
+ * @param {{ request: (method: string, pathname: string) => Promise<Response> }} c @param {unknown} id
+ * @returns {Promise<{ repo?: unknown, chat?: unknown, prs?: unknown[], issue?: unknown, version?: unknown } | undefined>}
  */
-async function askRepo(c, d, id) {
+async function storedAsk(c, id) {
   if (typeof id !== "string" || !id) return undefined;
   try {
     const res = await c.request("GET", `/api/asks/${encodeURIComponent(id)}`);
     if (!res.ok) return undefined;
     const doc = await res.json().catch(() => null);
-    return typeof doc?.repo === "string" && doc.repo ? doc.repo : doc && typeof doc === "object" ? (defaultRepo(d.env) ?? undefined) : undefined;
+    return doc && typeof doc === "object" ? doc : undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * An Ops status as the server holds it, null when there is none, or undefined when the statuses cannot be read.
+ * @param {{ request: (method: string, pathname: string) => Promise<Response> }} c @param {unknown} kind @param {unknown} key
+ * @returns {Promise<{ repo?: unknown, chat?: unknown, pr?: unknown, issue?: unknown, version?: unknown } | null | undefined>}
+ */
+async function storedStatus(c, kind, key) {
+  try {
+    const res = await c.request("GET", "/api/ops/status");
+    if (!res.ok) return undefined;
+    const doc = await res.json().catch(() => null);
+    if (!Array.isArray(doc?.statuses)) return undefined;
+    return doc.statuses.find((/** @type {any} */ s) => s?.kind === kind && s?.key === key) ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The main repo: the first of RIVET_REPOS, else the one a server in this process was started with, else null.
+ * @param {Deps} d @returns {string | null}
+ */
+function mainRepo(d) {
+  return defaultRepo(d.env) ?? (NO_REPO || null);
+}
+
+/**
+ * The repo an ask is in (the main one when it names none), or undefined when it could not be read, so the check takes
+ * every repo's chats.
+ * @param {Deps} d @param {{ repo?: unknown } | undefined} stored storedAsk's answer
+ * @returns {string | undefined}
+ */
+function askRepo(d, stored) {
+  return typeof stored?.repo === "string" && stored.repo ? stored.repo : stored ? (mainRepo(d) ?? undefined) : undefined;
 }
 
 /**
@@ -1948,7 +2043,7 @@ async function chatNearMiss(c, d, given, repo, takesRepo) {
   const near = live.find((w) => given.startsWith(`${w.chat}-`) && /^(?!\d+$)[a-z0-9]{1,4}$/i.test(given.slice(w.chat.length + 1)));
   if (near) {
     const where = repo ?? near.repo;
-    const other = where !== defaultRepo(d.env);
+    const other = where !== mainRepo(d);
     d.stderr(
       `rivet: no chat is named ${given} on the Town; did you mean ${near.chat}${other ? ` in ${where}` : ""}? pass --chat ${near.chat}${other && takesRepo ? ` --repo ${where}` : ""}, or --force to write ${given} as it is\n`,
     );
@@ -2398,6 +2493,13 @@ async function fix(o, d) {
     // Any other record whose chat is not running (closed, or put back by a failed fix) gets a new chat.
     const opening = current.note === FIX_OPENING_NOTE && d.now().getTime() - Date.parse(current.updatedAt) < FIX_OPENING_MS;
     if (opening || running(current.chat)) return refuse(`${current.state}${current.by ? ` by ${current.by}` : ""}, chat ${current.chat} is open`, { chat: current.chat });
+    // The monitor's own record, its done-by still ahead, whose chat has closed: an automated fix, one that names its
+    // --by (the pick-up's --by rivet), leaves it as the monitor set it. A bare fix or --by the monitor re-dispatches
+    // it. Its done-by passed, the record is late and goes to whoever fixes it, as before. No RIVET_MONITOR_CHAT, no monitor.
+    const monitor = d.env.RIVET_MONITOR_CHAT?.trim();
+    if (monitor && o.fields.by !== undefined && current.by === monitor && by !== monitor && Date.parse(current.dueAt ?? "") > d.now().getTime()) {
+      return refuse(`${current.state} by ${current.by} until ${current.dueAt}, its chat ${current.chat} closed (--by ${monitor} re-dispatches it)`, { chat: current.chat });
+    }
   }
   // Work under way with no chat named, set by someone other than this fix: a record naming its owner and no chat must
   // not get a second chat. A pick-up's own record is by the --by its fix runs with.

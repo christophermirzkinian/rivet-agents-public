@@ -85,6 +85,10 @@ export const app = {
   chatsLine: null as string | null,
   /** When chatsLine's report goes stale (ms, this clock: read time plus the server's leftMs); null for "Can't tell" or a line set with no read. */
   chatsLineUntil: null as number | null,
+  /** The latest read of each of these failed: what shows is the last read, or with none, that it couldn't load. */
+  summaryFailed: false,
+  chatsFailed: false,
+  workersFailed: false,
   /** When this device last loaded the crew: the app shows them offline once that is SNAPSHOT_STALE_MS old. */
   workersAt: null as number | null,
   /** Card id → the thread it belongs to and its round there; a card in no thread is absent. */
@@ -347,6 +351,9 @@ export function resetSession(): void {
   app.summary = null;
   app.chatsLine = null;
   app.chatsLineUntil = null;
+  app.summaryFailed = false;
+  app.chatsFailed = false;
+  app.workersFailed = false;
   app.workers = null;
   app.workersAt = null;
   app.cardThreads.clear();
@@ -446,7 +453,7 @@ let shownSignature = "";
 
 // A worker's output clock ticks on every bridge snapshot while its terminal runs; the Feed shows its state, not that clock.
 function feedSignature(): string {
-  return JSON.stringify([app.board, [...app.replies.values()], [...app.cardThreads.values()], app.status?.bridge.connected ?? null, app.chatUnread, app.summary, app.workers?.workers.map(({ lastOutputAt: _output, ...shown }) => shown) ?? null, app.workers?.pushQueue ?? null, app.workers?.reviews ?? null]);
+  return JSON.stringify([app.board, [...app.replies.values()], [...app.cardThreads.values()], app.status?.bridge.connected ?? null, app.chatUnread, app.summary, app.workers?.workers.map(({ lastOutputAt: _output, ...shown }) => shown) ?? null, app.workers?.pushQueue ?? null, app.workers?.reviews ?? null, app.summaryFailed, app.chatsFailed, app.workersFailed]);
 }
 
 /** No answer at all, a timeout or a server error: the Feed says it cannot reach the server. */
@@ -557,12 +564,19 @@ export async function refresh(): Promise<boolean> {
       sendDeviceMinimised();
     }
     // A crew back after a lapse is new to the Feed even when its chats are unchanged: In progress counts them again.
-    const crewBack = workers ? crewLoaded(workers) : false;
+    const crewRead = Array.isArray(workers?.workers);
+    const crewBack = workers && crewRead ? crewLoaded(workers) : false;
     if (links) app.cardThreads = new Map(links.cards.map((link) => [link.card, link]));
     if (typeof conversations?.unread === "number") app.chatUnread = conversations.unread;
     app.chatUnreadStale = typeof conversations?.unread !== "number";
-    if (summary) app.summary = summary;
-    if (typeof chats?.line.line === "string") {
+    // An answer without the shape it should have is a failed read, never a good one.
+    const summaryRead = !!summary?.asks && typeof summary.asks === "object";
+    const chatsRead = typeof chats?.line?.line === "string";
+    if (summaryRead) app.summary = summary;
+    app.summaryFailed = !summaryRead;
+    app.workersFailed = !crewRead;
+    app.chatsFailed = !chatsRead;
+    if (chats && chatsRead) {
       // A count with no time left on it is one the server no longer keeps.
       const leftMs = typeof chats.line.leftMs === "number" && chats.line.leftMs > 0 ? chats.line.leftMs : null;
       app.chatsLine = leftMs === null ? chatsLine(null, 0) : chats.line.line;
