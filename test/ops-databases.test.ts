@@ -13,7 +13,7 @@ import { databaseProblem, databaseTrouble, DATABASE_TROUBLE_MS, redDatabases, ty
 import type { OpsStatus } from "../src/shared/ops-status.js";
 
 // A database app ran 21 days with one of its three machines stopped and Ops never went red: no rule read a stopped
-// machine. The list of database apps has its own tests (ops-databases-private.test.ts).
+// machine.
 
 const DB = "orders-db";
 const T0 = Date.parse("2026-11-27T00:00:00.000Z");

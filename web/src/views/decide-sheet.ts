@@ -5,20 +5,21 @@ import { asksOfChat } from "../../../src/shared/ask-stages.js";
 import type { Ask } from "../../../src/shared/asks.js";
 import type { ServedNeed } from "../../../src/shared/board.js";
 import { NO_REPO } from "../../../src/shared/repos.js";
-import { allMinimised, alsoMinimised, answeredTab, NEEDS_YOU, NOTHING_NEEDS_YOU, openTab, SHOW_MINIMISED_OPEN, showMinimised } from "../../../src/shared/words.js";
+import { alsoMinimised, answeredTab, NEEDS_YOU, openTab, SHOW_MINIMISED_OPEN, showMinimised } from "../../../src/shared/words.js";
 import type { Worker } from "../../../src/shared/workers.js";
 import { chatFor, seedKey } from "../agents-logic.js";
 import { homeOf, projectName } from "../backlog-logic.js";
 import { agentName } from "../cloud-agent.js";
 import { isDesk, typing } from "../desk.js";
-import { FULL_SCREEN_EVENTS, fullScreenElement, h, ICONS, keepFocus, modalOpen, parkFocus, svg } from "../dom.js";
-import { watchOps } from "../ops-data.js";
+import { button, FULL_SCREEN_EVENTS, fullScreenElement, h, ICONS, keepFocus, modalOpen, parkFocus, svg } from "../dom.js";
+import { refreshStatuses, watchOps } from "../ops-data.js";
 import { rivet } from "../rivet/rivet.js";
 import { app, boardRead, cardState, changed, countedCards, deck, frontCard, isMinimised, navigated, navStamp, readAgain, refresh, subscribe, unminimise } from "../state.js";
 import { answeredCount, answeredList } from "./answered.js";
 import { stopCardMedia } from "./card-media.js";
 import { answerCard, answerTapsLocked, cardKey, cardMenu, cardOnItsWay, cardsSegment, cheerView, feedKeyUp, guardTaps, offlineBar, releaseKeys, setCardsSegment, showCard } from "./feed.js";
 import { leaveOverlays } from "./navigation.js";
+import { clearWords, recordsUnread } from "./progress-mark.js";
 import { openShortcuts } from "./shortcuts.js";
 import { cardShown, enterScreen, leaveScreen, screenMoved, watchDepth } from "../usage.js";
 import { closeSheet, closeTallSheet, openSheet, openTallSheet } from "./sheet.js";
@@ -483,15 +484,23 @@ function decideView(first: readonly string[], look: { answered?: boolean; untilR
   /**
    * None open: "Nothing needs you.", or with minimised cards waiting
    * "N cards wait for you, all minimised." and "Show them ›", which opens the first one here.
+   * Rivet's desk's words (clearWords): the alarm, or who is on what still reading or unread, in place of all clear.
    */
   function noneOpen(): HTMLElement {
     const waiting = minimisedWaiting();
-    if (!waiting.length) return h("p", { class: "feed-quiet decide-none" }, NOTHING_NEEDS_YOU);
+    const words = clearWords(waiting.length);
+    const lede = words.lede ? h("p", { class: "feed-quiet decide-none-lede", attrs: { role: "status" } }, words.lede) : null;
+    const retry = recordsUnread(words) ? button("Try again", () => refreshStatuses(), "ghost decide-none-retry", false, "decide.records.retry") : null;
+    if (!waiting.length && !lede && !retry) return h("p", { class: "feed-quiet decide-none" }, words.title);
     return h(
       "div",
       { class: "decide-none" },
-      h("p", { class: "feed-quiet decide-none-line" }, allMinimised(waiting.length)),
-      h("p", { class: "clear-show" }, h("button", { class: "clear-min", attrs: { type: "button", "data-key": "show-minimised", "data-use": "decide.show-minimised" }, on: { click: showFirstMinimised } }, showMinimised(waiting.length))),
+      h("p", { class: "feed-quiet decide-none-line" }, words.title),
+      lede,
+      retry,
+      waiting.length
+        ? h("p", { class: "clear-show" }, h("button", { class: "clear-min", attrs: { type: "button", "data-key": "show-minimised", "data-use": "decide.show-minimised" }, on: { click: showFirstMinimised } }, showMinimised(waiting.length)))
+        : null,
     );
   }
 

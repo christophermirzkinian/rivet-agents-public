@@ -61,6 +61,7 @@ import { BodyBudgetRefused, declaresBody, decodeSegment, hasBearer, HttpError, j
 import { BODY_TIMEOUT_MS, sameFiles, SEND_TIMEOUT_MS, storedFiles } from "./media.js";
 import { newNeeds, PushService, subscriptionSchema, unsubscribeSchema, type PushSender } from "./push.js";
 import { QuietStore } from "./quiet.js";
+import { monotonicClock } from "./timers.js";
 import { announceReopen } from "./routes/answered.js";
 import { registerRoutes } from "./routes/index.js";
 import { createRouter } from "./routes/router.js";
@@ -129,7 +130,8 @@ export function createApp(
   const store = new Store(config.dataDir);
   const auth = createAuth(config, store);
   const bridge = new BridgeChannel();
-  const quiet = new QuietStore(config.dataDir);
+  const clock = monotonicClock(options.now);
+  const quiet = new QuietStore(config.dataDir, { clock });
   const push = new PushService(store, config.vapid, logger, options.pushSender, quiet, options.now);
   const now = options.now ?? (() => new Date());
   const schedules = new SchedulesStore(config.dataDir, config.origin);
@@ -185,7 +187,7 @@ export function createApp(
     addCommentIfThere(id, { from: "rivet", text: line, at });
     store.cardNoted({ card: id, text: line, at });
   };
-  const router = createRouter({ config, store, bridge, requireSession, requirePasskeySession, push, quiet, schedules, logger, now, addUpdate, noteCard, refreshWaits, prs, ownerLines, cardThreadTitles, jobRunsFrom, workers, titles, ops });
+  const router = createRouter({ config, store, bridge, requireSession, requirePasskeySession, push, quiet, schedules, logger, now, clock, addUpdate, noteCard, refreshWaits, prs, ownerLines, cardThreadTitles, jobRunsFrom, workers, titles, ops });
   router.onClose(() => ops.close());
   router.onClose(() => titles.close());
   const behaviours = new BehavioursStore(config.dataDir);

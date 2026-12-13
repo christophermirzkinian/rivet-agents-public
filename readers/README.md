@@ -74,6 +74,11 @@ macOS keeps launchd jobs out of `~/Documents`, so a checkout there could not ser
 - A run takes the job's lock, so a manual run and the scheduled one never overlap.
 - `chat-watch` only reads. It marks a closed chat's row done after five minutes and drops it after a day. A chat with no
   running agent is not closed: only the chat runner saying it finished closes it.
+- `fly-errors` asks about a Fly proxy edge error (a line opening `[PU02]`: a 502 on the hop from Fly's edge to a
+  machine that the app never saw) only once an app logs 10 of them within an hour, as one signature under the app's
+  own key. While its issue is open every `[PU02]` wording of the app is covered, a burst judged noise sets them all
+  aside for a day, and lines from before the last filing do not count again. The app's own errors, and a host Fly
+  cannot reach (`[PR03] … [PU03]`), are asked about from the first.
 - `--dry-run` on a reader writes nothing it would otherwise write, though its model calls are real spend. It still goes
   through the gate.
 - The server checks each reader too (`src/server/ops/readers.ts`): one with no good run inside its fresh window, one

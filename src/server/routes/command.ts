@@ -161,8 +161,10 @@ export const FIX_IT_MARK_MS = 6 * 3_600_000;
 export const logsEtag = (body: unknown): string => `W/"${createHash("sha1").update(JSON.stringify(body)).digest("base64url")}"`;
 
 export function register(router: Router): void {
-  const { config, store, bridge, push, requireSession, now, logger, addUpdate } = router.deps;
-  const commands = new CommandStore(config.dataDir);
+  const { config, store, bridge, push, requireSession, now, clock, logger, addUpdate } = router.deps;
+  const commands = new CommandStore(config.dataDir, clock);
+  /** When this route started, on both clocks: see the outstanding actions on attach. */
+  const started = { wall: now().getTime(), mono: clock() };
   router.deps.ownerLines((id) => commands.getChatMessage(id)?.from === "owner");
   const media = new MediaStore(config.dataDir, commands, () => boardMedia(), undefined, undefined, config.sendCapBytes, config.uploadIdleMs);
   const leases = new LogLeases();
@@ -210,7 +212,10 @@ export function register(router: Router): void {
       bridge.sendEvent(EVENT.chat, entry.id, bridgePayload(entry));
     }
     for (const lease of leases.active()) bridge.sendEvent("logs.subscribe", randomUUID(), logsEvent(lease.repo, lease.chat, lease.until));
-    const since = new Date(Date.now() - OUTSTANDING_WINDOW_MS).toISOString();
+    // From the earlier of the wall clock and the monotonic one since start, so a wall clock stepped a day forward never
+    // drops an unfinished action from the ask.
+    const wall = now().getTime();
+    const since = new Date(Math.min(wall, started.wall + clock() - started.mono) - OUTSTANDING_WINDOW_MS).toISOString();
     const actions = commands.outstandingActions(since, OUTSTANDING_MAX);
     if (actions.length) {
       const id = randomUUID();
@@ -246,7 +251,10 @@ export function register(router: Router): void {
     return liveWorkers().some((worker) => worker.repo === repo && worker.chat === chat);
   }
 
-  /** Writes to one chat stream, or ends it when its session has gone (signed out or expired). */
+  /**
+   * Writes to one chat stream, or ends it when its session has gone (signed out or expired) or drops it when the write
+   * throws, so one app's broken stream never stops a frame reaching the others; its app reconnects and reads again.
+   */
   function writeStream(stream: ServerResponse, frame: string): void {
     const opener = streams.get(stream);
     if (!opener) return;
@@ -257,7 +265,12 @@ export function register(router: Router): void {
       stream.end();
       return;
     }
-    stream.write(frame);
+    try {
+      stream.write(frame);
+    } catch {
+      streams.delete(stream);
+      stream.destroy();
+    }
   }
 
   function broadcast(message: ChatMessage): void {

@@ -363,6 +363,48 @@ describe("JobsStore", () => {
     expect(store.list(SAT_7AM).jobs.find((job) => job.id === "j-hhhhhhhh")!.money).toBeUndefined();
   });
 
+  describe("a Seen update still unsent", () => {
+    const due = (at: Date) => store.dueNotes(at).map(({ id, title, tries }) => ({ id, title, tries }));
+    const day = (n: number) => new Date(SAT_7AM.getTime() + n * 24 * HOUR);
+
+    it("gives way to the newest run's red or update, never to a skip or an older run settled late", () => {
+      store.create("j-dddddddd", check({ cards: "every" }), SAT_7AM);
+      ran("j-dddddddd", "red", day(0));
+      ran("j-dddddddd", "green", day(1));
+      const skip = start("j-dddddddd", day(2));
+      if (!skip?.go) throw new Error("did not start");
+      finish("j-dddddddd", skip.run, "skipped", day(2));
+      // The skip says nothing of how it stands: "back to green" stays beside it.
+      expect(due(day(2)).map((one) => one.title)).toEqual(["Notes app up is back to green", "Notes app up: skipped"]);
+      ran("j-dddddddd", "green", day(4));
+      // A run settled late for an older time is not how the job stands.
+      ran("j-dddddddd", "red", day(3));
+      expect(due(day(4)).map((one) => one.title).sort()).toEqual(["Notes app up: green", "Notes app up: still red"]);
+    });
+
+    it("goes for the newest red, card or none", () => {
+      store.create("j-eeeeeeee", check(), SAT_7AM);
+      ran("j-eeeeeeee", "red", day(0));
+      ran("j-eeeeeeee", "green", day(1));
+      expect(due(day(1)).map((one) => one.title)).toEqual(["Notes app up is back to green"]);
+      owned.add("job-j-eeeeeeee");
+      expect(ran("j-eeeeeeee", "red", day(2)).fresh).toEqual([]);
+      expect(due(day(2))).toEqual([]);
+    });
+
+    it("waits after a refusal, and one queued again starts fresh: its words, its time, no wait", () => {
+      const note = { id: "jobnote-j-ffffffff-set", title: "Job set: Notes app up", ask: "Next run 7:00am." };
+      store.queueNote(note, SAT_7AM);
+      expect(store.noteRefused(note.id, SAT_7AM)).toBe(1);
+      expect(due(SAT_7AM)).toEqual([]);
+      const later = new Date(SAT_7AM.getTime() + 47 * HOUR);
+      store.queueNote({ ...note, ask: "Next run 9:00am." }, later);
+      expect(store.dueNotes(later).map(({ ask, tries }) => ({ ask, tries }))).toEqual([{ ask: "Next run 9:00am.", tries: 0 }]);
+      expect(store.dropStaleNotes(new Date(later.getTime() + 48 * HOUR - 60_000))).toEqual([]);
+      expect(store.dropStaleNotes(new Date(later.getTime() + 48 * HOUR + 60_000))).toEqual([note.id]);
+    });
+  });
+
   it("keeps an answered card off until a green run, and files none while someone is on it", () => {
     store.create("j-cccccccc", check(), SAT_7AM);
     const red = ran("j-cccccccc", "red", SAT_7AM);

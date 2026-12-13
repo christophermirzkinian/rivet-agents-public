@@ -7,6 +7,7 @@ import { IN_HAND, NEEDS_YOU, stageWord } from "../../../src/shared/words.js";
 import { h } from "../dom.js";
 import { MOOD_WORDS, setMood, type Mood } from "../rivet/rivet.js";
 import { typedLine, typedSpan } from "../rivet-words.js";
+import { clearWords } from "./progress-mark.js";
 
 /**
  * The desks come alive: now and then an
@@ -601,7 +602,8 @@ export function deskLife(
     const desk = floor.querySelector<HTMLElement>(".desk.is-rivet");
     const bot = desk?.querySelector<HTMLElement>(".rivet");
     const word = desk?.querySelector<HTMLElement>(".desk-mood");
-    if (!desk || !bot || !word) return;
+    // Never happy over the alarm, or a board or who is on what unread: his desk keeps its own face and words then.
+    if (!desk || !bot || !word || clearWords().mood !== "happy") return;
     unCheer?.();
     const mood = desk.dataset.mood as Mood;
     const was = word.textContent;

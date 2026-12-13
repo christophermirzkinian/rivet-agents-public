@@ -64,6 +64,31 @@ describe("quiet retry selection", () => {
     expect(gate.releasable(new Date(later.getTime() + DIGEST_RETRY_MS - 1))).toBeNull();
     expect(gate.releasable(new Date(later.getTime() + DIGEST_RETRY_MS))!.keys).toEqual(["fresh-key"]);
   });
+
+  it("times the digest's backoff and give-up on the monotonic clock, whichever way the wall clock steps", () => {
+    gate.close();
+    let mono = 0;
+    gate = new QuietStore(dir, { clock: () => mono });
+    // Midday in local, so quiet hours hold nothing ten minutes either side.
+    const day = new Date("2026-09-28T02:00:00Z");
+    gate.hold(payload("card"), day, "card-key");
+    gate.settle(gate.releasable(day)!, false, day);
+    // Stepped back ten minutes: the retry still comes DIGEST_RETRY_MS after the failure.
+    const back = day.getTime() - 10 * 60_000;
+    mono = DIGEST_RETRY_MS - 1;
+    expect(gate.releasable(new Date(back + mono))).toBeNull();
+    mono = DIGEST_RETRY_MS;
+    const retry = gate.releasable(new Date(back + mono))!;
+    expect(retry.keys).toEqual(["card-key"]);
+    // Stepped forward a day, a minute after the first failure: the batch is kept, not given up unsent.
+    const forward = new Date(day.getTime() + DIGEST_GIVE_UP_MS);
+    expect(gate.settle(retry, false, forward)).toBe(false);
+    expect(gate.heldCount()).toBe(1);
+    // A day on the monotonic clock still gives it up.
+    mono = DIGEST_GIVE_UP_MS;
+    expect(gate.settle(gate.releasable(forward)!, false, forward)).toBe(true);
+    expect(gate.heldCount()).toBe(0);
+  });
 });
 
 describe("nextQuietStart", () => {

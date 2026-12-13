@@ -97,6 +97,7 @@ describe("a link into a conversation", () => {
     await start("/?tab=chat");
     expect(document.querySelector(".rivet-sheet .home-chat")).not.toBeNull();
     expect(server.posted).toContainEqual({ ids: ["g1", "k1", "k9"], action: "read" });
+    // The opening read of the board left before the lines were marked read: its older count never writes over Chat's.
     const rivet = document.querySelector('.home-dock [data-key="rivet"]')!;
     expect(rivet.getAttribute("aria-label")).toBe("Rivet");
     expect(rivet.querySelector(".home-dot")).toBeNull();

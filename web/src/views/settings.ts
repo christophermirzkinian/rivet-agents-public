@@ -14,7 +14,7 @@ import type { BehaviourSection } from "../../../src/shared/behaviours.js";
 import { behavioursPanel, loadBehaviours } from "./behaviours.js";
 import { closeModels, loadModels, modelSettings } from "./model-settings.js";
 import { infoTip } from "./info-tip.js";
-import { STALE_WORDS } from "./reading.js";
+import { failedWords, STALE_WORDS } from "./reading.js";
 import { flash } from "./toast.js";
 import { voiceSettings } from "./voice-settings.js";
 
@@ -22,6 +22,8 @@ import { voiceSettings } from "./voice-settings.js";
 // this phone's read-aloud voice, notifications and devices.
 
 let push: PushState | null = null;
+/** The last read of this phone's push failed: `push` is the state read before it. */
+let pushStale = false;
 let pushBusy = false;
 let unsubscribe: (() => void) | null = null;
 let stopListening: (() => void) | null = null;
@@ -152,18 +154,27 @@ function signOutDesktopApps(): void {
 
 function readPushState(): void {
   const mine = ++pushReads;
-  void pushState().then(
-    (state) => {
-      if (mine !== pushReads) return;
-      push = state;
-      changed();
-    },
-    () => {
-      if (mine !== pushReads) return;
-      push = "unsupported";
-      changed();
-    },
-  );
+  // A failed read over a state read before keeps it and its controls, marked as the last read.
+  const failed = () => {
+    if (mine !== pushReads) return;
+    pushStale = push !== null && push !== "unread";
+    if (!pushStale) push = "unread";
+    changed();
+  };
+  void pushState().then((state) => {
+    if (state === "unread") return failed();
+    if (mine !== pushReads) return;
+    push = state;
+    pushStale = false;
+    changed();
+  }, failed);
+}
+
+/** Try again on a failed read: "Checking…" until its answer comes. */
+function retryPushState(): void {
+  push = null;
+  changed();
+  readPushState();
 }
 
 export function mount(el: HTMLElement): void {
@@ -199,7 +210,10 @@ function runPush(task: () => Promise<PushState | void>, done?: string, expect?: 
   changed();
   task().then(
     (state) => {
-      if (state) push = state;
+      if (state) {
+        push = state;
+        pushStale = false;
+      }
       if (done && (!expect || state === expect)) flash(done);
       else if (state === "denied") flash(PUSH_TEXT.denied, "warn");
       else if (done && state) flash("Notifications are still off.", "warn");
@@ -217,6 +231,7 @@ const PUSH_TEXT: Record<PushState, string> = {
   "ios-install": `Add ${APP_NAME} to your Home Screen first: tap Share, then Add to Home Screen, and open it from there.`,
   unsupported: "This browser can't show notifications.",
   unconfigured: "Push is not set up on the server yet.",
+  unread: failedWords("notifications"),
   denied: `Notifications are blocked. Turn them on in Settings for ${APP_NAME}.`,
   off: "Off.",
   get on() {
@@ -237,7 +252,9 @@ function notifications(): HTMLElement {
       " ",
       infoTip("notifications", [state === "off" ? "Get a ping when a new card lands." : "", state === "on" || state === "off" ? "Needs you: sound. FYI: quiet." : ""]),
     ),
-    h("p", { class: "panel-text" }, state ? PUSH_TEXT[state] : "Checking…"),
+    h("p", { class: "panel-text", attrs: state === "unread" ? { role: "status" } : {} }, state ? PUSH_TEXT[state] : "Checking…"),
+    pushStale ? h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS) : null,
+    state === "unread" ? button("Try again", retryPushState, "primary big", pushBusy, "settings.push.retry") : null,
     state === "off" ? button("Turn on notifications", () => runPush(enablePush, "Notifications are on.", "on"), "primary big", pushBusy, "settings.push.on") : null,
     state === "on"
       ? h(

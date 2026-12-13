@@ -83,7 +83,7 @@
 
 /* Text size: Small, Medium or Large from Chat's options (chat-text-size.ts), Medium until he picks another. Large is
    17px words, Medium 14px, Small 12px. It sizes a line's words, its reply quote and the box he types in, never the
-   head. These three rules are the only ones that set a --chat-fs variable (chat-bubble-text-css.test.ts). */
+   head. These three rules are the only ones that set a --chat-fs variable. */
 :root {
   --chat-fs: 14px;
   --chat-fs-quote: 13px;

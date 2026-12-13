@@ -32,6 +32,13 @@ let readRev = -1;
 let reading = false;
 /** The last read failed: with no list yet Answered says so with Try again; over a list, the shared stale line. */
 let failed = false;
+/**
+ * Reads by their sending (Send again's read may go out beside the poll's): the newest landed, and the newest that
+ * failed. An older list never replaces a newer one, and a list read before a failed read leaves the list stale.
+ */
+let readsSent = 0;
+let readLanded = 0;
+let readFailedAt = 0;
 /** The next read while a chat is being told, so its band turns without another redraw, or after a read failed. */
 let againTimer: ReturnType<typeof setTimeout> | null = null;
 /**
@@ -111,23 +118,27 @@ async function readAnswered(): Promise<void> {
   reading = true;
   const rev = app.dataRev;
   const current = sameSession();
+  const mine = ++readsSent;
   let redraw = false;
   try {
     const next = await api.getAnswered();
-    if (!current()) return;
+    if (!current() || mine <= readLanded) return;
+    readLanded = mine;
     const same = JSON.stringify(next) === JSON.stringify(data);
     data = next;
-    readRev = rev;
-    if (againTimer) clearTimeout(againTimer);
-    againTimer = null;
-    readAgainIn(next.reopened.some((reopen) => chatTold(reopen) === "telling") ? AGAIN_MS : READ_EVERY_MS);
     const was = failed;
-    failed = false;
-    if (!same || was) changed();
+    failed = readFailedAt > mine;
+    // A read sent after this one failed: its retry in 10 s stands.
+    if (!failed) {
+      readRev = rev;
+      readAgainIn(next.reopened.some((reopen) => chatTold(reopen) === "telling") ? AGAIN_MS : READ_EVERY_MS);
+    }
+    if (!same || was !== failed) changed();
   } catch {
     // Tried again in 10 s, or at the next poll that changes the board; the switch keeps the last count it read, and
-    // the list says the read failed.
-    if (!current()) return;
+    // the list says the read failed. A list read after this one was sent is current: this failure says nothing.
+    if (!current() || mine <= readLanded) return;
+    readFailedAt = Math.max(readFailedAt, mine);
     readRev = rev;
     readAgainIn(AGAIN_MS);
     // Redrawn once `reading` is clear, so Try again is pressable; with no list, a retry that fails again redraws too.
@@ -135,7 +146,7 @@ async function readAnswered(): Promise<void> {
     failed = true;
     if (!was || !data) redraw = true;
   } finally {
-    if (current()) reading = false;
+    if (current() && mine === readsSent) reading = false;
   }
   if (redraw && current()) changed();
 }

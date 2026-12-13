@@ -162,12 +162,14 @@ function paneState(ctx, entry) {
   if (!r.ok) return sessions(ctx).has(entry.session) ? { state: "foreign" } : { state: "gone" };
   const pane = r.stdout.split("\n").map((line) => /^(%\d+) ([01]) (\d*)$/.exec(line)).find((m) => m && m[1] === entry.paneId);
   if (!pane || paneText(ctx, pane[1], "#{@rivet_chat}") !== entry.name) return { state: "foreign" };
-  return pane[2] === "1" ? { state: "dead", paneId: pane[1] } : { state: "alive", paneId: pane[1], pid: Number(pane[3]) };
+  return { state: pane[2] === "1" ? "dead" : "alive", paneId: pane[1], pid: Number(pane[3]) || null };
 }
 
 // --- the registry ---
 
 export class RegistryBusy extends Error {}
+/** A start whose pane spawned but could not be marked, and was not confirmed stopped: it counts as started. */
+export class StartLeftRunning extends Error {}
 const emptyRegistry = () => ({ version: 1, chats: {} });
 
 /** The registry, or an empty one when there is no file. Throws on a file that cannot be parsed, or one that is not a plain file. */
@@ -379,6 +381,10 @@ function startPane(ctx, entry, launch) {
   }
   const [paneId = "", pid = ""] = r.stdout.trim().split("\n").at(-1).split(" ");
   if (!/^%\d+$/.test(paneId) || !tmux(ctx, ["set-option", "-p", "-t", paneId, "@rivet_chat", entry.name]).ok) {
+    // The pane runs: only its group seen to end lets the caller treat the chat as never started, and only then is its
+    // session ended. One not confirmed stopped is left running and counts as started, with the pid it was started with.
+    const started = { paneId: /^%\d+$/.test(paneId) ? paneId : null, pid: Number(pid) || null };
+    if (!endGroup(ctx, started.pid)) throw Object.assign(new StartLeftRunning(`rivet-chat: tmux could not mark ${entry.session} as its chat's, and its agent is not confirmed stopped`), started);
     tmux(ctx, ["kill-session", "-t", `=${entry.session}`]);
     throw new Error(`rivet-chat: tmux could not mark ${entry.session} as its chat's`);
   }
@@ -507,6 +513,9 @@ export function create(ctx, { name, cwd, provider = plansOn(ctx.env) ? firstProv
   const held = readRegistry(ctx).chats[name];
   if (held && held.status !== "finished") throw new Error(`rivet-chat: ${name} is already a chat (${held.status}); close it first`);
   if (sessions(ctx).has(name)) throw new Error(`rivet-chat: tmux session ${name} already exists`);
+  // A close not confirmed leaves the agent's pid on its finished entry: a new chat of the name would drop that record
+  // while the agent may still run. Entries from before seenAt was kept say nothing either way.
+  if (held?.seenAt && recordedGroupRunning(held)) throw new Error(`rivet-chat: ${name}'s last agent may still be running (process group ${held.pid}); end it, then start the chat again`);
   refuseSignedOut(ctx, provider);
   const entry = {
     name, session: name, worktree: dir, repo: originRepo(dir), provider, socket: ctx.socket, socketPath: ctx.socketPath,
@@ -520,15 +529,44 @@ export function create(ctx, { name, cwd, provider = plansOn(ctx.env) ? firstProv
   try {
     pane = startPane(ctx, entry, launch);
   } catch (error) {
+    // A pane that may still run keeps its entry, as a running chat with the pid it was started with, so a retry never
+    // starts a second chat of the name and a close checks that pid's group. A close that came between keeps its
+    // finished status; the entry still gets the pane, pid and markFailed, so a later close can stop that pane.
+    if (error instanceof StartLeftRunning) {
+      const closed = withRegistry(ctx, (doc) => {
+        const e = doc.chats[name];
+        if (e?.started !== entry.started) return true;
+        Object.assign(e, { paneId: error.paneId, pid: error.pid, seenAt: iso(ctx.now()), markFailed: true });
+        if (e.status !== "starting") return true;
+        e.status = "running";
+        return false;
+      });
+      throw new Error(closed ? `rivet-chat: ${name} was closed while it started, and its agent may still be running: check its tmux session` : `${error.message}; it is kept as a running chat: check its tmux session, then close it`);
+    }
     withRegistry(ctx, (doc) => {
       if (doc.chats[name]?.started === entry.started && doc.chats[name].status === "starting") delete doc.chats[name];
     });
     throw error;
   }
+  // seenAt: the agent is known to run as `pid` from here, so a process of that pid started later is another's. Only
+  // this start's entry, still starting, becomes running; one a close finished meanwhile keeps its status and gets the
+  // pane, which is stopped here, and told as stopped only when that stop is confirmed.
+  const seen = { ...pane, seenAt: iso(ctx.now()) };
   const running = withRegistry(ctx, (doc) => {
-    Object.assign(doc.chats[name], { ...pane, status: "running" });
-    return { ...doc.chats[name] };
+    const e = doc.chats[name];
+    if (e?.started !== entry.started) return null;
+    Object.assign(e, seen);
+    if (e.status !== "starting") return null;
+    e.status = "running";
+    return { ...e };
   });
+  if (!running) {
+    let stopped = false;
+    try {
+      stopped = stopSession(ctx, { ...entry, ...seen }).stopped;
+    } catch {}
+    throw new Error(stopped ? `rivet-chat: ${name} was closed while it started; it is stopped` : `rivet-chat: ${name} was closed while it started, and its agent may still be running: check its tmux session`);
+  }
   // A log that fails never undoes an open, which a caller would retry into a second chat.
   if (misplaced && !forceLogged) {
     try {
@@ -700,33 +738,96 @@ const groupAlive = (pgid) => {
 };
 
 /**
- * Ends the chat's own process group (its pane's pid leads it), never anything found by name, then its session. A
- * session with no pane of the chat's is left alone. Returns whether a session is left.
+ * Whether a process of group `pgid` runs: one that is not a zombie. A pane's agent that has exited stays a zombie until
+ * tmux reaps it (tmux 3.4 on Linux can be slow to), and signal 0 still reaches it. A list that cannot be read counts
+ * the group as running.
  */
-function stopSession(ctx, entry) {
-  const pane = paneState(ctx, entry);
-  if (pane.state === "gone") return false;
-  if (pane.state === "foreign") return true;
-  if (pane.state === "alive") {
-    const pgid = pgidOf(pane.pid);
-    if (pgid && pgid === pane.pid && pgid > 1 && pgid !== pgidOf(process.pid)) {
-      try {
-        process.kill(-pgid, "SIGTERM");
-      } catch {}
-      const until = Date.now() + CLOSE_WAIT_MS;
-      while (groupAlive(pgid) && Date.now() < until) pause(50);
-      if (groupAlive(pgid)) {
-        try {
-          process.kill(-pgid, "SIGKILL");
-        } catch {}
-      }
-    }
-  }
-  tmux(ctx, ["kill-session", "-t", `=${entry.session}`]);
-  return sessions(ctx).has(entry.session);
+function groupRunning(pgid) {
+  if (!groupAlive(pgid)) return false;
+  const r = spawnSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000, maxBuffer: 32 << 20 });
+  if (r.error || r.status !== 0 || !r.stdout?.trim()) return true;
+  return r.stdout.split("\n").some((line) => {
+    const [group, stat = ""] = line.trim().split(/\s+/);
+    return Number(group) === pgid && !stat.startsWith("Z");
+  });
 }
 
-/** Marks the chat finished, then stops its session. */
+/**
+ * Ends the process group `pid` leads (SIGTERM, then SIGKILL), never this process's own. True only once no process of
+ * the group is seen running: a pid with no group of its own, a pgid that cannot be read, or a group that outlives both
+ * signals is not confirmed stopped.
+ */
+function endGroup(ctx, pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  // No process of the group runs: only zombies of it are left, or it has none and `pid` is gone too.
+  if (!groupRunning(pid)) return groupAlive(pid) || pidDead(pid);
+  if (pgidOf(pid) !== pid || pid === pgidOf(process.pid)) return false;
+  for (const signal of ["SIGTERM", "SIGKILL"]) {
+    try {
+      process.kill(-pid, signal);
+    } catch {}
+    const until = Date.now() + CLOSE_WAIT_MS;
+    while (groupRunning(pid) && Date.now() < until) pause(50);
+    if (!groupRunning(pid)) {
+      // A nudge, so tmux reaps the pane's zombie and marks the pane dead.
+      tmux(ctx, ["run-shell", "true"]);
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether the group of the agent `entry` records (its pid leads it) still runs. A pid whose process started after the
+ * runner last saw the agent run as it (seenAt) was handed out again, which no pid is while a group of its number lives,
+ * so the agent's group has ended; a start or a sighting that cannot be read proves nothing, and the group counts as running.
+ */
+function recordedGroupRunning(entry) {
+  const pid = entry.pid;
+  if (!Number.isInteger(pid) || pid <= 1 || !groupRunning(pid)) return false;
+  const seen = Date.parse(entry.seenAt ?? "");
+  const started = Number.isFinite(seen) ? startOf(pid) : null;
+  return !(started !== null && started > seen);
+}
+
+/** The pane a start whose mark failed left running (markFailed), found by the pane id and pid it recorded; else null. */
+function unmarkedStart(ctx, entry) {
+  if (!entry.markFailed || !/^%\d+$/.test(entry.paneId ?? "") || !Number.isInteger(entry.pid) || entry.pid <= 1) return null;
+  const r = tmux(ctx, ["list-panes", "-s", "-t", `=${entry.session}`, "-F", "#{pane_id} #{pane_dead} #{pane_pid}"]);
+  if (!r.ok) return null;
+  const pane = r.stdout.split("\n").map((line) => /^(%\d+) ([01]) (\d*)$/.exec(line)).find((m) => m && m[1] === entry.paneId && Number(m[3]) === entry.pid);
+  if (!pane) return null;
+  return pane[2] === "1" ? { state: "dead", paneId: pane[1] } : { state: "alive", paneId: pane[1], pid: entry.pid };
+}
+
+/**
+ * Ends the chat's own process group (its pane's pid leads it), never anything found by name, and only once that group
+ * is seen to end, its session. A session with no pane of the chat's is left alone, and so is an alive pane whose group
+ * was not seen to end: it stays where the next close and the operator find it. A pane whose mark failed counts as the
+ * chat's when it is the one its start recorded, by pane id and pid. Returns `stopped`, whether the chat's own process
+ * is confirmed ended (no session, with a pid recorded, its recorded pane under no other and that pid's group not
+ * running; a dead pane whose group no longer runs; or its group seen to end), and `sessionLeft`, whether its tmux session is still there.
+ */
+function stopSession(ctx, entry) {
+  let pane = paneState(ctx, entry);
+  if (pane.state === "gone") {
+    // A session renamed, or its pane joined into another, leaves no session of the name while the pane runs on; a
+    // server that went away hung its agent up, which no one saw land. With no pid recorded (a start still running, or
+    // one whose pane could not be read) nothing says its agent ended.
+    const elsewhere = /^%\d+$/.test(entry.paneId ?? "") && paneText(ctx, entry.paneId, "#{@rivet_chat}") === entry.name;
+    const known = Number.isInteger(entry.pid) && entry.pid > 1;
+    return { stopped: known && !elsewhere && !recordedGroupRunning(entry), sessionLeft: false };
+  }
+  if (pane.state === "foreign") pane = unmarkedStart(ctx, entry) ?? pane;
+  if (pane.state === "foreign") return { stopped: false, sessionLeft: true };
+  if (pane.state === "alive" && !endGroup(ctx, pane.pid)) return { stopped: false, sessionLeft: true };
+  // A pane reads dead once its pty closes, while a job of its group that let go of the pty may run on.
+  if (pane.state === "dead" && recordedGroupRunning({ ...entry, pid: pane.pid ?? entry.pid })) return { stopped: false, sessionLeft: true };
+  tmux(ctx, ["kill-session", "-t", `=${entry.session}`]);
+  return { stopped: true, sessionLeft: sessions(ctx).has(entry.session) };
+}
+
+/** Marks the chat finished, then stops its session; `stopUnconfirmed` when its agent was not confirmed stopped. */
 export function close(ctx, ref) {
   const entry = chatHere(ctx, ref);
   const done = withRegistry(ctx, (doc) => {
@@ -734,8 +835,8 @@ export function close(ctx, ref) {
     if (e && e.status !== "finished") Object.assign(e, { status: "finished", finishedAt: iso(ctx.now()) });
     return { ...(e ?? entry) };
   });
-  const sessionLeft = stopSession(ctx, done);
-  return { ...done, sessionLeft, ...(archiveReport(ctx, entry.name) ? { reportArchived: true } : {}) };
+  const { stopped, sessionLeft } = stopSession(ctx, done);
+  return { ...done, sessionLeft, ...(stopped ? {} : { stopUnconfirmed: true }), ...(archiveReport(ctx, entry.name) ? { reportArchived: true } : {}) };
 }
 
 /** Marks a chat's report read without closing the chat (a plan waiting on a go, a chat blocked on a decision). */

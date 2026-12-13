@@ -84,6 +84,9 @@ export function clearWords(minimised = summary()?.minimised ?? 0): { mood: Mood;
 /** Rivet's words over a loaded board while the first read of who is on what is still out. */
 export const RECORDS_READING = "Reading who is on what…";
 
+/** Rivet's words (clearWords) say who is on what couldn't load: Try again sits under them. */
+export const recordsUnread = (words: { title: string; lede: string }): boolean => [words.title, words.lede].includes(failedWords("who is on what"));
+
 /** Rivet's words on the home screen before the board has loaded. */
 export const READ_WORDS = {
   reading: "Reading the home…",

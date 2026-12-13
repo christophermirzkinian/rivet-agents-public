@@ -1,4 +1,4 @@
-// Whether notifications reach any phone, and the banner Feed and Settings show when they reach none or this phone
+// Whether notifications reach any phone, and the banner Settings shows when they reach none or this phone
 // blocks them. Once Android blocked the notifications, the server dropped the phone's subscription when
 // its push service answered 410, and nothing said so for two days (ask 98z7p).
 
@@ -11,15 +11,18 @@ import { latestRead } from "./latest-read.js";
 import { enablePush, environment, needsInstall, type PushState } from "./push.js";
 import { onSessionReset, signedInByCode } from "./session.js";
 import { changed } from "./state.js";
+import { STALE_WORDS } from "./views/reading.js";
 import { flash } from "./views/toast.js";
 
 let health: PushConfigResponse | null = null;
+let stale = false;
 const reads = latestRead();
 let busy = false;
 const listeners = new Set<() => void>();
 onSessionReset(() => {
   reads.invalidate();
   health = null;
+  stale = false;
   busy = false;
 });
 
@@ -27,18 +30,28 @@ export function pushHealth(): PushConfigResponse | null {
   return health;
 }
 
-/** Asks the server again; a failed check keeps what it last said. */
+/** Whether the last check failed over health read before: what it shows is the last read. */
+export function pushHealthStale(): boolean {
+  return stale && health !== null;
+}
+
+/** Asks the server again; a failed check keeps what it last said, marked stale. */
 export async function loadPushHealth(): Promise<void> {
   const latest = reads.start();
   let next: PushConfigResponse;
   try {
     next = await api.pushConfig();
   } catch {
+    if (!latest() || stale) return;
+    stale = true;
+    if (health) changed();
     return;
   }
   if (!latest()) return;
+  const was = stale;
+  stale = false;
   // Polled with the board, so only a change redraws.
-  if (JSON.stringify(next) === JSON.stringify(health)) return;
+  if (JSON.stringify(next) === JSON.stringify(health) && !was) return;
   health = next;
   changed();
 }
@@ -137,6 +150,7 @@ export function pushBanner(): HTMLElement | null {
     { class: "push-off box", attrs: { role: "alert", "aria-label": title } },
     h("div", { class: "push-off-head" }, svg(ICONS.bell, "push-off-icon"), h("strong", {}, title)),
     h("p", { class: "push-off-why" }, why),
+    pushHealthStale() ? h("p", { class: "reading-stale" }, STALE_WORDS) : null,
     blocked && !install && !byCode ? h("ol", { class: "push-off-steps" }, ...unblockSteps(env).map((step) => h("li", {}, step))) : null,
     action,
   );

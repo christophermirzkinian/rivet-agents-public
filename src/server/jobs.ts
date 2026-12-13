@@ -103,6 +103,15 @@ CREATE TABLE IF NOT EXISTS job_cards (
   shown_at    TEXT NOT NULL,
   answered_at TEXT
 );
+-- A job's Seen update until its card is in: a refused write stays here and a later sweep sends it again.
+CREATE TABLE IF NOT EXISTS job_notes (
+  id       TEXT PRIMARY KEY,
+  title    TEXT NOT NULL,
+  ask      TEXT NOT NULL,
+  at       TEXT NOT NULL,
+  tries    INTEGER NOT NULL DEFAULT 0,
+  retry_at TEXT
+);
 `;
 
 /** A red job's card id: the server's own, under the failing-schedule prefix the board token can't write. */
@@ -112,6 +121,10 @@ export const JOB_NOTE_PREFIX = "jobnote-";
 const RUNS_SHOWN = 10;
 const RUNS_KEPT_MS = 30 * 86_400_000;
 const PLAN_LIMIT_KNOWN_MS = 30 * 60_000;
+/** A Seen update still unsent this long after it was due is old news, and is dropped. */
+const NOTE_KEPT_MS = 2 * 86_400_000;
+/** A refused write still rewrites the board, so a refused Seen update waits this long before it goes again. */
+const NOTE_RETRY_MS = 5 * 60_000;
 
 /** A Seen update the server adds about a job. */
 export interface JobNote {
@@ -318,6 +331,8 @@ export class JobsStore {
   remove(id: string): void {
     this.db.prepare("DELETE FROM jobs WHERE id = ?").run(id);
     this.db.prepare("DELETE FROM job_cards WHERE job_id = ?").run(id);
+    // Its Seen updates still unsent go with it: no card about a job that is gone. A job id has no LIKE wildcard.
+    this.db.prepare("DELETE FROM job_notes WHERE id LIKE ?").run(`${JOB_NOTE_PREFIX}${id}-%`);
   }
 
   /** Newest first; runs with one `at` go by insert order (rowid), never by the caller-chosen id. */
@@ -613,7 +628,19 @@ export class JobsStore {
     const runs = this.counted(job.id);
     const counted = runs.filter((one) => one.result !== "running");
     const at = dayTimeWords(run.at);
-    const note = (title: string, ask: string) => outcome.notes.push({ id: `${JOB_NOTE_PREFIX}${job.id}-${run.id}`, title, ask });
+    // The newest run's red, or its green with an update, says how the job stands now: an earlier run's update still
+    // unsent (a "back to green" before this red) goes. A skip says neither, an older run settled late (a missed slot)
+    // is not how it stands, a green that sends none keeps it, and a Job set is not a run's.
+    const supersede = () => {
+      if (run.result === "skipped" || counted[0]?.id !== run.id) return;
+      this.db.prepare("DELETE FROM job_notes WHERE id LIKE ? AND id <> ?").run(`${JOB_NOTE_PREFIX}${job.id}-%`, `${JOB_NOTE_PREFIX}${job.id}-set`);
+    };
+    const note = (title: string, ask: string) => {
+      const one = { id: `${JOB_NOTE_PREFIX}${job.id}-${run.id}`, title, ask };
+      supersede();
+      this.queueNote(one, now);
+      outcome.notes.push(one);
+    };
     if (run.result === "skipped") {
       if (job.spec.cards === "every") note(`${job.spec.name}: skipped`, runAt(run, at));
       return outcome;
@@ -626,6 +653,8 @@ export class JobsStore {
       else if (job.spec.cards === "every") note(`${job.spec.name}: green`, runAt(run, at));
       return outcome;
     }
+    // Red, with a card or none (one already shown, answered, or someone on it).
+    supersede();
     const card = this.card(job, run.id, runs, now);
     if (card) outcome.fresh.push(card);
     else if (job.spec.cards === "every") note(`${job.spec.name}: still red`, runAt(run, at, namesMoney(job, redStreak(runs))));
@@ -717,6 +746,42 @@ export class JobsStore {
     this.db
       .prepare("INSERT INTO job_cards (job_id, card_id, shown_at, answered_at, kind) VALUES (?, ?, ?, ?, ?) ON CONFLICT (job_id) DO UPDATE SET answered_at = excluded.answered_at")
       .run(jobId, cardId, at.toISOString(), at.toISOString(), cardKind(redStreak(this.counted(jobId))));
+  }
+
+  /**
+   * A Seen update to send: it stays due until noteSent, so a refused card is sent again. A run's id is fixed per run, a
+   * Job set's per job; one queued again (a Job set, after a Resume makes it again) is new: its words, its time, no wait.
+   */
+  queueNote(note: JobNote, at: Date): void {
+    this.db
+      .prepare(
+        "INSERT INTO job_notes (id, title, ask, at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET title = excluded.title, ask = excluded.ask, at = excluded.at, tries = 0, retry_at = NULL",
+      )
+      .run(note.id, note.title, note.ask, at.toISOString());
+  }
+
+  /** The Seen updates to send now (a refused one waits NOTE_RETRY_MS): those refused least first, then oldest first. */
+  dueNotes(now: Date): (JobNote & { tries: number })[] {
+    return this.db
+      .prepare("SELECT id, title, ask, tries FROM job_notes WHERE retry_at IS NULL OR retry_at <= ? ORDER BY tries, at, rowid")
+      .all(now.toISOString()) as unknown as (JobNote & { tries: number })[];
+  }
+
+  /** Its card is in (added, or on the board already): this row is done. */
+  noteSent(id: string): void {
+    this.db.prepare("DELETE FROM job_notes WHERE id = ?").run(id);
+  }
+
+  /** The board refused it: it waits NOTE_RETRY_MS, and says how many times it has been refused now. */
+  noteRefused(id: string, now: Date): number {
+    const row = this.db.prepare("UPDATE job_notes SET tries = tries + 1, retry_at = ? WHERE id = ? RETURNING tries").get(new Date(now.getTime() + NOTE_RETRY_MS).toISOString(), id) as { tries: number } | undefined;
+    return row?.tries ?? 0;
+  }
+
+  /** The Seen updates still unsent NOTE_KEPT_MS after they were due, dropped: their ids. */
+  dropStaleNotes(now: Date): string[] {
+    const rows = this.db.prepare("DELETE FROM job_notes WHERE at < ? RETURNING id").all(new Date(now.getTime() - NOTE_KEPT_MS).toISOString()) as { id: string }[];
+    return rows.map((row) => row.id);
   }
 
   /** A red card whose push never went: its row goes, so the next red run pushes it again. */

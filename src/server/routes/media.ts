@@ -9,10 +9,20 @@ import type { Router } from "./router.js";
  * are recorded as CommandStore stores them.
  */
 export function registerMedia(router: Router, commands: CommandStore): void {
-  const { store, requireSession, now } = router.deps;
+  const { store, requireSession, now, logger } = router.deps;
   commands.recordCards(store.getBoard()?.board.needs ?? [], now().toISOString(), true);
   commands.recordEarlier();
-  router.onClose(store.onBoard((board) => commands.recordCards(board.needs, now().toISOString())));
+  // The board is already written when this hears it: a record that throws is logged, never a 500 whose resend writes the
+  // card again. The next board write that still holds the card records its media; one gone by then is never recorded.
+  router.onClose(
+    store.onBoard((board) => {
+      try {
+        commands.recordCards(board.needs, now().toISOString());
+      } catch (error) {
+        logger.error(`[media] cards' media not recorded after a board write: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }),
+  );
 
   router.on("GET", "/api/media", ({ request, response, url }) => {
     requireSession(request);

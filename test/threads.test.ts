@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CommandStore } from "../src/server/commandstore.js";
 import { UPDATES_ID } from "../src/shared/conversations.js";
@@ -1164,6 +1165,30 @@ describe("thread routes", () => {
       close: () => controller.abort(),
     };
   }
+
+  it("tells every other open app of a thread change when one app's stream write throws", async () => {
+    const id = await owner("hello");
+    const first = await openStream();
+    const second = await openStream();
+    const realWrite = ServerResponse.prototype.write;
+    let thrown = false;
+    const write = vi.spyOn(ServerResponse.prototype, "write").mockImplementation(function (this: ServerResponse, ...args: Parameters<ServerResponse["write"]>) {
+      if (!thrown && String(args[0]).includes("event: thread")) {
+        thrown = true;
+        throw new Error("EPIPE");
+      }
+      return (realWrite as (...rest: typeof args) => boolean).apply(this, args);
+    });
+    try {
+      expect((await send("PATCH", `/api/threads/${id}`, { project: "personal" })).status).toBe(200);
+      expect(thrown).toBe(true);
+      await second.heard(`data: {"id":"${id}","project":"personal","appOnly":true}`);
+    } finally {
+      write.mockRestore();
+      first.close();
+      second.close();
+    }
+  });
 
   it("tells open chat streams about both threads when an ask moves from one to another", async () => {
     const first = await owner("Draft the board deck");

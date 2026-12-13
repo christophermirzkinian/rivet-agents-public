@@ -62,6 +62,7 @@ import { CHAT_CLOSED, isHoldLabel, itemId, keepsBreakingCard, machineReds, NO_PI
 import { createReaders } from "./readers.js";
 import { MAX_NOTES } from "./schema.js";
 import { OpsStore, type PendingAlert, type QueuedPush } from "./store.js";
+import { monotonicClock } from "../timers.js";
 import { alertSummary, buildApps, buildOps, buildTimeline, deployAlerts, downAlerts, isDev, isStale, type Alert, type Owned } from "./view.js";
 
 export const TICK_MS = 60_000;
@@ -78,6 +79,8 @@ export interface OpsDeps {
   databases?: readonly string[];
   fetch: typeof fetch;
   now?: () => Date;
+  /** The monotonic clock the push outbox's retries run on; absent, timers.ts monotonicClock of `now`. */
+  clock?: () => number;
   logger?: Pick<Console, "error">;
   /** The live crew (http.ts), none when its snapshot is stale: a working chat on a PR's branch owns it. */
   workers?: () => readonly Worker[];
@@ -98,7 +101,7 @@ export type Ops = ReturnType<typeof createOps>;
 export function createOps(deps: OpsDeps) {
   const now = deps.now ?? (() => new Date());
   const logger = deps.logger ?? console;
-  const opsStore = new OpsStore(deps.dataDir);
+  const opsStore = new OpsStore(deps.dataDir, { clock: deps.clock ?? monotonicClock(deps.now) });
   const machineHistory = new MachineHistory(deps.dataDir);
   const schedules = new SchedulesStore(deps.dataDir);
   const readers = createReaders({ dataDir: deps.dataDir, opsStore, schedules });
@@ -250,11 +253,13 @@ export function createOps(deps: OpsDeps) {
 
   async function raise(alerts: Alert[]): Promise<void> {
     const at = now();
+    const mono = opsStore.reading();
     const expiresAt = new Date(at.getTime() + ALERT_PUSH_MS);
     opsStore.raiseAlerts(
       alerts.map((alert) => ({ key: alert.key, category: alert.category, payload: alert.payload, expiresAt, owner: alert.owner })),
       at,
       alertSummary,
+      mono,
     );
     await deliverPushes();
   }
@@ -368,6 +373,7 @@ export function createOps(deps: OpsDeps) {
   /** Composes the current slot's briefing once; queues its push when it is not hours late. */
   async function briefingTick(): Promise<Briefing | null> {
     const at = now();
+    const mono = opsStore.reading();
     const slot = currentSlot(at);
     if (opsStore.getBriefing(slot.id)) return null;
     const mac = opsStore.get("mac");
@@ -390,7 +396,7 @@ export function createOps(deps: OpsDeps) {
     );
     const expiresAt = new Date(slot.at.getTime() + PUSH_WINDOW_MS);
     const push: QueuedPush | null = at < expiresAt ? { key: `briefing:${briefing.id}`, category: "briefing", payload: briefingPayload(briefing), expiresAt } : null;
-    if (!opsStore.addBriefing(briefing, push, at)) return null;
+    if (!opsStore.addBriefing(briefing, push, at, mono)) return null;
     await deliverPushes();
     return briefing;
   }

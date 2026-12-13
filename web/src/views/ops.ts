@@ -27,7 +27,7 @@ import { NO_REPO } from "../../../src/shared/repos.js";
 import type { OpsStatusKind } from "../../../src/shared/ops-status.js";
 import { opsStatusKey } from "../../../src/shared/ops-status-key.js";
 import { button, h, keepFocus, type Child } from "../dom.js";
-import { loadPushHealth, pushHealth } from "../push-health.js";
+import { loadPushHealth, pushHealth, pushHealthStale } from "../push-health.js";
 import { brokenPrs, ciCurrent, failingSchedules, flyCurrent, githubCurrent, healthCurrent, macCurrent, opsAge, opsData, readingAge, recordsRead, refreshOps, refreshRecords, watchOps } from "../ops-data.js";
 import { app, changed, go, refresh as refreshBoard, sameSession, setOpsPage, subscribe, type OpsPage } from "../state.js";
 import { costCard, type PillTone } from "./costs.js";
@@ -633,7 +633,7 @@ export function wrongRows(ops: OpsResponse | null, on: WrongBucket | OpsPage, pe
   part(() => {
     const pushOff = pushItem(pushHealth());
     // Push lives in Settings, where it is turned back on.
-    if (pushOff) push(wrongRow("push", "bad", pushOff.title, pushOff.what[0] ?? null, pushOff, () => openSheet("Settings", settings, "Close", undefined, { use: "more.settings" })));
+    if (pushOff) push(wrongRow("push", "bad", pushOff.title, pushOff.what[0] ? `${pushOff.what[0]}${pushHealthStale() ? " · not refreshed" : ""}` : null, pushOff, () => openSheet("Settings", settings, "Close", undefined, { use: "more.settings" })));
   });
   // Red nobody is on first, then what is being fixed, then amber.
   rows.sort((a, b) => SHADE_ORDER[a.tone] - SHADE_ORDER[b.tone] || Number(a.owned) - Number(b.owned));

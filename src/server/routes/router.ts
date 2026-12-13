@@ -24,6 +24,15 @@ export interface RouteContext {
 /** Answers the request, or throws an HttpError; http.ts turns anything else into a 500. */
 export type RouteHandler = (ctx: RouteContext) => Promise<void> | void;
 
+/** addUpdate's answer: 200 or the refusal; a held card added carries `release` (push it) and `takeBack` (remove it; false when it stays). */
+export interface AddedCard {
+  status: number;
+  error?: string;
+  warnings?: string[];
+  release?: () => void;
+  takeBack?: () => boolean;
+}
+
 export interface RouteDeps {
   config: Config;
   store: Store;
@@ -39,18 +48,21 @@ export interface RouteDeps {
   schedules: SchedulesStore;
   /** Never given a secret, a token or a request body. */
   logger: Pick<Console, "error">;
-  /** The clock chat windows are timed by; tests move it. */
+  /** The wall clock: what times are stored as, and where a mark on the monotonic clock starts from; tests move it. */
   now(): Date;
+  /** The monotonic clock holds and retries are timed on (timers.ts monotonicClock): a test's `now` when it injects one. */
+  clock(): number;
   /**
    * Adds an update card as `PUT /api/board/needs/<id>?create=only` does, its push included: 200, or the refusal (409
    * when the id is taken). `replaces`: the pattern of the caller's own ids alone; the cards it matches leave in the same write.
    * `check`: the card checker runs on the card, its warnings returned. `sent`: the card's fields as the chat sent them,
-   * before redaction, for the checker's links rule. `silent`: the card is not pushed.
+   * before redaction, for the checker's links rule. `silent`: the card is not pushed. `held`: not pushed until the
+   * answer's `release` runs; its `takeBack` removes the card instead.
    */
   addUpdate(
     card: { id: string } & Record<string, unknown>,
-    options?: { progress?: boolean; replaces?: RegExp; check?: boolean; sent?: { id: string } & Partial<Need>; silent?: boolean },
-  ): { status: number; error?: string; warnings?: string[] };
+    options?: { progress?: boolean; replaces?: RegExp; check?: boolean; sent?: { id: string } & Partial<Need>; silent?: boolean; held?: boolean },
+  ): AddedCard;
   /** Rivet's line under a card as `rivet card note` puts one (none when the card has left the board), and in its conversation. */
   noteCard(id: string, text: string): void;
   /** Makes the wait cards again after a write outside the board (asks/waits.ts). */

@@ -7,6 +7,7 @@ import { minuteOfDay } from "../shared/when.js";
 import type { HeldBatch, PushCategory, PushGate, PushLevel, PushPayload, RetryCategory } from "./push.js";
 import { RIVET_NAME } from "../shared/names.js";
 import { NOTHING_NEEDS_YOU, needYou } from "../shared/words.js";
+import { SteadyStamps } from "./timers.js";
 
 // See store.ts: node:sqlite goes through createRequire under vitest.
 const nodeRequire = createRequire(import.meta.url);
@@ -127,10 +128,17 @@ function migrate(db: DatabaseSync): void {
 export class QuietStore implements PushGate {
   private readonly db: DatabaseSync;
   private readonly maxPushKeys: number;
+  /**
+   * The digest's retry time (`next_at`) and first failure (`failing_since`) as this process wrote them, so its backoff
+   * and give-up run on the monotonic clock: a wall clock stepped back never stalls held pushes, and a step forward never
+   * gives a batch up unsent.
+   */
+  private readonly digest: SteadyStamps;
 
-  /** `maxPushKeys` is only lowered by tests, so the cap is checked without thousands of writes. */
-  constructor(dataDir: string, { maxPushKeys = MAX_PUSH_KEYS }: { maxPushKeys?: number } = {}) {
+  /** `maxPushKeys` is only lowered by tests, so the cap is checked without thousands of writes; `clock` is the monotonic clock. */
+  constructor(dataDir: string, { maxPushKeys = MAX_PUSH_KEYS, clock }: { maxPushKeys?: number; clock?: () => number } = {}) {
     this.maxPushKeys = maxPushKeys;
+    this.digest = new SteadyStamps(clock);
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, "rivet.sqlite"));
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
@@ -288,7 +296,7 @@ export class QuietStore implements PushGate {
     const settings = this.settings();
     const quiet = inQuiet(settings, now);
     const { dropped, next_at, unsent } = this.meta();
-    if (next_at && Date.parse(next_at) > now.getTime()) return null;
+    if (next_at && Date.parse(next_at) > this.digest.now("next_at", next_at, now.getTime())) return null;
     const held = this.db.prepare("SELECT id, json, key, retry_category FROM held_pushes ORDER BY id ASC").all() as {
       id: number; json: string; key: string | null; retry_category: RetryCategory | null;
     }[];
@@ -312,14 +320,18 @@ export class QuietStore implements PushGate {
 
   /** Removes a delivered batch, or counts a failed try; true when the batch was given up on undelivered. */
   settle(batch: HeldBatch, delivered: boolean, now: Date): boolean {
+    const mono = this.digest.reading();
     const meta = this.meta();
     const failingSince = meta.failing_since ?? now.toISOString();
-    const giveUp = !delivered && now.getTime() - Date.parse(failingSince) >= DIGEST_GIVE_UP_MS;
+    // A first failure is timed from now; a later one from the first, on the clock it was written on.
+    const failingNow = meta.failing_since === null ? now.getTime() : this.digest.now("failing_since", failingSince, now.getTime());
+    const giveUp = !delivered && failingNow - Date.parse(failingSince) >= DIGEST_GIVE_UP_MS;
     if (!delivered && !giveUp) {
       const wait = Math.min(DIGEST_RETRY_MS * 2 ** Math.min(meta.attempts, 20), DIGEST_RETRY_MAX_MS);
-      this.db
-        .prepare("UPDATE held_meta SET attempts = attempts + 1, next_at = ?, failing_since = ? WHERE id = 1")
-        .run(new Date(now.getTime() + wait).toISOString(), failingSince);
+      const nextAt = new Date(now.getTime() + wait).toISOString();
+      this.db.prepare("UPDATE held_meta SET attempts = attempts + 1, next_at = ?, failing_since = ? WHERE id = 1").run(nextAt, failingSince);
+      this.digest.mark("next_at", nextAt, now.getTime(), mono);
+      if (meta.failing_since === null) this.digest.mark("failing_since", failingSince, now.getTime(), mono);
       return false;
     }
     this.db.exec("BEGIN IMMEDIATE");

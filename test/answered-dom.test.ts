@@ -28,6 +28,8 @@ let told: ChatTold = "telling";
 let merged = false;
 /** How many reads of GET /api/answered, and of Send again, fail before one goes through. */
 let answeredFails = 0;
+/** While set, a read of GET /api/answered waits here, answering as the server stood at its sending, until landed. */
+let heldReads: (() => void)[] | null = null;
 let sendFails = 0;
 let againPosts: { id: string; rev: string }[] = [];
 let sendPosts: string[] = [];
@@ -63,6 +65,10 @@ function fakeFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Re
   }
   if (url === "/api/answered") {
     if (answeredFails > 0 && answeredFails--) return Promise.resolve(json({ error: "down" }, 503));
+    if (heldReads) {
+      const answer = json({ cards: answered, reopened } satisfies AnsweredResponse);
+      return new Promise((resolve) => heldReads!.push(() => resolve(answer)));
+    }
     return Promise.resolve(json({ cards: answered, reopened } satisfies AnsweredResponse));
   }
   const again = /^\/api\/board\/needs\/([^/]+)\/again$/.exec(url);
@@ -169,6 +175,7 @@ beforeEach(() => {
   told = "telling";
   merged = false;
   answeredFails = 0;
+  heldReads = null;
   sendFails = 0;
   againPosts = [];
   sendPosts = [];
@@ -302,6 +309,29 @@ describe("Cards › Answered", () => {
     answeredFails = 1;
     await settle(61_000);
     expect(rows().map((one) => one.dataset.card)).toEqual(answered.map((one) => one.card.id));
+    expect(document.querySelector(".ans .reading-stale")?.textContent).toBe(STALE_WORDS);
+    await settle(11_000);
+    expect(document.querySelector(".ans .reading-stale")).toBeNull();
+  });
+
+  it("a list read before Send again's failed read, landing after it, keeps the stale line", async () => {
+    told = "not-told";
+    await signIn();
+    await toAnswered();
+    await reopenRow("banner");
+    heldReads = [];
+    await settle(61_000);
+    expect(heldReads).toHaveLength(1);
+    const older = heldReads[0]!;
+    heldReads = null;
+    answeredFails = 1;
+    band()!.querySelector<HTMLButtonElement>(".ans-send")!.click();
+    await settle();
+    expect(sendPosts).toEqual(["reopen-banner"]);
+    await toAnswered();
+    expect(document.querySelector(".ans .reading-stale")?.textContent).toBe(STALE_WORDS);
+    older();
+    await settle();
     expect(document.querySelector(".ans .reading-stale")?.textContent).toBe(STALE_WORDS);
     await settle(11_000);
     expect(document.querySelector(".ans .reading-stale")).toBeNull();

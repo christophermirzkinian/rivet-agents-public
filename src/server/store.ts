@@ -88,7 +88,6 @@ CREATE TABLE IF NOT EXISTS replies (
   images       TEXT,
   acted_at     TEXT
 );
-CREATE INDEX IF NOT EXISTS replies_pending ON replies (handled, delivered_at, at);
 CREATE INDEX IF NOT EXISTS replies_item ON replies (item_id, at);
 CREATE TABLE IF NOT EXISTS workers (
   id   INTEGER PRIMARY KEY CHECK (id = 1),
@@ -250,9 +249,12 @@ CREATE TABLE IF NOT EXISTS box_pins (
  * Every read of the answers on a request goes through an index, never a scan of them all: the keys a card's answer is
  * read by (REPLY_PR, REPLY_ASK, REPLY_CHAT, word for word), the newest first, the acted-on work queue, and the waits'
  * answers (a wait card's id, matched by LIKE, so NOCASE, or a merge-ready card's kind). Made after migrate(), as some
- * name columns an older database gains there.
+ * name columns an older database gains there. The undelivered answers are read in written order (rowid, which every
+ * index ends with), so their index stops before `at`; it replaces replies_pending, which ended with `at`.
  */
 const REPLY_INDEXES = `
+DROP INDEX IF EXISTS replies_pending;
+CREATE INDEX IF NOT EXISTS replies_undelivered ON replies (handled, delivered_at);
 CREATE INDEX IF NOT EXISTS replies_pr ON replies (json_extract(item, '$.pr'));
 CREATE INDEX IF NOT EXISTS replies_ask ON replies (json_extract(item, '$.askId'));
 CREATE INDEX IF NOT EXISTS replies_chat ON replies (LOWER(json_extract(item, '$.chat')));
@@ -1398,7 +1400,8 @@ export class Store {
   undeliveredReplies(): Reply[] {
     return (
       this.db
-        .prepare("SELECT * FROM replies WHERE delivered_at IS NULL AND handled = 0 ORDER BY at ASC, rowid ASC")
+        // Written order, not `at`: a reply written after the wall clock stepped back must not replay ahead of the one it changes.
+        .prepare("SELECT * FROM replies WHERE delivered_at IS NULL AND handled = 0 ORDER BY rowid ASC")
         .all() as Row[]
     ).map(toReply);
   }

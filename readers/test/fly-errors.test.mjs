@@ -12,6 +12,7 @@ import {
   errorsPass,
   flyApps,
   isError,
+  isProxyEdge,
   issueBody,
   newErrors,
   parseErrors,
@@ -369,6 +370,92 @@ test("errorsPass treats an unsure match to an open issue as not covered", async 
   logs["web-api"].push(entry("2026-10-09T04:00:00Z", "error statement timeout", "error"));
   await errorsPass({ ...d, now: () => later + 61 * 60 * 1000 });
   assert.equal(w.calls.prompts.length, 2, "covered by #12 while it is open");
+});
+
+const PU02_STREAM =
+  "[PU02] could not complete HTTP request to instance: legacy hyper error: client error (SendRequest), caused by: http2 error, caused by: stream error sent by user: unexpected internal error encountered";
+const PU02_TIMEOUT =
+  "[PU02] could not complete HTTP request to instance: legacy hyper error: client error (SendRequest), caused by: connection error, caused by: fly-proxy-p2p/plain/http-multihop: Operation timed out (os error 110)";
+
+test("isProxyEdge knows Fly's proxy edge lines from the app's own", () => {
+  assert.equal(isProxyEdge(PU02_STREAM), true);
+  assert.equal(isProxyEdge(PU02_TIMEOUT), true);
+  // A host Fly cannot reach can be the whole app down, and a line merely quoting a code is the app's own.
+  assert.equal(isProxyEdge("[PR03] could not find a good candidate within 1 attempts at load balancing. last error: [PU03] unreachable worker host. the host may be unhealthy. this is a Fly issue."), false);
+  assert.equal(isProxyEdge("[PR01] no known healthy instances found for route web-api"), false);
+  assert.equal(isProxyEdge("error saving order: upstream said [PU02] could not complete HTTP request"), false);
+  assert.equal(isProxyEdge("error statement timeout"), false);
+});
+
+/** PROXY_BURST, as the reader sets it. */
+const BURST = 10;
+/** An answer calling every signature asked about real, sure and new; `dismiss` makes them not real. */
+const allReal = (dismiss = false) => (input) => ({
+  errors: (input.match(/^\d+(?=\. app )/gm) ?? []).map((k) => ({ k: Number(k), real: !dismiss, open: null, sure: true, title: `Broken ${k}`, steps: [] })),
+});
+
+test("errorsPass files a Fly proxy edge error only in a burst on one app, and the app's own errors from the first", async () => {
+  const dir = tmp();
+  const logs = {
+    "web-api": [entry("2026-10-08T02:00:00Z", PU02_STREAM, "error")],
+    "site": [entry("2026-10-08T02:05:00Z", "error statement timeout", "error")],
+  };
+  const w = world({ issues: [], answer: allReal(), logs });
+  const d = w.deps(dir);
+  // One PU02: never asked about, never filed. The app error seen once is, as before.
+  const first = await errorsPass(d);
+  assert.equal(w.calls.prompts.length, 1);
+  assert.equal(w.calls.prompts[0].match(/^\d+\. app /gm).length, 1);
+  assert.ok(!w.calls.prompts[0].includes("PU02"));
+  assert.deepEqual(first.filed.map((f) => f.app), ["site"]);
+  // The next hour, one short of a burst: nothing to ask.
+  logs["web-api"].push(...Array.from({ length: BURST - 1 }, (_, i) => entry(`2026-10-08T03:0${i}:00Z`, PU02_STREAM, "error")));
+  const short = await errorsPass({ ...d, now: () => NOW + 61 * 60 * 1000 });
+  assert.equal(short.asked, 0);
+  assert.equal(w.calls.prompts.length, 1);
+  // The hour after, a burst split over two kinds of PU02: one ask, one issue, counting them all.
+  logs["web-api"].push(
+    ...Array.from({ length: 6 }, (_, i) => entry(`2026-10-08T04:0${i}:00Z`, PU02_STREAM, "error")),
+    ...Array.from({ length: BURST - 6 }, (_, i) => entry(`2026-10-08T04:1${i}:00Z`, PU02_TIMEOUT, "error")),
+  );
+  const burst = await errorsPass({ ...d, now: () => NOW + 122 * 60 * 1000 });
+  assert.equal(w.calls.prompts.length, 2);
+  assert.match(w.calls.prompts[1], /^1\. app web-api, seen 10 times: \[PU02\] .*stream error/m);
+  assert.equal(w.calls.prompts[1].match(/^\d+\. app /gm).length, 1);
+  assert.deepEqual(burst.filed.map((f) => [f.app, f.count]), [["web-api", BURST]]);
+  assert.match(w.calls.created[1].issue.body, /A burst of Fly proxy errors/);
+  // More of either kind while that issue is open: covered.
+  logs["web-api"].push(...Array.from({ length: BURST }, (_, i) => entry(`2026-10-08T05:0${i}:00Z`, PU02_TIMEOUT, "error")));
+  await errorsPass({ ...d, now: () => NOW + 183 * 60 * 1000 });
+  assert.equal(w.calls.prompts.length, 2);
+  // Hours on, the filed wordings long pruned, a burst of a new PU02 wording is still covered by that open issue.
+  const reset = PU02_STREAM.replace("stream error sent by user", "connection reset by peer");
+  logs["web-api"].push(...Array.from({ length: BURST }, (_, i) => entry(`2026-10-08T09:0${i}:00Z`, reset, "error")));
+  await errorsPass({ ...d, now: () => NOW + 420 * 60 * 1000 });
+  assert.equal(w.calls.prompts.length, 2);
+});
+
+test("errorsPass counts a PU02 burst an ask cut in two, and a burst judged noise sets every kind aside", async () => {
+  const dir = tmp();
+  const logs = { "web-api": [] };
+  const w = world({ issues: [], answer: allReal(true), logs });
+  const d = w.deps(dir);
+  const at = (/** @type {number} */ min) => ({ ...d, now: () => NOW + min * 60 * 1000 });
+  // Six in the pass that asks, six in the next: each side alone is under a burst.
+  logs["web-api"].push(...Array.from({ length: 6 }, (_, i) => entry(`2026-10-08T02:2${i}:00Z`, PU02_STREAM, "error")));
+  assert.equal((await errorsPass(at(0))).asked, 0);
+  logs["web-api"].push(...Array.from({ length: 6 }, (_, i) => entry(`2026-10-08T02:3${i}:00Z`, PU02_TIMEOUT, "error")));
+  await errorsPass(at(10));
+  const next = await errorsPass(at(61));
+  assert.equal(next.asked, 1, "twelve within ten minutes is a burst");
+  assert.match(w.calls.prompts[0], /seen 12 times/, "the count is the burst's hour, both sides of the ask");
+  // Judged noise: every kind is set aside for the day, a wording not seen before included.
+  logs["web-api"].push(
+    ...Array.from({ length: BURST }, (_, i) => entry(`2026-10-08T03:4${i}:00Z`, PU02_STREAM, "error")),
+    entry("2026-10-08T03:50:00Z", PU02_STREAM.replace("stream error sent by user", "connection reset by peer"), "error"),
+  );
+  assert.equal((await errorsPass(at(122))).asked, 0);
+  assert.equal(w.calls.created.length, 0);
 });
 
 test("errorsPass reads nothing at the ceiling, and a dry run files and saves nothing", async () => {

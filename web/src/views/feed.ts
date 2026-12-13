@@ -24,7 +24,7 @@ import {
   type Action,
   type Answer,
 } from "../feed-logic.js";
-import { freshPrs, opsData } from "../ops-data.js";
+import { freshPrs, opsData, refreshStatuses } from "../ops-data.js";
 import * as outbox from "../outbox.js";
 import { setSignedInByCode, signedInByCode, StaleSession } from "../session.js";
 import {
@@ -39,6 +39,7 @@ import {
   macOffline,
   navigated,
   navStamp,
+  readAgain,
   refresh as refreshBoard,
   saveLater,
   saveMinimised,
@@ -61,7 +62,8 @@ import { decideUp } from "./decide-sheet.js";
 import { closeLightbox } from "./lightbox.js";
 import { leaveOverlays } from "./navigation.js";
 import { shownText, TYPED, TYPED_LABEL, typedEnd } from "../rivet-words.js";
-import { clearWords } from "./progress-mark.js";
+import { asksUnread, clearWords, recordsUnread } from "./progress-mark.js";
+import { failedWords } from "./reading.js";
 import { closeSheet, openSheet } from "./sheet.js";
 import { clearUndo, flash, showUndo } from "./toast.js";
 import { closeWorkerSheet, openChatSheet } from "./worker-sheet.js";
@@ -217,6 +219,7 @@ function topCard(need: ServedNeed, minimisable = false, sheet = false): HTMLElem
   const meta = need.chat ? chatName(need.chat) : "";
   const since = maybeWhen(need.since);
   const thread = app.cardThreads.get(need.id);
+  const threads = threadsRead(need.id, thread);
   const rec = (option: (typeof options)[number]) => !!option.recommended;
   // In the phone's Decide sheet the card fills it: its tools are in the sheet's ⋯ menu (cardMenu), its grey line leads,
   // its media is a stage, and its answers are the card's last thing over the say-line.
@@ -259,7 +262,7 @@ function topCard(need: ServedNeed, minimisable = false, sheet = false): HTMLElem
                   class: "card-thread",
                   attrs: {
                     type: "button",
-                    "aria-label": `Round ${thread.round} of the conversation ${thread.titleTyped ? shownText(h("span", {}, ...typedEnd(thread.title, thread.titleTyped))) : thread.title}. Open the conversation.`,
+                    "aria-label": `Round ${thread.round} of the conversation ${thread.titleTyped ? shownText(h("span", {}, ...typedEnd(thread.title, thread.titleTyped))) : thread.title}.${threads === "stale" ? " Not refreshed." : ""} Open the conversation.`,
                     "data-use": "cards.thread.open",
                     // Its label's other words are fixed and never the old name: the owner's words in its title are heard as typed.
                     ...(thread.titleTyped ? { [TYPED_LABEL]: "" } : {}),
@@ -268,8 +271,11 @@ function topCard(need: ServedNeed, minimisable = false, sheet = false): HTMLElem
                 },
                 `Round ${thread.round} · `,
                 ...typedEnd(thread.title, thread.titleTyped),
+                threads === "stale" ? THREAD_STALE : null,
               )
-            : null,
+            : threads === "unread"
+              ? h("span", { class: "card-thread is-unread", attrs: { role: "status" } }, THREAD_UNREAD, " ", button("Try again", () => void readAgain(), "ghost card-thread-retry", false, "cards.thread.retry"))
+              : null,
           h("div", { class: "head-tools" }, minimisable ? minimiseButton(need, "top") : null, isUpdate(need) ? null : rejectButton(need)),
         ),
     h(
@@ -393,9 +399,24 @@ function minimiseButton(need: ServedNeed, where: "top" | "bottom"): HTMLElement 
   return small;
 }
 
+/** A card's thread line over a failed read of the threads: its end over the last read, or its words with none read. */
+const THREAD_STALE = " · not refreshed";
+const THREAD_UNREAD = failedWords("its conversation");
+
+/**
+ * A failed read of the cards' threads: "stale" over a card's thread last read, "unread" for a card the last good read
+ * did not cover (none read, or the card came after it: in no thread and its thread unknown look the same), else null.
+ */
+function threadsRead(card: string, thread: unknown): "stale" | "unread" | null {
+  if (!app.cardThreadsFailed) return null;
+  if (thread) return "stale";
+  return app.cardThreadsRead && app.cardThreadsCovered.has(card) ? null : "unread";
+}
+
 /** The phone Decide sheet's ⋯ menu rows for the open card: the tools its head held, each doing what that tool did. */
 export function cardMenu(need: ServedNeed): HTMLElement[] {
   const thread = app.cardThreads.get(need.id);
+  const threads = threadsRead(need.id, thread);
   const row = (icon: string, word: string, then: () => void, use: string, variant = "", aside?: string) =>
     button([svg(icon, "menu-icon"), h("span", { class: "menu-word" }, word), aside ? h("small", { class: "menu-aside" }, aside) : null], then, `decide-menu-row ${variant}`.trim(), false, use);
   const message = messageButton(need, `Message ${agentName()}`);
@@ -403,7 +424,11 @@ export function cardMenu(need: ServedNeed): HTMLElement[] {
   return [
     message,
     cardShareButton(need, "decide-menu-row"),
-    thread ? row(ICONS.list, "Conversation", () => openConversation(thread.thread), "cards.thread.open", "menu-thread", `Round ${thread.round}`) : null,
+    thread
+      ? row(ICONS.list, "Conversation", () => openConversation(thread.thread), "cards.thread.open", "menu-thread", `Round ${thread.round}${threads === "stale" ? ", not refreshed" : ""}`)
+      : threads === "unread"
+        ? row(ICONS.list, THREAD_UNREAD, () => void readAgain(), "cards.thread.retry", "menu-thread is-unread", "Try again")
+        : null,
     // The next card slides in under the menu's foot, where its answers sit: a second tap is held, as after an answer.
     row(MINUS, "Put it aside", () => (lockTaps(), minimise(need)), "cards.minimise", "menu-aside-card"),
     // An update takes only Seen or words (http.ts), so it has no Reject.
@@ -1459,13 +1484,9 @@ const cheerShown = (minimised: number) => cheering() && !minimised;
 /** Rivet's words on All clear: Home's word for Ops, or the cheer while it is on; `minimised` is the count Cards shows. */
 function clearShown(minimised: number): ReturnType<typeof clearWords> {
   const words = clearWords(minimised);
-  if (!cheerShown(minimised)) return words;
-  return {
-    ...words,
-    mood: "happy",
-    title: "You cleared them all!",
-    lede: words.mood === "happy" ? NOTHING_NEEDS_YOU : words.lede,
-  };
+  // Only the plain clear cheers: the alarm, or who is on what unread, keeps its own words and face.
+  if (!cheerShown(minimised) || words.mood !== "happy") return words;
+  return { ...words, title: "You cleared them all!", lede: NOTHING_NEEDS_YOU };
 }
 
 /** A burst of confetti behind Rivet, inside his own box; a redraw mid-burst carries on from where it was. */
@@ -1488,20 +1509,25 @@ function confetti(): HTMLElement {
 }
 
 /**
- * Rivet happy over "You cleared them all!" while the cheer is on, for the Decide pane that just showed the last card;
- * null once it is over, or while `minimised` cards still wait.
+ * Rivet happy over "You cleared them all!" while the cheer is on, for the Decide pane that just showed the last card
+ * (with the alarm on or who is on what unread, his own words and face, no confetti); null once it is over, or while
+ * `minimised` cards still wait.
  */
 export function cheerView(minimised: number): HTMLElement | null {
   if (!cheerShown(minimised)) return null;
   const words = clearShown(minimised);
   const art = rivet(words.mood, { size: 150, glow: true, className: "clear-art clear-rivet" });
+  const party = words.mood === "happy" && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
   return h(
     "section",
     { class: "clear" },
-    h("div", { class: "clear-cheer" }, window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? null : confetti(), art),
+    h("div", { class: "clear-cheer" }, party ? confetti() : null, art),
     h("h2", { class: "clear-title" }, words.title),
     words.lede ? h("p", { class: "clear-lede" }, words.lede) : null,
+    recordsUnread(words) ? button("Try again", () => refreshStatuses(), "primary clear-retry", false, "cards.records.retry") : null,
     words.agents ? h("p", { class: "clear-agents" }, words.agents) : null,
+    // With no asks' counts ever read, the line above says it couldn't load them: Try again reads them now.
+    asksUnread() ? button("Try again", () => void readAgain(), "primary clear-retry", false, "cards.asks.retry") : null,
     words.parked ? h("p", { class: "clear-agents clear-parked" }, words.parked) : null,
   );
 }

@@ -93,6 +93,11 @@ export const app = {
   workersAt: null as number | null,
   /** Card id → the thread it belongs to and its round there; a card in no thread is absent. */
   cardThreads: new Map<string, CardThread>(),
+  /** Whether a list of the cards' threads has been read: none read and none in a thread look the same. */
+  cardThreadsRead: false,
+  /** The board's cards at the last good read of their threads: one that came after has no thread known either way. */
+  cardThreadsCovered: new Set<string>(),
+  cardThreadsFailed: false,
   /** itemId → its latest reply. */
   replies: new Map<string, Reply>(),
   /** clientIds of the replies the server has, from the last successful load. */
@@ -357,6 +362,9 @@ export function resetSession(): void {
   app.workers = null;
   app.workersAt = null;
   app.cardThreads.clear();
+  app.cardThreadsRead = false;
+  app.cardThreadsCovered = new Set();
+  app.cardThreadsFailed = false;
   clearTimeout(lapseTimer);
   app.replies.clear();
   app.landed.clear();
@@ -377,6 +385,9 @@ export function resetSession(): void {
   app.chatFocus = null;
   app.chatUnread = 0;
   app.chatUnreadStale = false;
+  // Turns run on across sessions, so an older session's read still loses; its failures and changes go.
+  unreadStaleAt = 0;
+  unreadLocal = [];
   app.notice = null;
   app.device = null;
   app.dataRev = 0;
@@ -453,7 +464,7 @@ let shownSignature = "";
 
 // A worker's output clock ticks on every bridge snapshot while its terminal runs; the Feed shows its state, not that clock.
 function feedSignature(): string {
-  return JSON.stringify([app.board, [...app.replies.values()], [...app.cardThreads.values()], app.status?.bridge.connected ?? null, app.chatUnread, app.summary, app.workers?.workers.map(({ lastOutputAt: _output, ...shown }) => shown) ?? null, app.workers?.pushQueue ?? null, app.workers?.reviews ?? null, app.summaryFailed, app.chatsFailed, app.workersFailed]);
+  return JSON.stringify([app.board, [...app.replies.values()], [...app.cardThreads.values()], app.status?.bridge.connected ?? null, app.chatUnread, app.summary, app.workers?.workers.map(({ lastOutputAt: _output, ...shown }) => shown) ?? null, app.workers?.pushQueue ?? null, app.workers?.reviews ?? null, app.summaryFailed, app.chatsFailed, app.workersFailed, app.cardThreadsRead, app.cardThreadsFailed]);
 }
 
 /** No answer at all, a timeout or a server error: the Feed says it cannot reach the server. */
@@ -479,6 +490,54 @@ let readApplied = 0;
 const landedSince = new Map<string, Reply>();
 /** The newest read whose board loaded and was applied. */
 let boardApplied = 0;
+/**
+ * The Chat badge's counts in the order they were read: the board's read and Chat's list read take a turn when they
+ * are sent. A count read earlier never writes over one read later, whichever lands first, and the badge reads as not
+ * refreshed while a read sent after the count it shows has failed (`unreadStaleAt`), whichever lands first.
+ */
+let unreadTurns = 0;
+let unreadApplied = 0;
+let unreadStaleAt = 0;
+/**
+ * Chat's own changes to the count (a line read, a reply in), each with the turn it was made at. A change moves the
+ * count shown, never its turn: its count is no newer than the one it moves. A count read before the change lands with
+ * the change added; one read after it already holds it.
+ */
+let unreadLocal: { turn: number; delta: number }[] = [];
+
+/** A turn for a count of the Chat badge about to be read (setChatUnread, chatUnreadFailed). */
+export const unreadTurn = (): number => ++unreadTurns;
+
+/**
+ * The Chat badge's count read at `turn`, unless a count read later is already shown; true when it is applied. It is
+ * current unless a read sent after it failed.
+ */
+export function setChatUnread(count: number, turn: number): boolean {
+  if (turn < unreadApplied) return false;
+  unreadApplied = turn;
+  unreadLocal = unreadLocal.filter((change) => change.turn > turn);
+  app.chatUnread = Math.max(0, unreadLocal.reduce((sum, change) => sum + change.delta, count));
+  app.chatUnreadStale = unreadStaleAt > turn;
+  return true;
+}
+
+/** A read of the Chat badge's count sent at `turn` failed: the count shown is stale unless it was read after; true when the mark changed. */
+export function chatUnreadFailed(turn: number): boolean {
+  unreadStaleAt = Math.max(unreadStaleAt, turn);
+  const stale = unreadStaleAt > unreadApplied;
+  if (stale === app.chatUnreadStale) return false;
+  app.chatUnreadStale = stale;
+  return true;
+}
+
+/** Chat's own change to the Chat badge's count, made at `turn` (now) on top of the count shown; true when the count moved. */
+export function shiftChatUnread(delta: number, turn: number): boolean {
+  if (!delta) return false;
+  unreadLocal.push({ turn, delta });
+  const was = app.chatUnread;
+  app.chatUnread = Math.max(0, was + delta);
+  return app.chatUnread !== was;
+}
 
 /** An answer the server holds: the card counts as answered by it until a read lists it or a newer one. */
 export function replyLanded(reply: Reply): void {
@@ -529,6 +588,8 @@ export async function readFreshBoard(): Promise<boolean> {
 export async function refresh(): Promise<boolean> {
   let loaded = false;
   const read = ++reads;
+  // The Chat badge's count this read brings is as old as its sending.
+  const unreadAt = unreadTurn();
   const current = sameSession();
   if (!app.board?.board && slowTimer === undefined && !app.slowRead)
     slowTimer = setTimeout(() => {
@@ -544,7 +605,7 @@ export async function refresh(): Promise<boolean> {
       api.getReplies(),
       // The crew is extra: its failure never fails the board.
       api.getWorkers().catch(() => null),
-      // So are the cards' threads: a card without one shows no thread line.
+      // So are the cards' threads: a failed read keeps the last, and the card says so.
       api.getCardThreads().catch(() => null),
       // And the Chat tab's badge.
       getConversations().catch(() => null),
@@ -566,9 +627,16 @@ export async function refresh(): Promise<boolean> {
     // A crew back after a lapse is new to the Feed even when its chats are unchanged: In progress counts them again.
     const crewRead = Array.isArray(workers?.workers);
     const crewBack = workers && crewRead ? crewLoaded(workers) : false;
-    if (links) app.cardThreads = new Map(links.cards.map((link) => [link.card, link]));
-    if (typeof conversations?.unread === "number") app.chatUnread = conversations.unread;
-    app.chatUnreadStale = typeof conversations?.unread !== "number";
+    const threadsRead = Array.isArray(links?.cards);
+    if (links && threadsRead) {
+      app.cardThreads = new Map(links.cards.map((link) => [link.card, link]));
+      app.cardThreadsRead = true;
+      app.cardThreadsCovered = new Set(board.board?.needs.map((need) => need.id));
+    }
+    app.cardThreadsFailed = !threadsRead;
+    // A failed count marks the badge stale only when the count it shows was read earlier.
+    if (typeof conversations?.unread === "number") setChatUnread(conversations.unread, unreadAt);
+    else chatUnreadFailed(unreadAt);
     // An answer without the shape it should have is a failed read, never a good one.
     const summaryRead = !!summary?.asks && typeof summary.asks === "object";
     const chatsRead = typeof chats?.line?.line === "string";
@@ -628,7 +696,12 @@ export async function refresh(): Promise<boolean> {
     }
     // Rivet Cloud's machine is asleep, or capped (rivet-sleep.ts shows that): no failure, and none at every poll.
     if (isAsleep()) return false;
-    if (read < readApplied) return false;
+    // Its Chat badge count is not shown, whatever its own read said: the badge is not refreshed unless read later.
+    const staled = chatUnreadFailed(unreadAt);
+    if (read < readApplied) {
+      if (staled) changed();
+      return false;
+    }
     readApplied = read;
     app.notice = describe(error);
     if (navigator.onLine === false) app.offline = "offline";

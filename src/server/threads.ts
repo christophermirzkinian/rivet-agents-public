@@ -278,6 +278,15 @@ export function filedProject(row: Pick<ThreadRow, "rivetProject" | "aiProject">,
   return row.rivetProject ?? (ask ? askProject(ask) : null) ?? row.aiProject;
 }
 
+/**
+ * A thread's folder and Rivet's filing, from its row and its ask alone (no status is worked out): your Move stands
+ * even when it left the project empty (Unsorted). summarize and the app-only reads use it alike.
+ */
+export function threadPlace(row: Pick<ThreadRow, "movedAt" | "project" | "rivetProject" | "aiProject">, ask: Ask | undefined): { project: ThreadProject | null; filed: ThreadProject | null } {
+  const filed = filedProject(row, ask);
+  return { project: row.movedAt !== null ? row.project : filed, filed };
+}
+
 /** A thread's name on the conversation list: the owner's rename, else Rivet's title, else the titler's, else its first line. */
 export function rowTitle(row: Pick<ThreadRow, "ownerTitle" | "title" | "aiTitle" | "rootText" | "rootImages" | "rootFiles">): string {
   return row.ownerTitle ?? row.title ?? row.aiTitle ?? threadTitle(row.rootText, { images: row.rootImages, files: row.rootFiles });
@@ -302,7 +311,7 @@ export function summarize(row: ThreadRow, ask: Ask | undefined, now: Date, facts
     question: row.lastFrom === "rivet" && row.lastAsks && now.getTime() - Date.parse(row.lastWordAt) <= QUESTION_MAX_AGE_MS ? row.lastWordAt : null,
     lastOwnerAt: row.lastOwnerAt,
   });
-  const filed = filedProject(row, ask);
+  const { project, filed } = threadPlace(row, ask);
   const typed = titleTyped(row);
   return {
     id: row.id,
@@ -313,8 +322,7 @@ export function summarize(row: ThreadRow, ask: Ask | undefined, now: Date, facts
     ...(pr !== undefined ? { statusPr: pr } : {}),
     ...(chat !== undefined ? { statusChat: chat } : {}),
     ...(card !== undefined ? { statusCard: card } : {}),
-    // Your Move stands even when it left the project empty (Unsorted).
-    project: row.movedAt !== null ? row.project : filed,
+    project,
     ...(filed !== null ? { filed } : {}),
     tag: row.tag,
     ball: ballOf(status),

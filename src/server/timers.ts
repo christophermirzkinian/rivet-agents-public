@@ -39,3 +39,59 @@ export function guardedInterval(
   timer.unref();
   return timer;
 }
+
+/** The monotonic clock holds and retries are timed on: performance.now, or the wall clock a test injects (`now`) for both. */
+export function monotonicClock(now?: () => Date): () => number {
+  return now ? () => now().getTime() : () => performance.now();
+}
+
+/**
+ * Stored wall times read on the monotonic clock while this process runs. A time this process writes is marked with the
+ * wall time it was written at and performance.now then; read back, it is compared with that wall time moved on by
+ * performance.now since, so a wall clock stepped back never stretches a hold, retry or deadline timed from it and a
+ * step forward never cuts one short. A stored time with no mark here (one from before a restart, or one another path
+ * has written since) is compared with the wall clock, unless its store marks it when first read. With no `clock`
+ * nothing is marked and every time is read on the wall clock: a store a test drives with its own wall times.
+ */
+export class SteadyStamps {
+  private readonly marks = new Map<string, { value: string | number; wall: number; mono: number }>();
+
+  constructor(private readonly clock?: () => number) {}
+
+  /** The monotonic clock now, to read beside the wall clock when a time is taken (undefined with no clock). */
+  reading(): number | undefined {
+    return this.clock?.();
+  }
+
+  /**
+   * `key`'s stored time now holds `value`, written when the wall clock read `wall` and the monotonic clock `mono` (its
+   * reading() then). Pass `mono` read with `wall`: one read later, after the write, would pair the wall time with a
+   * later monotonic one, so the time read back lags by the gap and every hold timed from the mark runs long by it.
+   */
+  mark(key: string, value: string | number, wall: number, mono: number | undefined): void {
+    if (this.clock && mono !== undefined) this.marks.set(key, { value, wall, mono });
+  }
+
+  /**
+   * The wall time to compare `key`'s stored `value` with: moved on monotonically from its mark, else `wall`. Pass `mono`
+   * read with `wall` (reading()) when work ran since: read here instead, the time is that much later than `wall`.
+   */
+  now(key: string, value: string | number | null | undefined, wall: number, mono?: number): number {
+    const mark = this.marks.get(key);
+    return this.clock && mark !== undefined && value != null && mark.value === value ? mark.wall + ((mono ?? this.clock()) - mark.mono) : wall;
+  }
+
+  /** True when `key` is marked as holding `value`. */
+  has(key: string, value: string | number): boolean {
+    return this.marks.get(key)?.value === value;
+  }
+
+  forget(key: string): void {
+    this.marks.delete(key);
+  }
+
+  /** Drops the mark of every key `keep` says no to. */
+  prune(keep: (key: string) => boolean): void {
+    for (const key of [...this.marks.keys()]) if (!keep(key)) this.marks.delete(key);
+  }
+}

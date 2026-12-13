@@ -17,12 +17,12 @@ import type { Worker } from "../../../src/shared/workers.js";
 import { PROJECTS, WORKSHOPS, type Workshop } from "../../../src/shared/workshops.js";
 import * as api from "../api.js";
 import { pinBox } from "./box-pin.js";
-import { h, ICONS, svg } from "../dom.js";
+import { button, h, ICONS, svg } from "../dom.js";
 import { TYPED, typedLine } from "../rivet-words.js";
 import { rivet } from "../rivet/rivet.js";
 import { mediaName } from "./card-media.js";
 import { fetchDocument } from "./documents.js";
-import { opsData, watchStatuses } from "../ops-data.js";
+import { opsData, refreshStatuses, watchStatuses } from "../ops-data.js";
 import { app, changed, crewLapsed, macOffline, subscribe } from "../state.js";
 import { showLine } from "./chat.js";
 import {
@@ -44,6 +44,7 @@ import { leaveOverlays } from "./navigation.js";
 import { openRecord } from "./ops-plan.js";
 import { STATE_LABEL } from "./ops-status.js";
 import { prHref } from "./queue-cards.js";
+import { failedWords, STALE_WORDS } from "./reading.js";
 import { closeTallSheet, openTallSheet } from "./sheet.js";
 import { liveLog } from "./worker-sheet.js";
 import { askTime, watchAsks } from "./your-asks.js";
@@ -434,6 +435,8 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
     const unread = answeredState === "reading" ? "Reading its cards…" : answeredState === "failed" ? "Could not read its cards. Trying again shortly." : null;
     // A chat with no ask of its own shows its ops record first, before an ask that only names its PR.
     const record = own || mapRow ? undefined : opsRecordOf(w, opsData.statuses ?? []);
+    // Its record's read failed: with none read the Description says it couldn't load, never that there is none.
+    const records = own || mapRow || !opsData.statusesFailed ? null : opsData.statusesLoaded ? "stale" : "failed";
     const prsOnly = !linked.length && !record ? facts.prs : [];
     // A map row's doing text is its PR's number and title; a chat's is its own words, never the PR's.
     const prTitle = w.id.includes(":") ? facts.worker.what?.replace(/^#\d+ /, "") : undefined;
@@ -463,6 +466,7 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
       prNumber,
       linked.map((one) => [one.id, one.words, one.wordsTyped, one.why, one.who, one.createdAt, one.source, one.replyId, one.issue, linkedPrs(one, facts.worker, facts.chats ?? [], facts.merged ?? [])]),
       record,
+      records,
       prsOnly,
       prTitle,
       plan,
@@ -476,14 +480,23 @@ export function openChatPeek(w: Worker, read: () => PeekFacts | null, first: Pee
     descriptionAside.textContent =
       linked.length > 1 ? `${linked.length} asks` : first ? (first.why || !first.wordsTyped ? "the ask" : "your words") : problem ? (FROM_WORDS[problem.from] ?? "") : "";
     const chipsLine = prsOnly.length ? h("p", { class: "peek-sources" }, ...prsOnly.map((pr) => prChip(pr.number, pr.repo))) : null;
+    const recordsNote =
+      records === "failed"
+        ? [h("p", { class: "peek-unread", attrs: { role: "status" } }, failedWords("who is on what")), button("Try again", () => refreshStatuses(), "ghost peek-retry", false, "desks.chat.records.retry")]
+        : records === "stale"
+          ? [h("p", { class: "reading-stale", attrs: { role: "status" } }, STALE_WORDS)]
+          : [];
     description.replaceChildren(
+      ...recordsNote,
       ...(linked.length || record
         ? [...(record ? [recordView(record, w.repo || undefined)] : []), ...linked.map((one) => askView(one, facts))]
         : problem
           ? [h("p", {}, problem.text), chipsLine].flatMap((one) => (one ? [one] : []))
           : prsOnly.length
             ? [prTitle ? h("p", {}, prTitle) : null, empty("No description yet: no ask is linked, and its PR has no Problem or Why section."), chipsLine].flatMap((one) => (one ? [one] : []))
-            : [empty("No description yet: no ask is linked, and no ticket was set from its brief.")]),
+            : records === "failed"
+              ? []
+              : [empty("No description yet: no ask is linked, and no ticket was set from its brief.")]),
     );
     const current = steps.find((step) => step.state === "now");
     progress.replaceChildren(

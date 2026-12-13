@@ -14,6 +14,7 @@ import * as feed from "./feed.js";
 import * as more from "./more.js";
 import * as ops from "./ops.js";
 import { planBox } from "./plan-lock.js";
+import { clearWords } from "./progress-mark.js";
 import { parked } from "./ops-status.js";
 import { afterFirstFrame, afterSlide, closeTallSheet, leaveTallSheet, openTallSheet, swipeOpens } from "./sheet.js";
 import { mountPaperTown } from "./town-paper.js";
@@ -90,8 +91,8 @@ export function unmount(): void {
 let face: HTMLElement | null = null;
 let lineEl: HTMLElement | null = null;
 
-/** Happy once a board has been read; the desk's neutral face while it reads or cannot (progress-mark.ts clearWords). */
-const readMood = (): Mood => (boardRead() === "loaded" ? "happy" : "thinking");
+/** The desk's face (progress-mark.ts clearWords): never happy over the alarm, an unread board or who is on what unread. */
+const readMood = (): Mood => clearWords().mood;
 
 /** The band's middle: Rivet's face and name. */
 export function title(): HTMLElement {
@@ -344,6 +345,7 @@ function openTabSheet(id: TabSheet): void {
 
 function openRivet(onClose: () => void): void {
   const host = h("div", { class: "home-chat" });
+  let stopFace = (): void => {};
   openTallSheet(
     agentName(),
     {
@@ -351,13 +353,23 @@ function openRivet(onClose: () => void): void {
         // What the push watcher counts as on screen (push.ts watchViewing): the conversation open in here.
         el.closest(".sheet")?.setAttribute("data-shows-chat", "");
         const title = h("span", { class: "home-sheet-title" });
-        el.replaceChildren(head(title, rivet("happy", { size: 36, className: "home-sheet-face" })), host);
+        const look = rivet(readMood(), { size: 36, className: "home-sheet-face" });
+        el.replaceChildren(head(title, look), host);
+        // His face follows the band's while the sheet is open: a read that fails, or the alarm, changes it here too.
+        const paintFace = () => {
+          if (!look.classList.contains(`is-${readMood()}`)) setMood(look, readMood());
+        };
+        const stops = [subscribe(paintFace), watchOps(paintFace)];
+        stopFace = () => stops.forEach((stop) => stop());
         chat.mount(host, afterFirstFrame);
         // One head row: his face, the chat's own title and Read aloud, then Close.
         const chatHead = host.querySelector(".chat-head");
         if (chatHead) title.replaceWith(chatHead);
       },
-      unmount: () => chat.unmount(),
+      unmount: () => {
+        stopFace();
+        chat.unmount();
+      },
     },
     { className: "home-sheet rivet-sheet", onClose, historyDepth: chat.historyDepth, use: "floor.rivet" },
   );

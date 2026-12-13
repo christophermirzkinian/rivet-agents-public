@@ -3,10 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpsResponse } from "../src/shared/ops.js";
 import { opsData, resetOps } from "../web/src/ops-data.js";
 import { endSession } from "../web/src/session.js";
-import { app } from "../web/src/state.js";
+import { app, subscribe } from "../web/src/state.js";
 import { planBody } from "../web/src/views/ops-plan.js";
 import { STALE_WORDS } from "../web/src/views/reading.js";
-import { holdStatusLine, releaseStatusLine, schedulesRead, statusParts } from "../web/src/views/status-line.js";
+import { holdStatusLine, refreshSchedules, releaseStatusLine, schedulesRead, statusParts } from "../web/src/views/status-line.js";
 
 // The schedules Plan reads while the status line is held: no screen draws that line, so a failed read shows on Plan,
 // never as a healthy plan, with no list read or over the last one.
@@ -17,6 +17,8 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 
 let up = false;
 let held = false;
+/** While set, a schedules read waits here until the test lands it. */
+let waiting: ((response: Response) => void)[] | null = null;
 
 /** Plan as Progress draws it, in a page of its own. */
 function planPage(): HTMLElement {
@@ -35,12 +37,15 @@ beforeEach(() => {
   endSession();
   resetOps();
   up = false;
+  waiting = null;
   app.tab = "progress";
   app.board = null;
   app.workers = { at: new Date(NOW).toISOString(), workers: [], pushQueue: [] };
   opsData.ops = {} as OpsResponse;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-    String(input) === "/api/schedules" ? (up ? json({ at: null, stale: false, items: [] }) : json({ error: "down" }, 503)) : new Promise<Response>(() => {}),
+    String(input) === "/api/schedules" && waiting
+      ? new Promise<Response>((resolve) => waiting!.push(resolve))
+      : String(input) === "/api/schedules" ? (up ? json({ at: null, stale: false, items: [] }) : json({ error: "down" }, 503)) : new Promise<Response>(() => {}),
   ));
 });
 afterEach(() => {
@@ -88,6 +93,32 @@ describe("the schedules on Plan when their read fails", () => {
     const page = planPage();
     expect(page.querySelector(".plan-unread")?.textContent).toBe("Couldn't load who is on what.");
     expect(page.querySelector(".reading-stale")?.textContent).toBe(STALE_WORDS);
+  });
+
+  it("still says the plan is old when a read sent before the failed one lands after it", async () => {
+    waiting = [];
+    hold();
+    await settleReads();
+    expect(waiting).toHaveLength(1);
+    const older = waiting[0]!;
+    waiting = null;
+    refreshSchedules();
+    await settleReads();
+    expect(schedulesRead()).toBe("failed");
+
+    // Plan redraws on a change, not a paint of the line: it goes from "couldn't load" to the old list.
+    let redraws = 0;
+    const unsubscribe = subscribe(() => (redraws += 1));
+    older(json({ at: null, stale: false, items: [] }));
+    await settleReads();
+    unsubscribe();
+    expect(schedulesRead()).toBe("stale");
+    expect(redraws).toBeGreaterThan(0);
+
+    up = true;
+    refreshSchedules();
+    await settleReads();
+    expect(schedulesRead()).toBeNull();
   });
 
   it("names both reads in one line when the records fail beside the schedules", async () => {

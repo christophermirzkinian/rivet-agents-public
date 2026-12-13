@@ -41,7 +41,25 @@ import type { CommandStore, ThreadRow } from "../commandstore.js";
 import { prStageKey } from "../conversations.js";
 import { needRev, openBoard } from "../http.js";
 import { decodeSegment, hasBearer, HttpError, json, readJson, requireBearer, requireSameOrigin } from "../httputil.js";
-import { allAsksByThread, asksByThread, cardOwner, cardThreads, liveState, openCounts, parsePrKey, statusFacts, summarize, threadLinks, threadSteps, type CardItem, type LiveState, type ThreadLinks } from "../threads.js";
+import {
+  allAsksByThread,
+  asksByThread,
+  cardOwner,
+  cardThreads,
+  liveState,
+  openCounts,
+  parsePrKey,
+  rowTitle,
+  statusFacts,
+  summarize,
+  threadLinks,
+  threadPlace,
+  threadSteps,
+  titleTyped,
+  type CardItem,
+  type LiveState,
+  type ThreadLinks,
+} from "../threads.js";
 import { deriveWorkers } from "../workers.js";
 import { parseRedacted } from "../redact.js";
 import type { Router } from "./router.js";
@@ -57,19 +75,34 @@ const REPLIES_READ = 500;
 /** Questions threadMentions keeps answers to: the list's, and a few opened threads'. */
 const MENTIONS_MEMO_MAX = 16;
 
-/** What the conversation routes read through the threads': every thread worked out, and one thread's detail. */
+/**
+ * What the conversation routes read through the threads': every thread worked out, or only what card ownership or the
+ * folders need (each read is one state of the stores: a move reads before and after apart), and one thread's detail.
+ */
 export interface ThreadsApi {
-  /** `answering`: a card just answered, still counted as live so what its owner names of it still counts. */
-  summaries: (opened?: string, answering?: CardItem) => {
+  summaries: (opened?: string) => {
     rows: ReturnType<CommandStore["threadRows"]>;
     threads: ThreadSummary[];
+    /** Each thread's newest ask. */
+    asks: Map<string, Ask>;
     links: Map<string, ThreadLinks>;
     appOnly: string[];
     owner: (item: CardItem) => { thread: string; strength: number } | null;
     /** Threads with an unanswered card filed in them (a say card too) or any ask awaiting you you have not written after. */
     waiting: Set<string>;
   };
-  detail: (id: string) => ThreadDetail;
+  /**
+   * Each card's owner and the app-only threads, with no thread's status worked out. `answering`: a card just answered,
+   * still counted as live so what its owner names of it still counts. `said: false` reads no thread's messages (nor the
+   * board, workers and PRs that pick what they are read for), so an
+   * owner only they name (strength 2 or 1) is missed: for a reader that takes only an ask's, its card's or Rivet's
+   * steps' link (strength 3 and up), whose owner is the same either way.
+   */
+  ownership: (answering?: CardItem, options?: { said?: false }) => { owner: (item: CardItem) => { thread: string; strength: number } | null; appOnly: string[] };
+  /** Each thread's folder and Rivet's filing (threadPlace), and the app-only threads: from the threads and their asks alone. */
+  places: () => { places: Map<string, { project: ThreadProject | null; filed: ThreadProject | null }>; appOnly: string[] };
+  /** `read`: the `summaries(id)` this request already took, so it is not worked out again. */
+  detail: (id: string, read?: ReturnType<ThreadsApi["summaries"]>) => ThreadDetail;
   /** The thread a message id is in, as `/api/threads/:id` reads it; 404 for anything else. */
   threadFrom: (raw: string) => string;
   /** Each PR's stage as the bridge's GitHub readings show it now, by prStageKey. */
@@ -77,19 +110,24 @@ export interface ThreadsApi {
 }
 
 export function registerThreads(router: Router, commands: CommandStore, announce: (event: ThreadEvent) => void): ThreadsApi {
-  const { config, store, requireSession, schedules, now } = router.deps;
+  const { config, store, requireSession, schedules, now, logger } = router.deps;
   // A stored ask can move the threads it linked and links to into another project: open chats hear it.
   router.onClose(
     store.onAsk((ask, previous) => {
       const linking = [ask, previous].filter((one): one is Ask => !!one?.replyId);
       if (linking.length === 0) return;
-      const rows = commands.threadRows();
-      const ids = new Set(linking.flatMap((one) => [...asksByThread([one], rows, (message) => commands.threadOf(message)).keys()]));
-      if (ids.size === 0) return;
-      const { threads, appOnly } = summaries();
-      for (const id of ids) {
-        const thread = threads.find((one) => one.id === id);
-        if (thread) announce({ id, project: thread.project, appOnly: appOnly.includes(id) });
+      // The ask is stored by now: a failed read here must not fail the request that stored it.
+      try {
+        const rows = commands.threadRows();
+        const ids = new Set(linking.flatMap((one) => [...asksByThread([one], rows, (message) => commands.threadOf(message)).keys()]));
+        if (ids.size === 0) return;
+        const { places: placed, appOnly } = places(readAsks(rows));
+        for (const id of ids) {
+          const place = placed.get(id);
+          if (place) announce({ id, project: place.project, appOnly: appOnly.includes(id) });
+        }
+      } catch (error) {
+        logger.error(`[threads] ask ${ask.id} stored, its threads unannounced: ${error instanceof Error ? error.message : String(error)}`);
       }
     }),
   );
@@ -141,22 +179,25 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     return from === since ? said : new Map([...said].filter(([id]) => (latest.get(id) ?? "") >= since));
   }
 
-  function summaries(
-    opened?: string,
-    answering?: CardItem,
-  ): {
-    rows: ReturnType<CommandStore["threadRows"]>;
-    threads: ThreadSummary[];
-    asks: ReturnType<typeof asksByThread>;
-    links: Map<string, ThreadLinks>;
-    appOnly: string[];
-    owner: (item: CardItem) => { thread: string; strength: number } | null;
-    waiting: Set<string>;
-  } {
-    const rows = commands.threadRows();
+  /** Every thread's row and its asks, newest first, as one read. */
+  function readAsks(rows = commands.threadRows()): { rows: ReturnType<CommandStore["threadRows"]>; allAsks: ReturnType<typeof allAsksByThread>; asks: ReturnType<typeof asksByThread> } {
     const allAsks = allAsksByThread(store.listAsks({ limit: MAX_ASKS }), rows, (id) => commands.threadOf(id));
-    const asks = new Map([...allAsks].map(([thread, linked]) => [thread, linked[0]!]));
-    const steps = commands.allThreadSteps();
+    return { rows, allAsks, asks: new Map([...allAsks].map(([thread, linked]) => [thread, linked[0]!])) };
+  }
+
+  /** The app-only threads of `places`, in row order. */
+  const appOnlyOf = (rows: readonly ThreadRow[], place: (row: ThreadRow) => { project: string | null; filed: string | null }) =>
+    rows.filter((row) => appOnlyThread(place(row))).map((row) => row.id);
+
+  // A thread's folder and filing come from its row and its ask alone (threadPlace), so a read that needs only them, or
+  // only card ownership, never works out every thread's status: that is summaries' cost, once per request.
+  function places({ rows, asks } = readAsks()): ReturnType<ThreadsApi["places"]> {
+    const placed = new Map(rows.map((row) => [row.id, threadPlace(row, asks.get(row.id))]));
+    return { places: placed, appOnly: appOnlyOf(rows, (row) => placed.get(row.id)!) };
+  }
+
+  /** What each thread's messages this week name of the open PRs, chats and cards, with the live state that decides it. */
+  function readSaid(answering?: CardItem) {
     const live = readLive(answering);
     // Only messages that could name a PR, an open chat or a card's chat are read; statusFacts decides what they name.
     const chats = [...[...live.chats].map((key) => key.split("\n")[1]!), ...live.cards.flatMap((need) => (need.chat ? [need.chat.toLowerCase()] : []))];
@@ -169,6 +210,16 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     }
     const keep = { pr: (ref: PrRef) => ((known.get(ref.number) ?? []).some((pr) => namesPr(ref, pr)) ? ref : null), words: new Set(chats) };
     const said = threadMentions(needles, known, keep, new Date(now().getTime() - THREAD_WINDOW_MS.week).toISOString());
+    return { live, needles, known, keep, said };
+  }
+
+  /**
+   * Every thread's links and the card owner rule over them; no thread's status. With no `said` (no message read, nor
+   * the live state that picks what is read), an owner only a thread's messages name (strength 2 or 1) is missed.
+   */
+  function linked(said: ReadonlyMap<string, Mentions> = new Map()) {
+    const { rows, allAsks, asks } = readAsks();
+    const steps = commands.allThreadSteps();
     // A card's owner weighs what each thread's messages name below its ask's and Rivet's links (cardMatch). Only a
     // thread active this week has its messages read for it, so the list, an opened thread and /api/card-threads agree.
     // A card filed in a conversation, a say outcome card too, is that conversation's alone: its home counts it as its
@@ -192,11 +243,22 @@ export function registerThreads(router: Router, commands: CommandStore, announce
         return [row.id, { ...linked, ids, filedElsewhere: (card: string) => (homeOf(card) ?? row.id) !== row.id }];
       }),
     );
+    // Updates owns no card: Rivet writes it on its own, not a card's conversation.
+    const owner = cardOwner(rows.filter((row) => !ownsNoCard(row.id)).map((row) => ({ id: row.id, lastAt: row.lastAt, links: links.get(row.id)! })));
+    return { rows, allAsks, asks, steps, links, owner };
+  }
+
+  function ownership(answering?: CardItem, options: { said?: false } = {}): ReturnType<ThreadsApi["ownership"]> {
+    const { rows, asks, owner } = linked(options.said === false ? undefined : readSaid(answering).said);
+    return { owner, appOnly: appOnlyOf(rows, (row) => threadPlace(row, asks.get(row.id))) };
+  }
+
+  function summaries(opened?: string): ReturnType<ThreadsApi["summaries"]> {
+    const { live, needles, known, keep, said } = readSaid();
+    const { rows, allAsks, asks, steps, links, owner } = linked(said);
     // An opened thread reads its own mentions however long it has been quiet, for its open and merged PRs and chats:
     // the window bounds the list, not a thread. Its card is still cardOwner's word.
     const own = opened === undefined ? undefined : threadMentions(needles, known, keep, "", opened).get(opened);
-    // Updates owns no card: Rivet writes it on its own, not a card's conversation.
-    const owner = cardOwner(rows.filter((row) => !ownsNoCard(row.id)).map((row) => ({ id: row.id, lastAt: row.lastAt, links: links.get(row.id)! })));
     // Each card's owner, worked out once for every thread that asks.
     const owners = new Map<CardItem, ReturnType<typeof owner>>(live.cards.map((card) => [card, owner(card)]));
     const time = now();
@@ -219,8 +281,8 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     return { rows, asks, links, threads, appOnly, owner, waiting };
   }
 
-  function detail(id: string): ThreadDetail {
-    const { rows, threads, asks } = summaries(id);
+  function detail(id: string, read: ReturnType<ThreadsApi["summaries"]> = summaries(id)): ThreadDetail {
+    const { rows, threads, asks } = read;
     const index = rows.findIndex((row) => row.id === id);
     if (index < 0) throw new HttpError(404, "no such thread");
     const row = rows[index]!;
@@ -247,8 +309,12 @@ export function registerThreads(router: Router, commands: CommandStore, announce
   }
 
   function linkCards(cards: (Need & { rev: string })[]): CardThread[] {
-    const { threads, links } = summaries();
-    const linked = threads.filter((summary) => !ownsNoCard(summary.id)).map((summary) => ({ summary, links: links.get(summary.id)! }));
+    // A card's line reads only a thread's title and last activity, never its status.
+    const { rows, links } = linked(readSaid().said);
+    const owners = rows.filter((row) => !ownsNoCard(row.id)).map((row) => {
+      const typed = titleTyped(row);
+      return { summary: { id: row.id, title: rowTitle(row), ...(typed ? { titleTyped: typed } : {}), lastAt: row.lastAt }, links: links.get(row.id)! };
+    });
     // A bare PR reference or a named chat may be any card's repo; cardThreads keeps only the answers the owner owns.
     const repos = [...new Set([NO_REPO, ...cards.map((card) => card.repo ?? NO_REPO)])];
     const read = (links: ThreadLinks) =>
@@ -261,7 +327,7 @@ export function registerThreads(router: Router, commands: CommandStore, announce
         },
         REPLIES_READ,
       );
-    return cardThreads(linked, cards, read);
+    return cardThreads(owners, cards, read);
   }
   router.deps.cardThreadTitles((need) => linkCards([{ ...need, rev: needRev(need) }]).map((link) => link.title));
 
@@ -337,9 +403,9 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     json(response, 200, detail(id));
   });
 
-  /** The stream's word on a thread, with whether anything keeps it app-only. */
-  function event(id: string, project: ThreadProject | null): ThreadEvent {
-    return { id, project, appOnly: summaries().appOnly.includes(id) };
+  /** The stream's word on a thread as `detail` just read it, with whether anything keeps it app-only. */
+  function event(thread: ThreadDetail): ThreadEvent {
+    return { id: thread.id, project: (thread.project as ThreadProject | null) ?? null, appOnly: appOnlyThread({ project: thread.project, filed: thread.filed ?? null }) };
   }
 
   // Rivet (board token) changes anything; your session only moves a thread to a project or Unsorted. A move records
@@ -367,7 +433,7 @@ export function registerThreads(router: Router, commands: CommandStore, announce
       throw error;
     }
     const body = detail(id);
-    if (changed || !rivet) announce(event(id, (body.project as ThreadProject | null) ?? null));
+    if (changed || !rivet) announce(event(body));
     json(response, 200, body);
   });
 
@@ -379,16 +445,16 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     const limit = raw === null ? 10 : Number(raw);
     if (!Number.isInteger(limit) || limit < 1 || limit > AI_UNTITLED_MAX) throw new HttpError(400, `limit is 1 to ${AI_UNTITLED_MAX}`);
     const cutoff = now().getTime() - THREAD_WINDOW_MS.week;
-    const { rows, threads } = summaries();
+    const { rows, asks } = readAsks();
     const untitled: UntitledThread[] = [];
-    for (const [index, row] of rows.entries()) {
+    for (const row of rows) {
       if (untitled.length >= limit) break;
       // A server-owned conversation keeps its own title, and the Team room's talk never goes to the titler's model.
       if (row.aiTitledAt !== null || Date.parse(row.lastAt) < cutoff || ownsNoCard(row.id)) continue;
       const root = commands.getChatMessage(row.id);
       const recent = commands.threadMessages(row.id, AI_RECENT_MESSAGES).messages.filter((message) => message.id !== row.id);
       const messages = [...(root ? [root] : []), ...recent].map((message) => ({ from: message.from, text: clip(message.text) }));
-      untitled.push({ id: row.id, project: threads[index]!.project, messages });
+      untitled.push({ id: row.id, project: threadPlace(row, asks.get(row.id)).project, messages });
     }
     json(response, 200, { threads: untitled });
   });
@@ -405,7 +471,7 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     }
     commands.setThreadAi(id, parsed.data, now().toISOString());
     const body = detail(id);
-    announce(event(id, (body.project as ThreadProject | null) ?? null));
+    announce(event(body));
     json(response, 200, body);
   });
 
@@ -414,7 +480,7 @@ export function registerThreads(router: Router, commands: CommandStore, announce
     return new Map();
   }
 
-  return { summaries, detail, threadFrom, prStages };
+  return { summaries, ownership, places, detail, threadFrom, prStages };
 }
 
 function clip(text: string): string {

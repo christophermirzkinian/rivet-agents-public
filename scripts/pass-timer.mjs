@@ -32,7 +32,7 @@ import { isMain } from "./is-main.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
-const MENU_ASK = /Do you want to proceed|Do you want to make this edit|Enter to confirm/;
+const MENU_ASK = /Do you want to proceed|Do you want to make this edit|[Ee]nter to confirm/;
 const MENU_CURSOR = /^\s*[❯›]\s*\d+\.\s+\S/;
 const MENU_OPTION = /^\s*(?:[❯›]\s*)?\d+\.\s+\S/;
 

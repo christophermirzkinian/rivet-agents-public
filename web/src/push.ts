@@ -27,7 +27,8 @@ export function needsInstall(env = environment()): boolean {
   return env.isIos && !env.isStandalone;
 }
 
-export type PushState = "ios-install" | "unsupported" | "unconfigured" | "denied" | "off" | "on";
+/** "unread": the server's push setup or this phone's subscription could not be read, which says nothing about either. */
+export type PushState = "ios-install" | "unsupported" | "unconfigured" | "unread" | "denied" | "off" | "on";
 
 export async function registerWorker(): Promise<ServiceWorkerRegistration | null> {
   if (!("serviceWorker" in navigator)) return null;
@@ -43,7 +44,8 @@ export async function pushState(): Promise<PushState> {
   if (needsInstall(env)) return "ios-install";
   if (!env.canPush) return "unsupported";
   const config = await api.pushConfig().catch(() => null);
-  if (!config?.configured || !config.publicKey) return "unconfigured";
+  if (!config) return "unread";
+  if (!config.configured || !config.publicKey) return "unconfigured";
   if (Notification.permission === "denied") return "denied";
   if (Notification.permission !== "granted") return "off";
   const registration = await navigator.serviceWorker.getRegistration("/");

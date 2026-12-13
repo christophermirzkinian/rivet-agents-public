@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import * as runner from "../../scripts/chat-runner.mjs";
 import { forcedLog } from "../lib/chat-guard.mjs";
 import { main, parseArgs, Usage } from "../../scripts/rivet-chat.mjs";
@@ -213,6 +214,137 @@ test("create refuses a one-word Claude prompt, footer or none, and starts nothin
   assert.equal(runner.create(ctx, { name: "one-3", cwd: workdir, provider: "claude", prompt: "update the readme", report: false }).status, "running");
   assert.ok(await waitFor(() => runner.read(ctx, "one-3").includes("agent up as one-3: -- update the readme")), runner.read(ctx, "one-3"));
   runner.close(ctx, "one-3");
+});
+
+/** Sets fields on chat `name`'s registry entry. */
+const setEntry = (name, fields) => runner.withRegistry(ctx, (doc) => Object.assign(doc.chats[name], fields));
+/** A detached `sleep` leading its own process group, as a chat's agent does; returns its pid. */
+const strayGroup = () => {
+  const child = spawn("sleep", ["60"], { detached: true, windowsHide: true, stdio: "ignore" });
+  child.unref();
+  return child.pid;
+};
+const groupGone = (pid) => {
+  try {
+    process.kill(-pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
+};
+
+test("close says a chat stopped only once its agent's group is seen to end; a session gone while its recorded group runs, or a session not the chat's, is not confirmed", { skip }, async () => {
+  const lines = [];
+  const out = (line) => lines.push(line);
+  // A session that outlives the test's kills, so the server never exits under a later tmux call.
+  assert.ok(runner.tmux(ctx, ["new-session", "-d", "-s", "hold-stop", "/bin/sh", "-c", "sleep 120"]).ok);
+  runner.create(ctx, { name: "stop-1", cwd: workdir, provider: "claude", prompt: "a stop to check", report: false });
+  assert.ok(await waitFor(() => runner.read(ctx, "stop-1").includes("agent up as stop-1")), runner.read(ctx, "stop-1"));
+  // The session goes (a server restart, a kill by hand) while the group the registry records runs on.
+  const pid = strayGroup();
+  try {
+    assert.ok(await waitFor(() => !groupGone(pid)), "the stray group runs");
+    runner.tmux(ctx, ["kill-session", "-t", "=stop-1"]);
+    setEntry("stop-1", { pid, seenAt: new Date(Date.now() + 2_000).toISOString() });
+    assert.equal(await main(["close", "stop-1"], { ctx, out }), 0);
+    assert.equal(lines.at(-1), "stop-1 finished; its agent is not confirmed stopped and may still be running: check its tmux session");
+    assert.equal(runner.readRegistry(ctx).chats["stop-1"].status, "finished");
+    // A new chat of the name would drop the only record of that agent.
+    assert.throws(() => runner.create(ctx, { name: "stop-1", cwd: workdir, provider: "claude", prompt: "a stop to check", report: false }), { message: `rivet-chat: stop-1's last agent may still be running (process group ${pid}); end it, then start the chat again` });
+    assert.equal(runner.readRegistry(ctx).chats["stop-1"].pid, pid);
+    // A pid whose process started after the runner last saw the agent is another's: the agent's group has ended.
+    setEntry("stop-1", { seenAt: new Date(Date.now() - 120_000).toISOString() });
+    assert.equal(runner.close(ctx, "stop-1").stopUnconfirmed, undefined);
+  } finally {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+  }
+  assert.ok(await waitFor(() => groupGone(pid)), "the stray group ended");
+  setEntry("stop-1", { seenAt: new Date(Date.now() + 2_000).toISOString() });
+  assert.equal(await main(["close", "stop-1"], { ctx, out }), 0);
+  assert.equal(lines.at(-1), "stop-1 finished");
+
+  // A session of the chat's name with no pane of the chat's is left running, and never told as stopped.
+  runner.create(ctx, { name: "stop-2", cwd: workdir, provider: "claude", prompt: "a stop to check", report: false });
+  runner.tmux(ctx, ["kill-session", "-t", "=stop-2"]);
+  assert.ok(runner.tmux(ctx, ["new-session", "-d", "-s", "stop-2", "/bin/sh", "-c", "sleep 60"]).ok);
+  assert.equal(await main(["close", "stop-2"], { ctx, out }), 0);
+  assert.equal(lines.at(-1), "stop-2 finished; its agent is not confirmed stopped and may still be running: check its tmux session");
+  assert.equal(runner.sessions(ctx).has("stop-2"), true, "a session not the chat's is left alone");
+  runner.tmux(ctx, ["kill-session", "-t", "=stop-2"]);
+
+  // A start still running (no session yet, no pid recorded) is never told as stopped.
+  runner.withRegistry(ctx, (doc) => {
+    doc.chats["stop-3"] = { name: "stop-3", session: "stop-3", worktree: fs.realpathSync(workdir), socket: ctx.socket, socketPath: ctx.socketPath, paneId: null, pid: null, status: "starting", started: new Date().toISOString() };
+  });
+  assert.equal(runner.close(ctx, "stop-3").stopUnconfirmed, true);
+
+  // A pane whose mark failed is the chat's to stop only when its entry says so (markFailed), by its pane id and pid.
+  const kept = runner.create(ctx, { name: "stop-4", cwd: workdir, provider: "claude", prompt: "a stop to check", report: false });
+  assert.ok(await waitFor(() => runner.read(ctx, "stop-4").includes("agent up as stop-4")), runner.read(ctx, "stop-4"));
+  assert.ok(runner.tmux(ctx, ["set-option", "-p", "-u", "-t", kept.paneId, "@rivet_chat"]).ok);
+  assert.equal(runner.close(ctx, "stop-4").stopUnconfirmed, true, "an unmarked pane with no markFailed is not the chat's");
+  assert.equal(runner.sessions(ctx).has("stop-4"), true);
+  setEntry("stop-4", { markFailed: true });
+  const closed = runner.close(ctx, "stop-4");
+  assert.equal(closed.stopUnconfirmed, undefined);
+  assert.ok(await waitFor(() => groupGone(kept.pid)), "its agent's group ended");
+  assert.equal(runner.sessions(ctx).has("stop-4"), false);
+
+  // A pane reads dead once its pty closes, while a job of its group that let go of the pty runs on.
+  const dying = runner.create(ctx, { name: "stop-5", cwd: workdir, provider: "claude", prompt: "a stop to check", report: false });
+  assert.ok(runner.tmux(ctx, ["respawn-pane", "-k", "-t", dying.paneId, "/bin/sh -c 'trap \"\" HUP; sleep 60 </dev/null >/dev/null 2>&1 & sleep 2; exit 0'"]).ok);
+  // tmux clears a dead pane's pid, so it is read while the pane runs; the entry's pid is what close falls back on.
+  const left = Number(runner.tmux(ctx, ["display-message", "-p", "-t", dying.paneId, "#{pane_pid}"]).stdout.trim());
+  assert.ok(await waitFor(() => runner.tmux(ctx, ["display-message", "-p", "-t", dying.paneId, "#{pane_dead}"]).stdout.trim() === "1"), "the pane died");
+  assert.ok(left > 1 && !groupGone(left), "its group's job runs on");
+  setEntry("stop-5", { pid: left, seenAt: new Date(Date.now() + 60_000).toISOString() });
+  assert.equal(runner.close(ctx, "stop-5").stopUnconfirmed, true);
+  assert.equal(runner.sessions(ctx).has("stop-5"), true, "the session is left where it can be checked");
+  process.kill(-left, "SIGKILL");
+  assert.ok(await waitFor(() => groupGone(left)), "its group ended");
+  assert.equal(runner.close(ctx, "stop-5").stopUnconfirmed, undefined);
+  assert.equal(runner.sessions(ctx).has("stop-5"), false);
+  runner.tmux(ctx, ["kill-session", "-t", "=hold-stop"]);
+});
+
+test("a close that lands while a chat starts leaves it finished, and the start stops what it started, told as stopped only once confirmed", { skip }, async () => {
+  const real = spawnSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim();
+  const runnerFile = fileURLToPath(new URL("../../scripts/chat-runner.mjs", import.meta.url));
+  const closer = path.join(root, "close-race.mjs");
+  fs.writeFileSync(closer, `import * as r from ${JSON.stringify(runnerFile)};\nr.close(r.context({ env: { PATH: process.env.PATH, HOME: ${JSON.stringify(ctx.home)} }, home: ${JSON.stringify(ctx.home)}, socket: ${JSON.stringify(ctx.socket)}, socketPath: ${JSON.stringify(ctx.socketPath)} }), "race-1");\n`);
+  // The chat's mark runs only after a close of it, from another process, has finished it.
+  const file = path.join(root, "tmux-race");
+  fs.writeFileSync(file, `#!/bin/sh\ncase " $* " in *" @rivet_chat "*) ${JSON.stringify(process.execPath)} ${JSON.stringify(closer)} || exit 1 ;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+  const racing = runner.context({ env: ctx.env, home: ctx.home, socket: "rivet-chat-test", bins: ctx.bins, tmuxBin: file });
+  assert.throws(() => runner.create(racing, { name: "race-1", cwd: workdir, provider: "claude", prompt: "a race to check", report: false }), { message: "rivet-chat: race-1 was closed while it started; it is stopped" });
+  const entry = runner.readRegistry(ctx).chats["race-1"];
+  assert.equal(entry.status, "finished", "the close's finish stands");
+  assert.ok(Number.isInteger(entry.pid), "the start's pid is recorded on it");
+  assert.ok(groupGone(entry.pid), "what the start started is stopped");
+  assert.equal(runner.sessions(ctx).has("race-1"), false);
+});
+
+test("a start whose pane cannot be marked counts as never started only once its agent's group is seen to end; one not confirmed is kept as a running chat", { skip }, async () => {
+  const real = spawnSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim();
+  // Fails the chat's mark; with `blind`, also hides the new pane's id and pid, so its stop cannot be confirmed.
+  const wrapper = (file, blind) => {
+    fs.writeFileSync(file, `#!/bin/sh\ncase " $* " in *" @rivet_chat "*) exit 1 ;; esac\n${blind ? `case " $* " in *" new-session "*) ${real} "$@" >/dev/null; exit $? ;; esac\n` : ""}exec ${real} "$@"\n`, { mode: 0o755 });
+    return runner.context({ env: ctx.env, home: ctx.home, socket: "rivet-chat-test", bins: ctx.bins, tmuxBin: file });
+  };
+  const failing = wrapper(path.join(root, "tmux-nomark"), false);
+  assert.throws(() => runner.create(failing, { name: "mark-1", cwd: workdir, provider: "claude", prompt: "a mark to fail", report: false }), (error) => !(error instanceof runner.StartLeftRunning) && error.message === "rivet-chat: tmux could not mark mark-1 as its chat's");
+  assert.equal(runner.readRegistry(ctx).chats["mark-1"], undefined, "a start confirmed stopped leaves no entry");
+  assert.equal(runner.sessions(ctx).has("mark-1"), false, "and no session");
+
+  const blind = wrapper(path.join(root, "tmux-blind"), true);
+  assert.throws(() => runner.create(blind, { name: "mark-2", cwd: workdir, provider: "claude", prompt: "a mark to fail", report: false }), { message: "rivet-chat: tmux could not mark mark-2 as its chat's, and its agent is not confirmed stopped; it is kept as a running chat: check its tmux session, then close it" });
+  assert.equal(runner.readRegistry(ctx).chats["mark-2"].status, "running", "its entry is kept");
+  assert.equal(runner.sessions(ctx).has("mark-2"), true, "its pane is left running");
+  await assert.rejects(main(["new", "mark-2", "--cwd", workdir], { ctx }), /already a chat/);
+  assert.equal(runner.close(ctx, "mark-2").stopUnconfirmed, true);
+  runner.tmux(ctx, ["kill-session", "-t", "=mark-2"]);
 });
 
 test("a registry that cannot be parsed refuses every write", { skip }, async () => {

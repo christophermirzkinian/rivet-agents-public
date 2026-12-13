@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { OpsResponse } from "../src/shared/ops.js";
 import type { OpsStatus } from "../src/shared/ops-status.js";
-import { opsData } from "../web/src/ops-data.js";
+import { opsData, refreshStatuses, resetOps } from "../web/src/ops-data.js";
 import type { ServedNeed } from "../src/shared/board.js";
 import { NOTHING_NEEDS_YOU } from "../src/shared/words.js";
 import { when } from "../src/shared/when.js";
@@ -111,6 +111,7 @@ afterEach(() => {
   document.body.replaceChildren();
   opsData.ops = null;
   opsData.statuses = null;
+  opsData.statusesLoaded = false;
   opsData.opsAt = { mono: 0, wall: 0 };
   closeSheet();
   closeTallSheet();
@@ -205,6 +206,7 @@ describe("the app's frame", () => {
   it("on a wide window Decide › Answered keeps its switch in the pane", async () => {
     wide(true);
     app.tab = "cards";
+    opsData.statusesLoaded = true;
     mount();
     deal([]);
     await settle();
@@ -277,6 +279,65 @@ describe("each sheet over the home screen", () => {
     expect(sheet()).toBeNull();
     expect(app.tab).toBe("progress");
     expect(document.querySelector('.view[data-tab="home"] .home')).not.toBeNull();
+  });
+
+  it("Rivet's chat sheet keeps his face in step with the band's while it is open, as who is on what reads or fails", async () => {
+    deal([card("a")]);
+    show();
+    // A read an earlier test left out would stand in for this test's own.
+    resetOps();
+    opsData.statusesLoaded = true;
+    opsData.statusesFailed = false;
+    // Who is on what, as the ops poll reads it: its answer tells only the ops watchers, never the board's.
+    let statuses: "down" | "up" = "up";
+    const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+    const served = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).startsWith("/api/ops/status")
+        ? Promise.resolve(statuses === "up" ? json({ statuses: [] }) : json({ error: "down" }, 503))
+        : served(input, init),
+    );
+    // A read the ops poll sends lands after a few turns of the event loop.
+    const land = async () => {
+      for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    try {
+      mount();
+      button("rivet").click();
+      await land();
+      const face = sheet()!.querySelector(".home-sheet-face")!;
+      const band = () => document.querySelector(".home-title-face")!.classList;
+      expect(face.classList.contains("is-happy")).toBe(true);
+      // Through the board's own redraw.
+      opsData.statusesFailed = true;
+      opsData.statusesLoaded = false;
+      changed();
+      await settle();
+      expect(face.classList.contains("is-thinking")).toBe(true);
+      // Through the ops poll alone: a read that lands, then one that fails before any has.
+      refreshStatuses();
+      await land();
+      expect(face.classList.contains("is-happy")).toBe(true);
+      opsData.statusesLoaded = false;
+      opsData.statusesFailed = false;
+      statuses = "down";
+      refreshStatuses();
+      await land();
+      expect(band().contains("is-thinking")).toBe(true);
+      expect(face.classList.contains("is-thinking")).toBe(true);
+      // Closed, the sheet's face hears neither.
+      closeTallSheet();
+      await settle();
+      statuses = "up";
+      refreshStatuses();
+      await land();
+      expect(opsData.statusesLoaded).toBe(true);
+      changed();
+      expect(face.classList.contains("is-thinking")).toBe(true);
+    } finally {
+      vi.stubGlobal("fetch", served);
+      resetOps();
+    }
   });
 
   it("a dock tap opens its sheet before the home screen redraws, which waits until it has slid up; Rivet's thread lands after the first frame", () => {
@@ -488,6 +549,7 @@ describe("old tab ids", () => {
   it("with every card minimised says they wait, never Nothing needs you, and Show them › opens the first", async () => {
     deal([card("a"), card("b")], [["a", "rev-a"], ["b", "rev-b"]]);
     app.tab = "cards";
+    opsData.statusesLoaded = true;
     mount();
     await settle();
     sheet()!.querySelector<HTMLButtonElement>('.decide-seg[data-seg="open"]')!.click();
@@ -772,6 +834,8 @@ describe("links and pushes, as main.ts opens them", () => {
         if (url === "/api/me") return Promise.resolve(json({ signedIn: true }));
         if (url === "/api/board") return Promise.resolve(json({ version: 1, updatedAt: NOW, board: { updatedAt: NOW, needs, coming: [], chats: [], shipped: [] } }));
         if (url === "/api/answered") return Promise.resolve(json({ cards: [], reopened: [] }));
+        if (url === "/api/status") return Promise.resolve(json({ board: { version: 1, updatedAt: NOW }, bridge: { connected: true, lastSeenAt: null } }));
+        if (url === "/api/card-threads") return Promise.resolve(json({ cards: [] }));
         return server.fetch(input, init);
       }),
     );
@@ -1100,21 +1164,24 @@ describe("the home screen before and between reads", () => {
     expect(pills().some((one) => one.dataset.key === "line-offline")).toBe(false);
   });
 
-  it("the dock's Rivet keeps the neutral face until a board is read, then smiles", () => {
+  it("the band's and the dock's Rivet keep the neutral face until a board and who is on what are read, then smile", () => {
     mount();
-    const face = () => {
-      const el = document.querySelector(".home-dock .home-rivet-face")!;
+    const faces = () => [".home-title-face", ".home-dock .home-rivet-face"].map((at) => {
+      const el = document.querySelector(at)!;
       return el.classList.contains("is-happy") ? "happy" : el.classList.contains("is-thinking") ? "thinking" : "other";
-    };
+    });
     app.board = { version: 0, updatedAt: null, board: null } as never;
     changed();
-    expect(face()).toBe("thinking");
+    expect(faces()).toEqual(["thinking", "thinking"]);
     app.notice = "Request failed (500)";
     changed();
-    expect(face()).toBe("thinking");
+    expect(faces()).toEqual(["thinking", "thinking"]);
     app.notice = null;
     deal([]);
-    expect(face()).toBe("happy");
+    expect(faces()).toEqual(["thinking", "thinking"]);
+    opsData.statusesLoaded = true;
+    changed();
+    expect(faces()).toEqual(["happy", "happy"]);
   });
 
   it("a wide window's header carries the stale-cards pill", () => {

@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { BoardResponse, Reply } from "../src/shared/board.js";
 import type { AuditEntry } from "../src/shared/command.js";
 import { MAX_TASK_RUNS_A_DAY, opensChat, type JobSpec, type JobsResponse } from "../src/shared/jobs.js";
-import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, fakeClock, putBoard, startServer, type TestServer } from "./helpers.js";
+import { MAX_CARDS } from "../src/server/http.js";
+import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, EXAMPLE_BOARD, fakeClock, putBoard, startServer, type TestServer } from "./helpers.js";
 
 // 7:00am Saturday 24 Oct 2026 local time.
 const SAT_7AM = Date.parse("2026-10-23T20:00:00.000Z");
@@ -424,6 +425,122 @@ describe("run reports", () => {
     expect((await send("PUT", `/api/bridge/jobs/${id}/report`, { run: "run-00000001", state: "green", line: "3 issues, none new" }, bearer(BRIDGE_TOKEN))).status).toBe(200);
     expect((await send("PUT", `/api/bridge/jobs/${id}/report`, { run: "run-00000001", state: "green", line: "again" }, bearer(BRIDGE_TOKEN))).status).toBe(409);
     expect((await board()).needs.find((need) => need.id === `jobnote-${id}-run-00000001`)).toMatchObject({ title: "Issues: green", ask: expect.stringContaining("3 issues, none new") });
+  });
+
+  describe("a Seen update the board refused", () => {
+    const RETRY = 5 * 60_000;
+    const questions = Array.from({ length: MAX_CARDS }, (_, n) => ({ id: `q-${n}`, kind: "question", title: `Question ${n}?` }));
+    /** A board full of question cards refuses an update (507). */
+    const fullBoard = async () => expect((await putBoard(server.base, { ...EXAMPLE_BOARD, needs: questions })).status).toBe(200);
+    const roomAgain = async () => expect((await putBoard(server.base)).status).toBe(200);
+    const noteOn = async (id: string) => (await board()).needs.find((need) => need.id === id);
+    const run = async (id: string, n: number, state: "green" | "red") => {
+      const runId = `run-0000000${n}`;
+      await report(id, { run: runId, state: "start" });
+      expect((await report(id, { run: runId, state, line: state === "green" ? "up" : "down" })).status).toBe(200);
+      return `jobnote-${id}-${runId}`;
+    };
+
+    it("goes again at a later sweep, until its card is in, and that row is done", async () => {
+      const id = await madeJob({ ...SPEC, cards: "every" });
+      await fullBoard();
+      clock.advance(30 * 60_000);
+      const note = await run(id, 1, "green");
+      expect(await noteOn(note)).toBeUndefined();
+      // Room again, but a refused note waits a few minutes: the board is not rewritten every request.
+      await roomAgain();
+      await list();
+      expect(await noteOn(note)).toBeUndefined();
+      clock.advance(RETRY);
+      await list();
+      expect(await noteOn(note)).toMatchObject({ title: "Notes app up: green", ask: expect.stringContaining("up") });
+      // In, then gone from the board: its row is done, so it is not sent again.
+      await roomAgain();
+      clock.advance(RETRY);
+      await list();
+      expect(await noteOn(note)).toBeUndefined();
+    });
+
+    it("is dropped two days after it was due", async () => {
+      const id = await madeJob({ ...SPEC, cards: "every" });
+      await fullBoard();
+      clock.advance(30 * 60_000);
+      const note = await run(id, 1, "green");
+      // Paused, so no newer run takes its place first.
+      expect((await send("PATCH", `/api/jobs/${id}`, { clientId: clientId(), op: "pause" })).status).toBe(202);
+      await roomAgain();
+      clock.advance(2 * 24 * HOUR + 60_000);
+      await list();
+      expect(await noteOn(note)).toBeUndefined();
+    });
+
+    it("gives way to a newer run's, and goes with its job", async () => {
+      const id = await madeJob({ ...SPEC, cards: "every" });
+      await fullBoard();
+      clock.advance(30 * 60_000);
+      const green = await run(id, 1, "green");
+      clock.advance(HOUR);
+      // A red after the refused green: the green note goes, so the owner never reads "green" beside the red card.
+      await run(id, 2, "red");
+      await roomAgain();
+      clock.advance(RETRY);
+      await list();
+      expect(await noteOn(green)).toBeUndefined();
+
+      await fullBoard();
+      clock.advance(HOUR);
+      const later = await run(id, 3, "red");
+      const removed = await send("DELETE", `/api/jobs/${id}`, { clientId: clientId() });
+      expect(removed.status).toBe(202);
+      await ack(((await removed.json()) as AuditEntry).id, "succeeded");
+      expect((await list()).jobs).toEqual([]);
+      await roomAgain();
+      clock.advance(RETRY);
+      await list();
+      expect(await noteOn(later)).toBeUndefined();
+    });
+
+    it("stays when a later run sends none, and a Job set stays when a run's comes", async () => {
+      await fullBoard();
+      const id = await madeJob({ ...SPEC, cards: "every" });
+      const set = `jobnote-${id}-set`;
+      clock.advance(30 * 60_000);
+      const green = await run(id, 1, "green");
+      expect([await noteOn(set), await noteOn(green)]).toEqual([undefined, undefined]);
+      await roomAgain();
+      clock.advance(RETRY);
+      await list();
+      await list();
+      expect([!!(await noteOn(set)), !!(await noteOn(green))]).toEqual([true, true]);
+
+      // Cards on red only: red (its card), then green's "back to green" refused, then a green that sends none.
+      const quiet = await madeJob({ ...SPEC, name: "Quiet up" });
+      await run(quiet, 1, "red");
+      await fullBoard();
+      clock.advance(HOUR);
+      const back = await run(quiet, 2, "green");
+      clock.advance(HOUR);
+      await run(quiet, 3, "green");
+      await roomAgain();
+      clock.advance(RETRY);
+      await list();
+      expect(await noteOn(back)).toMatchObject({ title: "Quiet up is back to green" });
+    });
+
+    it("once in after a refusal, sends no more that pass", async () => {
+      const one = await madeJob({ ...SPEC, cards: "every" });
+      const two = await madeJob({ ...SPEC, name: "Second up", cards: "every" });
+      await fullBoard();
+      clock.advance(30 * 60_000);
+      const first = await run(one, 1, "green");
+      const second = await run(two, 1, "green");
+      await roomAgain();
+      clock.advance(RETRY);
+      await list();
+      expect([!!(await noteOn(first)), !!(await noteOn(second))]).toEqual([true, false]);
+      await list();
+      expect([!!(await noteOn(first)), !!(await noteOn(second))]).toEqual([true, true]);
+    });
   });
 
   it("refuses a run reported in the server's missed-run id form, and writes no row for it", async () => {

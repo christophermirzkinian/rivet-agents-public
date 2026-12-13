@@ -9,7 +9,7 @@ import { when } from "../src/shared/when.js";
 import { answeredTab, NOTHING_NEEDS_YOU, openTab } from "../src/shared/words.js";
 import type { CardThread } from "../src/shared/threads.js";
 import type { Worker } from "../src/shared/workers.js";
-import { refreshRecords } from "../web/src/ops-data.js";
+import { opsData, refreshRecords } from "../web/src/ops-data.js";
 import { readOutbox, remember } from "../web/src/outbox.js";
 import { app, cardState, changed, navStamp, openingTab, readFreshBoard, refresh, resetSession, settleOpening, subscribe, whenSignedOut } from "../web/src/state.js";
 import { cardMenu, closeAnswerSheet, flushHeld, recoverOutbox, resetFeed, showCard, showList, TAP_LOCK_MS } from "../web/src/views/feed.js";
@@ -20,6 +20,7 @@ import * as decide from "../web/src/views/decide-sheet.js";
 import { mountShell } from "../web/src/views/shell.js";
 import { dock } from "../web/src/views/home.js";
 import { localItems, openTarget } from "../web/src/views/search.js";
+import { RECORDS_READING } from "../web/src/views/progress-mark.js";
 import { rankSearch } from "../src/shared/search.js";
 import { endSession, setSignedInByCode } from "../web/src/session.js";
 import { closeSheet, closeTallSheet } from "../web/src/views/sheet.js";
@@ -181,9 +182,12 @@ function fakeFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Re
 
 /** What main.ts does on sign-in; `shell` mounts the phone's real shell, whose Cards id is the Decide sheet. */
 async function signIn(shell = false): Promise<void> {
+  // Sign-in forgets the last session's Ops; Ops a test sets up stands in for this session's first read.
+  const { ops, at } = opsData;
   unmount?.();
   resetFeed();
   resetSession();
+  Object.assign(opsData, { ops, at, opsAt: { mono: performance.now(), wall: Date.now() } });
   // Sign-in lands on the home screen; these tests work the feed.
   app.tab = "cards";
   unmount = shell || window.matchMedia(DESK_QUERY).matches ? mountShell(root) : mountPhone();
@@ -2037,6 +2041,44 @@ describe("the crew on the feed", () => {
     expect(root.querySelector(".card.top .card-thread")).toBeNull();
   });
 
+  it("says a card's thread couldn't load with none read, with Try again, and that it is not refreshed over the last read", async () => {
+    needs = [need("a", "a1")];
+    cardLinks = [{ card: "a", thread: "t-quiz", title: "Quiz app pace", round: 3 }];
+    failing = new Set(["/api/card-threads"]);
+    await signIn();
+    const menuThread = () => cardMenu(need("a", "a1")).find((row) => row?.classList.contains("menu-thread"))?.textContent;
+    const unread = root.querySelector(".card.top .card-head .card-thread.is-unread")!;
+    expect(unread.getAttribute("role")).toBe("status");
+    expect(unread.textContent).toBe("Couldn't load its conversation. Try again");
+    expect(menuThread()).toBe("Couldn't load its conversation.Try again");
+    failing = new Set();
+    unread.querySelector<HTMLButtonElement>('[data-use="cards.thread.retry"]')!.click();
+    await settle(0);
+    expect(root.querySelector(".card.top .card-thread")!.textContent).toBe("Round 3 · Quiz app pace");
+    expect(menuThread()).toBe("ConversationRound 3");
+    failing = new Set(["/api/card-threads"]);
+    await poll();
+    const stale = root.querySelector<HTMLButtonElement>(".card.top .card-thread")!;
+    expect(stale.textContent).toBe("Round 3 · Quiz app pace · not refreshed");
+    expect(stale.getAttribute("aria-label")).toBe("Round 3 of the conversation Quiz app pace. Not refreshed. Open the conversation.");
+    expect(menuThread()).toBe("ConversationRound 3, not refreshed");
+  });
+
+  it("says a card that came after the last good read of the threads couldn't load its thread while they fail, never that it has none", async () => {
+    needs = [need("a", "a1")];
+    cardLinks = [{ card: "a", thread: "t-quiz", title: "Quiz app pace", round: 3 }];
+    await signIn();
+    failing = new Set(["/api/card-threads"]);
+    needs = [need("b", "b1")];
+    await poll();
+    expect(topId()).toBe("b");
+    expect(root.querySelector(".card.top .card-thread.is-unread")?.textContent).toBe("Couldn't load its conversation. Try again");
+    failing = new Set();
+    root.querySelector<HTMLButtonElement>('.card.top [data-use="cards.thread.retry"]')!.click();
+    await settle(0);
+    expect(root.querySelector(".card.top .card-thread")).toBeNull();
+  });
+
   it("keeps the conversation's title on a card's top line as typed when it is the owner's own words, and its label with it", async () => {
     needs = [need("a", "a1"), need("b", "b1")];
     cardLinks = [{ card: "a", thread: "t-login", title: "Rivet login", titleTyped: "Rivet login", round: 2 }];
@@ -2789,6 +2831,7 @@ describe("the desktop layout", () => {
   it("the last card's cheer ends on the home screen; Undo in the second left reopens the card", async () => {
     needs = [need("a", "a1")];
     await signIn();
+    opsData.statusesLoaded = true;
     await press("a");
     expect(root.querySelector(".clear-title")?.textContent).toBe("You cleared them all!");
     expect(app.tab).toBe("cards");
@@ -2894,6 +2937,7 @@ describe("the desktop layout", () => {
   it("Decide reopened with none open during the cheer stays up when it ends", async () => {
     needs = [need("a", "a1")];
     await signIn();
+    opsData.statusesLoaded = true;
     await press("a");
     root.querySelector<HTMLButtonElement>(".home-back")!.click();
     expect(app.tab).toBe("progress");
@@ -4590,6 +4634,7 @@ describe("the cheer for the last card", () => {
   it("shows over waiting updates, then the home screen comes back with the news on it", async () => {
     needs = [need("a", "a1"), { id: "u", kind: "update", title: "News u", thread: "Reports", rev: "1".repeat(16) } as ServedNeed];
     await signIn();
+    await readRecords();
     actionButton("Approve").click();
     expect(title()).toBe("You cleared them all!");
     expect(root.querySelector(".feed-quiet")).toBeNull();
@@ -4601,6 +4646,7 @@ describe("the cheer for the last card", () => {
   it("never cheers on load or when the board was already empty, nor when a poll takes the last card", async () => {
     needs = [];
     await signIn();
+    await readRecords();
     toSegment("needs");
     expect(title()).toBe(NOTHING_NEEDS_YOU);
     expect(root.querySelector(".clear-confetti")).toBeNull();
@@ -4613,9 +4659,37 @@ describe("the cheer for the last card", () => {
     expect(root.querySelector(".clear-confetti")).toBeNull();
   });
 
+  it("keeps Rivet's own words and face on the last card while who is on what is still reading: no cheer, no confetti", async () => {
+    needs = [need("a", "a1")];
+    await signIn();
+    actionButton("Approve").click();
+    expect(title()).toBe(RECORDS_READING);
+    expect(happy()).toBe(false);
+    expect(root.querySelector(".clear-confetti")).toBeNull();
+  });
+
+  it("on the last card with who is on what unread, says so with Try again, which reads it and cheers", async () => {
+    needs = [need("a", "a1")];
+    failing = new Set(["/api/ops/status"]);
+    await signIn();
+    refreshRecords();
+    await settle(0);
+    actionButton("Approve").click();
+    expect(title()).toBe("Couldn't load who is on what.");
+    expect(happy()).toBe(false);
+    failing = new Set();
+    await settle(TAP_LOCK_MS);
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => (String(input) === "/api/ops/status" ? Promise.resolve(json({ statuses: [] })) : String(input) === "/api/ops/dismissals" ? Promise.resolve(json({ dismissals: [] })) : fakeFetch(input, init))));
+    root.querySelector<HTMLButtonElement>('.clear [data-use="cards.records.retry"]')!.click();
+    await settle(0);
+    expect(title()).toBe("You cleared them all!");
+    expect(root.querySelector('[data-use="cards.records.retry"]')).toBeNull();
+  });
+
   it("Undo takes the cheer back with the answer", async () => {
     needs = [need("a", "a1")];
     await signIn();
+    await readRecords();
     actionButton("Approve").click();
     expect(title()).toBe("You cleared them all!");
     root.querySelector<HTMLButtonElement>(".toast.undo .undo-btn")!.click();
@@ -4628,6 +4702,7 @@ describe("the cheer for the last card", () => {
   it("a minimised card arriving mid-cheer ends it: the heading says it waits, with Show it ›", async () => {
     needs = [need("a", "a1")];
     await signIn();
+    await readRecords();
     actionButton("Approve").click();
     expect(title()).toBe("You cleared them all!");
     needs = [need("b", "b1")];

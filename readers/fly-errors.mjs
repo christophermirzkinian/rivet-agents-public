@@ -42,6 +42,20 @@ export const MAX_ISSUES_PER_HOUR = 5;
 export const MAX_SIGNATURES = 40;
 export const LABEL = "rivet:fly-error";
 export const MARKER = "rivet-fly-error";
+/**
+ * Fly's own proxy failing on the hop between its edge and a machine it reached: `[PU02] could not complete HTTP request
+ * to instance` (an HTTP/2 stream reset, a timeout or a reset connection). One is a single edge 502 the app never saw:
+ * of the 17 such issues filed from 8 Oct to 13 Dec 2026, all closed as proxy noise, 16 had 1 to 4 lines in the hour on
+ * one app. So an app's PU02 lines are asked about only once it logs PROXY_BURST of them within an hour (the 17th, 42 in
+ * a minute, still is), as one burst; the app's own errors are asked about from the first. A host Fly
+ * cannot reach (`[PR03] … [PU03] unreachable worker host`) can be a whole app down, and is asked about from the first.
+ */
+export const PROXY_BURST = 10;
+const PROXY_EDGE = /^\s*\[PU02\]/;
+/** A Fly proxy edge error line (redacted, as kept in a signature's example). @param {string} text */
+export const isProxyEdge = (text) => PROXY_EDGE.test(text);
+/** The key an app's Fly proxy edge errors are asked about, filed, covered and dismissed under, all wordings together. @param {string} app */
+export const proxyKey = (app) => sigKey(app, "fly proxy edge burst [PU02]");
 const HOUR_MS = 60 * 60 * 1000;
 const KEEP_MS = 2 * HOUR_MS;
 const DISMISS_MS = 24 * HOUR_MS;
@@ -254,19 +268,47 @@ export function prune(state, now) {
 
 /**
  * The signatures to ask about: seen since `since` (the last hour, or back to the last answered ask when that is
- * earlier), described, with no open issue filed for them and not dismissed in the last day, most seen first.
+ * earlier), described, with no open issue filed for them and not dismissed in the last day, most seen first. An app's
+ * Fly proxy edge errors are one candidate under the app's own key (proxyKey), and only when PROXY_BURST of them came
+ * within an hour ending in that window (the hours kept, so a burst an ask cut in two still counts); its count is the
+ * largest such hour, and its example the signature most seen in it. That key is filed, covered and dismissed for them
+ * all, and hits from before it was last filed do not count again.
  * @param {ReturnType<typeof loadState>} state @param {Set<number>} open @param {number} since
  */
 export function candidates(state, open, since) {
+  const after = (/** @type {[number, number][]} */ seen) => seen.filter(([at]) => at > since);
+  const total = (/** @type {[number, number][]} */ seen) => seen.reduce((sum, [, n]) => sum + n, 0);
+  const inHour = (/** @type {[number, number][]} */ seen, /** @type {number} */ end) => seen.filter(([at]) => at > end - HOUR_MS && at <= end);
+  /** @type {Map<string, string[]>} */
+  const proxy = new Map();
   const out = [];
   for (const [key, s] of Object.entries(state.sigs)) {
     if (s.sig === "[redacted]" || !s.example) continue;
+    if (isProxyEdge(s.example)) {
+      proxy.set(s.app, [...(proxy.get(s.app) ?? []), key]);
+      continue;
+    }
     const filed = state.filed[key];
     if (filed && open.has(filed.issue)) continue;
     if (state.dismissed[key] !== undefined) continue;
-    const hour = s.seen.filter(([at]) => at > since);
-    const count = hour.reduce((sum, [, n]) => sum + n, 0);
+    const hour = after(s.seen);
+    const count = total(hour);
     if (count > 0) out.push({ key, app: s.app, sig: s.sig, example: s.example, count, first: hour[0][0], last: hour[hour.length - 1][0] });
+  }
+  for (const [app, keys] of proxy) {
+    const key = proxyKey(app);
+    // Issues filed per wording before the app had one key still cover it while open.
+    if ([key, ...keys].some((k) => state.filed[k] && open.has(state.filed[k].issue))) continue;
+    if (state.dismissed[key] !== undefined) continue;
+    const home = state.filed[key]?.at ?? 0;
+    const seen = keys.flatMap((k) => state.sigs[k].seen).filter(([at]) => at > home);
+    let end = 0;
+    let count = 0;
+    for (const [at] of seen) if (at > since && total(inHour(seen, at)) > count) [end, count] = [at, total(inHour(seen, at))];
+    if (count < PROXY_BURST) continue;
+    const top = keys.map((k) => ({ k, n: total(inHour(state.sigs[k].seen.filter(([at]) => at > home), end)) })).sort((a, b) => b.n - a.n || (a.k < b.k ? -1 : 1))[0].k;
+    const hour = inHour(seen, end).sort((a, b) => a[0] - b[0]);
+    out.push({ key, app, sig: state.sigs[top].sig, example: state.sigs[top].example, count, first: hour[0][0], last: end, proxy: true });
   }
   return out.sort((a, b) => b.count - a.count || (a.key < b.key ? -1 : 1)).slice(0, MAX_SIGNATURES);
 }
@@ -313,7 +355,7 @@ function fence(text) {
 }
 
 /**
- * @param {{ key: string, app: string, example: string, count: number, first: number, last: number }} c
+ * @param {{ key: string, app: string, example: string, count: number, first: number, last: number, proxy?: boolean }} c
  * @param {{ title: string, steps: string[] }} v
  */
 export function issueBody(c, v) {
@@ -324,6 +366,7 @@ export function issueBody(c, v) {
     "One log line (redacted):",
     "",
     fence(c.example),
+    ...(c.proxy ? ["", `A burst of Fly proxy errors: the count is the most \`[PU02]\` lines this app logged within one hour, whatever their cause. Fewer than ${PROXY_BURST} in an hour are not filed: one alone is a single edge 502.`] : []),
     "",
     "**Where to look**",
     "",

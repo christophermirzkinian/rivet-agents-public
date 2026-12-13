@@ -25,7 +25,7 @@ import type { Router } from "./router.js";
 const SMALL_BODY_MAX = 16 * 1024;
 
 export function register(router: Router): void {
-  const { config, store, bridge, requireSession, push, logger, now, addUpdate, refreshWaits, workers, titles } = router.deps;
+  const { config, store, bridge, requireSession, push, logger, now, clock, addUpdate, refreshWaits, workers, titles } = router.deps;
   // Settings › Behaviours' Promise keeper, read by the ask sweep each minute.
   const behaviours = new BehavioursStore(config.dataDir);
   const ops = createOps({
@@ -36,6 +36,7 @@ export function register(router: Router): void {
     checks: config.healthChecks,
     fetch: globalThis.fetch,
     now,
+    clock,
     addUpdate,
     workers: () => workers().workers,
     refreshWaits,

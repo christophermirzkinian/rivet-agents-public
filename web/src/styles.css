@@ -68,7 +68,7 @@
   /* Normal phone-app density (Gmail/Slack): Rivet is the owner's alone, not sized for small phones.
      Body 14, secondary 12; buttons and taps 44, never bigger. */
   /* Text size (chat-text-size.ts, on <html> as data-chat-text): every word in the app scales by --text-scale, Medium 1.
-     Size text with an --fs-* token or calc(Npx * var(--text-scale)); text-size-scale.test.ts fails on a bare px size. */
+     Size text with an --fs-* token or calc(Npx * var(--text-scale)), never a bare px size. */
   --text-scale: 1;
   --fs-xs: calc(12px * var(--text-scale));
   --fs-s: calc(12px * var(--text-scale));

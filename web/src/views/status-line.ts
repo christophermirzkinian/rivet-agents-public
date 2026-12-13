@@ -35,14 +35,17 @@ let schedules: SchedulesResponse | null = null;
 /**
  * Letting go of the line and taking it again starts a new read while an earlier one may be out: a read lands only when
  * no read sent after it has landed, so an older list never replaces a newer one, and a failed newer read still lets an
- * older list land. A session reset drops every read still out.
+ * older list land, though the list it brings is still not the latest read. A session reset drops every read still out.
  */
 let schedulesSent = 0;
 let schedulesLanded = 0;
+/** The newest read sent that failed, by its sending: a list read before it is not current, whichever lands first. */
+let schedulesFailedAt = 0;
 /** The latest read of the schedules failed: the list kept is the last read, or there is none. */
 let schedulesFailed = false;
 onSessionReset(() => {
   schedulesLanded = schedulesSent;
+  schedulesFailedAt = 0;
   schedules = null;
   schedulesFailed = false;
 });
@@ -186,19 +189,24 @@ function paint(): void {
 async function loadSchedules(): Promise<void> {
   const count = () => (opsData.ops?.summary ? failingSchedules(opsData.ops) : 0);
   const named = () => (countedSchedules() ?? []).map((schedule) => schedule.id).join("|");
-  const was = schedulesOwned(count());
-  const wasNamed = named();
-  const wasFailed = schedulesFailed;
   const mine = ++schedulesSent;
+  let was: boolean;
+  let wasNamed: string;
+  let wasFailed: boolean;
   try {
     const next = await scheduleApi.get();
     if (mine <= schedulesLanded) return;
     schedulesLanded = mine;
+    // As they stand when this read lands: an older read may have landed, or a newer one failed, since it was sent.
+    was = schedulesOwned(count());
+    wasNamed = named();
+    wasFailed = schedulesFailed;
     schedules = next;
-    schedulesFailed = false;
+    schedulesFailed = schedulesFailedAt > mine;
   } catch {
     // Only the latest read sent counts, and none from before a session reset: an older one failing says nothing.
     if (mine !== schedulesSent || mine <= schedulesLanded) return;
+    schedulesFailedAt = mine;
     if (!schedulesFailed) {
       schedulesFailed = true;
       changed();

@@ -51,14 +51,18 @@ import { coveredOver } from "../push.js";
 import {
   app,
   changed,
+  chatUnreadFailed,
   deck,
   laterCards,
   MAC_WAITS,
   macOffline,
   refresh as refreshBoard,
   sameSession,
+  setChatUnread,
+  shiftChatUnread,
   signedOut,
   subscribe,
+  unreadTurn,
 } from "../state.js";
 import { onSessionReset } from "../session.js";
 import { lostNotice, type Shared } from "../share-target.js";
@@ -95,7 +99,7 @@ import { closeSheet, openSheet } from "./sheet.js";
 import { flash } from "./toast.js";
 import { stopText, thingFacts } from "./thing.js";
 import { useTap, watchDepth } from "../usage.js";
-import { fellAsleep, onCap, onWake } from "../rivet-sleep.js";
+import { fellAsleep, isAsleep, onCap, onWake } from "../rivet-sleep.js";
 import { TYPED, typedEnd, typedLine } from "../rivet-words.js";
 import { holdsWrites } from "../held-writes.js";
 
@@ -1024,6 +1028,11 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
   let loadFailed = false;
   let listTimer = 0;
   let listTicket = 0;
+  /**
+   * Things Chat marked read, with the badge turn of each and the replies in since: a list read sent before keeps them
+   * read but for those replies (loadList).
+   */
+  const readHere = new Map<string, { turn: number; fresh: number }>();
   /** Whether Chat has messages before the earliest loaded; null until its first page loaded. */
   let earlierMore: boolean | null = null;
   /** The first message of the earliest page loaded, in the server's order: the cursor for the page before it. */
@@ -2650,11 +2659,14 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     };
     const rows = list.conversations.filter((row) => countsUnread(row) && readable(row) && seen(row));
     if (!rows.length) return;
+    const before = chatBadge(list.conversations);
+    const turn = unreadTurn();
     for (const row of rows) {
       row.unread = 0;
       row.markedUnread = false;
+      readHere.set(row.id, { turn, fresh: 0 });
     }
-    noteUnread();
+    noteChange(before, turn);
     // Their cards go quiet and the bar's count goes with them now, not at the next list read: a stale "N new" left
     // Mark all read with nothing to read, so a tap did nothing. After this render, as it may be inside one.
     queueMicrotask(() => {
@@ -2671,24 +2683,31 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
   }
 
   /** A failed read of the conversations: the badge keeps its last count, and the dock says it is the last read (the 60 s refresher tries again). */
-  function listFailed(): false {
+  function listFailed(read: number): false {
     // The due clock reads its own asks each minute too, so a server that is down greys it as well, never a clock left
     // looking current.
     due.refresh();
-    if (!app.chatUnreadStale) {
-      app.chatUnreadStale = true;
-      changed();
-    }
+    // A badge count read after this one was sent is current: this failure says nothing about it. Rivet Cloud asleep is
+    // no failure (rivet-sleep.ts shows that), as on the board's read.
+    if (!isAsleep() && chatUnreadFailed(read)) changed();
     return false;
   }
 
-  /** The Chat tab's badge: 1 while Rivet has replied in Chat, plus each thing with a reply not read. */
-  function noteUnread(): void {
-    if (!list) return;
-    const count = chatBadge(list.conversations);
-    if (app.chatUnread === count) return;
-    app.chatUnread = count;
-    changed();
+  /**
+   * The Chat tab's badge: 1 while Rivet has replied in Chat, plus each thing with a reply not read. A list read counts
+   * as read at its sending (`read`); a board read sent later wins over it, whichever lands first. A change made here (a
+   * line read, a reply in) moves the count shown by what it changed in the list (`before`, the list's count before it),
+   * never counting the list again: the count shown may be a board's, read after the list.
+   */
+  function noteUnread(count: number, read: number): void {
+    const was = [app.chatUnread, app.chatUnreadStale];
+    if (!setChatUnread(count, read)) return;
+    if (app.chatUnread !== was[0] || app.chatUnreadStale !== was[1]) changed();
+  }
+
+  /** A change made here at `turn` to the list, whose count was `before` it: the badge moves by as much. */
+  function noteChange(before: number, turn: number): void {
+    if (list && shiftChatUnread(chatBadge(list.conversations) - before, turn)) changed();
   }
 
   /** Chat on its newest, or brought to `focus` (a search hit, a notification's line) once it loads. */
@@ -2816,26 +2835,35 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     }
     const ticket = ++listTicket;
     const stamp = nextStamp();
+    // The badge's count this read brings is as old as its sending (state.ts setChatUnread).
+    const read = unreadTurn();
     return cmd.getConversations().then(
       (response) => {
         if (!alive || ticket !== listTicket) return false;
-        if (!response || !Array.isArray(response.conversations)) return listFailed();
+        if (!response || !Array.isArray(response.conversations)) return listFailed(read);
         for (const row of response.conversations)
           heardProject(row.id, row.appOnly, stamp);
         if (home === null) home = listTop(response.conversations);
+        // Its count is as the server stood at its sending; the lines Chat read after that stay read in it, never read
+        // again, which would take them off the badge twice (the badge adds Chat's later changes to the count itself).
+        const count = chatBadge(response.conversations);
+        for (const row of response.conversations) {
+          const mark = readHere.get(row.id);
+          if (mark && mark.turn > read) {
+            row.unread = mark.fresh;
+            row.markedUnread = false;
+          }
+        }
+        for (const [id, mark] of readHere) if (mark.turn <= read) readHere.delete(id);
         list = response;
         due.refresh();
-        if (app.chatUnreadStale) {
-          app.chatUnreadStale = false;
-          changed();
-        }
-        noteUnread();
+        noteUnread(count, read);
         render(false);
         return true;
       },
       (error: unknown) => {
         if (!alive || ticket !== listTicket || authFail(error)) return false;
-        return listFailed();
+        return listFailed(read);
       },
     );
   }
@@ -3086,6 +3114,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     if (!list) return;
     const at = list.conversations.findIndex((row) => row.id === id);
     if (at < 0) return;
+    const before = chatBadge(list.conversations);
     const rows = [...list.conversations];
     rows[at] = {
       ...rows[at]!,
@@ -3095,7 +3124,10 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
       unread: rows[at]!.unread + (fresh ? 1 : 0),
     };
     list = { ...list, conversations: rows };
-    noteUnread();
+    // A reply in after Chat read the line: a list read sent before shows it unread on the row, as the badge counts it.
+    const mark = readHere.get(id);
+    if (fresh && mark) mark.fresh += 1;
+    noteChange(before, unreadTurn());
   }
 
   /** Speaks, oldest first, the Rivet messages not heard before and not older than the home; the first load only sets it. */

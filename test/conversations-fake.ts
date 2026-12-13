@@ -300,6 +300,9 @@ export function fakeServer(messages: ChatMessage[], conversations: Record<string
     }
     // No asks: the due clock stays away (a body with no asks list is a failed read, which shows it greyed).
     if (url.pathname === "/api/asks") return json({ asks: [] });
+    // A board's refresh reads these too: a status with no bridge, or threads with no list, would not be the server's.
+    if (url.pathname === "/api/status") return json({ board: { version: 1, updatedAt: null }, bridge: { connected: true, lastSeenAt: null } });
+    if (url.pathname === "/api/card-threads") return json({ cards: [] });
     return json({});
   }
 

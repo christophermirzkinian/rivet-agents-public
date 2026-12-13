@@ -12,14 +12,14 @@ const WEEKDAYS: Record<string, number> = { sun: 0, sunday: 0, mon: 1, monday: 1,
 /** The day words that are promise words of their own. */
 const DAY_CUES = new Set(["today", "tonight", "tomorrow", "tmrw"]);
 /** Between a promise word and its time: "ETA: 08:10", "by Mon at 9", "by around 9". */
-const FILLERS = new Set(["at", ":", "~", "about", "around", "the", "latest", "approx"]);
+const FILLERS = new Set(["at", ":", "：", "~", "about", "around", "the", "latest", "approx"]);
 /** A bare hour followed by one of these is a count, not a time ("by 15 min", "by 9 PRs"). */
 const UNITS = new Set(["m", "min", "mins", "minute", "minutes", "h", "hr", "hrs", "hour", "hours", "s", "sec", "secs", "second", "seconds", "d", "day", "days", "%", "x", "k", "px", "pr", "prs", "of", "items", "files", "tests", "chats", "more"]);
 /**
  * What may follow a bare hour ("by 9"): the line's end, a stop, a day word or one of these. Anything else reads as a
  * count, a range or a date ("by 2 failing checks", "2-3 hours", "1/12"), so a bare hour before it is no promise.
  */
-const AFTER_BARE = new Set([",", ".", ";", ":", "!", "?", ")", "o", "sharp", "latest", "with"]);
+const AFTER_BARE = new Set([",", ".", ";", ":", "!", "?", ")", "，", "。", "；", "！", "？", "）", "o", "sharp", "latest", "with"]);
 /** Between a promise word and a bare hour: "by around 9". */
 const NEAR = new Set(["~", "about", "around", "approx"]);
 /**
@@ -28,7 +28,7 @@ const NEAR = new Set(["~", "about", "around", "approx"]);
  */
 const PAST = new Set(["yesterday", "ago", "earlier", "last", "was", "were"]);
 /** Where a clause ends: a past word before it speaks of another clause ("red yesterday; card by 8:30"). */
-const STOPS = new Set([",", ".", ";", "!", "?"]);
+const STOPS = new Set([",", ".", ";", "!", "?", "，", "。", "；", "！", "？"]);
 /**
  * The slip verbs whose "to", right before the time, is a promise word and a slip cue ("moved to Wed 9am", "pushed back
  * to 10:00"). Only right before it: "pushed to main by 9:42am" and "moved to review by 9:42am" are a step's report.
@@ -44,38 +44,87 @@ const REVISED = new Set(["revised", "updated"]);
 const DETERMINERS = new Set(["my", "our", "your", "their", "his", "her", "its", "the", "a", "an", "this", "new", "final", "latest"]);
 /** Marks that close a subject, looked past to the word they close: "a1 (#88) updated", "`a1` updated", "**a1** revised". */
 // The two angle quotes go by code so the export's owner-quote scan does not read them as quoted words.
-const CLOSERS = new Set([")", "]", "}", ">", "」", "』", "`", '"', "'", "“", "”", "‘", "’", "*", "_", ...String.fromCharCode(0xab, 0xbb)]);
+const CLOSERS = new Set([")", "]", "}", ">", "」", "』", "）", "］", "】", "〉", "》", "`", '"', "'", "“", "”", "‘", "’", "*", "_", ...String.fromCharCode(0xab, 0xbb)]);
 /** A bracket's opener: a bracket opened earlier on the line closes a subject whatever it holds ("a1 PR (green!) updated"). */
-const OPENERS: Readonly<Record<string, string>> = { ")": "(", "]": "[", "}": "{", ">": "<", "」": "「", "』": "『" };
-/** Marks that join two verbs as "and" does: "a1 merged & updated ETA", "merged/updated". */
-const JOINERS = new Set(["&", "+", "/"]);
+const OPENERS: Readonly<Record<string, string>> = { ")": "(", "]": "[", "}": "{", ">": "<", "」": "「", "』": "『", "）": "（", "］": "［", "】": "【", "〉": "〈", "》": "《" };
+/**
+ * A list item's number or letter: "1) Revised ETA", "b) updated due", "2.1)", "ii)", and one full-width digit ("１）";
+ * the tokens split full-width digits one by one). Two digits at most, so a wrapped line's "412)" is a count, and one
+ * after a dot, so "9.30" and "20.10" are not labels.
+ */
+const LIST_MARK = /^(?:\p{Nd}{1,2}(?:\.\p{Nd})?|\p{Ll}|[ivx]{1,4})$/u;
+/** Before a list item: a stop other than a comma, or a colon, ASCII or full width ("CI slow; 2) revised"). */
+const ITEM_AFTER = new Set([".", ";", "!", "?", ":", "。", "；", "！", "？", "："]);
+/**
+ * A bullet at the line's start or after a stop, before a list item ("- 3) Updated ETA"); an emoji counts too (EMOJI).
+ * Not "#" or ">": "#12)" and "> 88)" start a wrapped line inside a bracket as often ("(fixes\n#12) updated").
+ */
+const BULLETS = new Set(["-", "–", "—", "*", "•", "+", "·", "▪", "‣", "・"]);
+const EMOJI = /^(?:[\uD800-\uDFFF\uFE0F]|\p{Extended_Pictographic})$/u;
+/** Circled, bracketed and full-stop numbers, list bullets of their own ("① Revised ETA", "⑴", "⒈"). */
+const CIRCLED = /^[\u2460-\u249B\u24EA-\u24FF\u2776-\u2793\u3251-\u325F\u32B1-\u32BF]$/;
+/** Smileys before an unopened ")", which close no subject: ":)", ";-)", "=)", ":^)". */
+const SMILEY_EYES = new Set([":", ";", "=", "：", "；"]);
+const SMILEY_NOSES = new Set(["-", "^", "'", "o"]);
+/** Marks that join two verbs as "and" does: "a1 merged & updated ETA", "merged/updated", full width too. */
+const JOINERS = new Set(["&", "+", "/", "＆", "＋", "／"]);
+/** Before "'s", the words whose "'s" is "is" or "has", not a possessive: "it's updated ETA", "that's revised due". */
+const CONTRACTED = new Set(["it", "that", "he", "she", "what", "who"]);
 /** The slip verbs whose "until" or "till" gives a new time: "delayed until 10:30" ("keep pushing until 10:30" does not). */
 const SLIP_UNTIL = new Set(["delayed", "postponed", "rescheduled", "slipped", "pushed", "moved", "bumped"]);
 /** Before "now", where a slip is said: the line's start, a stop, "is" or "eta" ("CI down; now by 10", "ETA is now 9"). */
-const NOW_AFTER = new Set(["is", "eta", ",", ".", ";", ":", "!", "?", "-", "(", ")"]);
+const NOW_AFTER = new Set(["is", "eta", ",", ".", ";", ":", "!", "?", "-", "(", ")", "，", "。", "；", "：", "！", "？", "（", "）"]);
+/** True when a list item starts at `s`: the line's start, ITEM_AFTER (no comma), or a bullet or emoji that starts one. */
+const itemStart = (tokens: readonly string[], s: number): boolean =>
+  s === 0 || ITEM_AFTER.has(tokens[s - 1]!) || ((BULLETS.has(tokens[s - 1]!) || EMOJI.test(tokens[s - 1]!)) && itemStart(tokens, s - 1));
+/** The opener that the bracket at `j` closes, earlier on the line and not closed already ("(a) (b) c)" has none), or -1. */
+function openerOf(tokens: readonly string[], j: number, opener: string): number {
+  let depth = 0;
+  for (let i = j - 1; i >= 0; i -= 1) {
+    if (tokens[i] === tokens[j]) depth += 1;
+    else if (tokens[i] === opener && (depth -= 1) < 0) return i;
+  }
+  return -1;
+}
 /**
  * True when the word at `k` follows a subject: a word or number other than a determiner stands right before it, or
  * before the marks that close it ("a1 PR updated", "a1 (#88) updated", "`a1` updated"), a bracket opened earlier on
  * the line closes right before it ("a1 PR (green!) updated"), or a joiner after a word does ("merged & updated"). The
  * line's start, an opening or stop mark, a bullet or list number, an emoji or a possessive ("CI slow; revised", "*
- * Revised", "+ Revised", "1) Revised", "— updated", "(updated", "a1's revised") is none.
+ * Revised", "+ Revised", "1) Revised", "1️⃣ Revised", "— updated", "(updated", "a1's revised") is none. A list item's
+ * number or letter in a bracket, at the line's start or after a stop other than a comma, a colon, a bullet or an emoji,
+ * is a list marker too ("1) Revised", "(a) Revised", "（1）Revised", "CI slow; 2) revised", "✅ 1) Revised"; not a
+ * ticked "[x]"), and so is a circled number ("① Revised"). Any other bracket not opened on the line closes a subject
+ * that stands before it ("lint clean) updated" from a bracket opened on an earlier line, "a1 merged 8) updated", "all
+ * green ✅) updated", "(fixes\n#12) updated"), unless it ends a smiley (":)", ";-)", "=)") or is a bare ">", as often an
+ * arrow ("CI slow > revised"). An "'s" after "it", "that" and the like is "is" or "has": "it's updated ETA".
  */
 function afterSubject(tokens: readonly string[], k: number): boolean {
   let j = k - 1;
   while (j >= 0 && CLOSERS.has(tokens[j]!)) {
     const opener = OPENERS[tokens[j]!];
-    if (opener !== undefined) return j > 0 && tokens.lastIndexOf(opener, j - 1) >= 0;
+    if (opener !== undefined) {
+      const open = openerOf(tokens, j, opener);
+      // "- [x] updated" is a ticked box, not a list label.
+      const label = open === j - 2 && LIST_MARK.test(tokens[j - 1]!) && !(tokens[j] === "]" && tokens[j - 1] === "x");
+      if (open >= 0) return !(label && itemStart(tokens, open));
+      if (j > 0 && LIST_MARK.test(tokens[j - 1]!) && itemStart(tokens, j - 1)) return false;
+      if (tokens[j] === ">" || j === 0) return false;
+      return !(SMILEY_EYES.has(tokens[j - 1]!) || (SMILEY_NOSES.has(tokens[j - 1]!) && SMILEY_EYES.has(tokens[j - 2] ?? "")));
+    }
     j -= 1;
   }
   const word = tokens[j];
   if (word === undefined) return false;
   if (JOINERS.has(word)) return j > 0;
+  // A keycap ("1️⃣") or a circled number ("①") is a list number's bullet, not a number.
+  if (word === "\u20e3" || CIRCLED.test(word)) return false;
   // A combining mark is read by the character it marks: "José" typed decomposed is a word, "⚠️" is not.
   let base = j;
   while (base > 0 && /^\p{M}/u.test(tokens[base]!)) base -= 1;
   if (!/^[\p{L}\p{N}]/u.test(tokens[base]!) || DETERMINERS.has(word)) return false;
-  // A possessive or "here's" names the time: "a1's revised ETA".
-  return !(word === "s" && j === k - 1 && (tokens[j - 1] === "'" || tokens[j - 1] === "’"));
+  // A possessive or "here's" names the time: "a1's revised ETA"; "it's" is "it is" or "it has".
+  return !(word === "s" && j === k - 1 && (tokens[j - 1] === "'" || tokens[j - 1] === "’") && !CONTRACTED.has(tokens[j - 2] ?? ""));
 }
 /** True when the word before `k` (past "back" or "out") is a slip verb: "pushed back to". */
 const slipVerbBefore = (tokens: readonly string[], k: number): boolean =>

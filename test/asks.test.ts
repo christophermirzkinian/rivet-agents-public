@@ -110,6 +110,19 @@ describe("asks", () => {
     });
   });
 
+  it("answers 201 for an ask it stored when the read that tells open apps of its thread fails", async () => {
+    const rows = vi.spyOn(CommandStore.prototype, "threadRows").mockImplementation(() => {
+      throw new Error("SQLITE_BUSY: database is locked");
+    });
+    try {
+      expect((await send("POST", "/api/asks", { id: "a-1", words: "Build the flyer", replyId: "m-1" })).status).toBe(201);
+      expect(rows).toHaveBeenCalled();
+    } finally {
+      rows.mockRestore();
+    }
+    expect((await get("a-1")).replyId).toBe("m-1");
+  });
+
   it("takes an import's date and note, and refuses a taken id with 409", async () => {
     const ask = await create({ id: "l-8", words: "x", stage: "shipped", createdAt: "2026-09-30T00:00:00Z", note: "LIVE 11:45Z", who: "owner" });
     expect(ask.createdAt).toBe("2026-09-30T00:00:00.000Z");

@@ -62,7 +62,7 @@ export function registerConversations(
   const { config, store, requireSession, now, logger, push } = router.deps;
 
   /** Every conversation as a row, with the order it arrived in, the open ones and the rest. Reads never write. */
-  function rows(opened?: string): { open: { summary: ConversationSummary; seq: number }[]; older: { summary: ConversationSummary; seq: number }[] } {
+  function rows(opened?: string, taken?: ReturnType<ThreadsApi["summaries"]>): { open: { summary: ConversationSummary; seq: number }[]; older: { summary: ConversationSummary; seq: number }[] } {
     const at = now().toISOString();
     const cutover = commands.cutover(at);
     commands.ensureUpdates(at);
@@ -73,7 +73,7 @@ export function registerConversations(
     } catch (error) {
       logger.error(`[conversations] Agent Chat not seeded: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const read = threads.summaries(opened);
+    const read = taken ?? threads.summaries(opened);
     const { rows: threadRows, threads: summaries, links, waiting } = read;
     const unread = commands.unreadCounts(cutover);
     const linked = linksOf(read);
@@ -203,8 +203,10 @@ export function registerConversations(
   });
 
   function detail(id: string): ConversationDetail {
-    const thread = threads.detail(id);
-    const { open, older } = rows(id);
+    // One status read for the thread and its row in the list, not one each.
+    const read = threads.summaries(id);
+    const thread = threads.detail(id, read);
+    const { open, older } = rows(id, read);
     const conversation = [...open, ...older].find((row) => row.summary.id === id)!.summary;
     return { ...thread, conversation };
   }
@@ -302,7 +304,7 @@ export function registerConversations(
     let thread: string;
     if (existing) thread = existing.threadId ?? existing.id;
     else {
-      const { owner } = threads.summaries(undefined, card);
+      const { owner } = threads.ownership(card);
       const fits = (id: string | null | undefined) => (id && !ownsNoCard(id) ? id : null);
       // The conversation the card was filed in wins; then as before. An answer from before conversations
       // (retried now) keeps the conversation Rivet's replies to it are in; a card filed nowhere joins one its stem,
@@ -361,7 +363,10 @@ export function registerConversations(
     // Rivet's chat is no sign of an ask's ownership either.
     const chat = need.chat && !MIXED_CHATS.has(need.chat.toLowerCase()) ? need.chat : undefined;
     const card: CardItem & { id: string } = { id: need.id, ...(need.askId ? { askId: need.askId } : {}), ...(need.repo ? { repo: need.repo } : {}), ...(need.pr !== undefined ? { pr: need.pr } : {}), ...(chat ? { chat } : {}) };
-    const { owner } = threads.summaries(undefined, card);
+    // Placing takes an owner only at strength 3 and up (an ask's, its card's or Rivet's steps' link), which no thread's
+    // messages give, so they are not read: a board write places each new card against the threads as the cards before
+    // it left them, so this runs once per card.
+    const { owner } = threads.ownership(card, { said: false });
     const fits = (id: string | null | undefined) => (id && !ownsNoCard(id) ? id : null);
     const replyTo = typeof need.replyTo === "string" ? need.replyTo : null;
     let unknownReply = false;
@@ -618,14 +623,15 @@ export function registerConversations(
       json(response, 200, { moved: 0, conversation: detail(into) } satisfies MergeResponse);
       return;
     }
-    const before = threads.summaries();
+    // Read before the merge moves anything: its folders, not every thread's status.
+    const before = threads.places();
     if (before.appOnly.includes(from) !== before.appOnly.includes(into)) throw new HttpError(409, "one of them stays in the app and the other can be shared");
     const moved = commands.mergeConversation(from, into);
     // Two app-only conversations stay app-only as one, whatever you move it to or whichever ask leads later: `from`'s
     // settings go, so the project that kept them private is filed (Rivet's filing, which no Move or ask overrides) on the
     // one that stays.
     if (before.appOnly.includes(into)) {
-      const kept = [into, from].map((id) => before.threads.find((thread) => thread.id === id)).flatMap((thread) => [thread?.filed, thread?.project]);
+      const kept = [into, from].map((id) => before.places.get(id)).flatMap((place) => [place?.filed, place?.project]);
       const project = kept.find((one): one is ThreadProject => typeof one === "string" && APP_ONLY_PROJECTS.has(one as ThreadProject));
       if (project) commands.patchThread(into, { project }, now().toISOString());
     }
@@ -655,12 +661,12 @@ export function registerConversations(
     const dryRun = parsed.data.dryRun === true;
     if (!dryRun && plan.length > 0) {
       // Each split conversation's app-only project, from the same view the merge reads (its ask and the titler count too).
-      const before = threads.summaries();
+      const before = threads.places();
       const appOnly = new Map(
-        before.threads.flatMap((thread) => {
-          if (!before.appOnly.includes(thread.id)) return [];
-          const project = [thread.filed, thread.project].find((one): one is ThreadProject => typeof one === "string" && APP_ONLY_PROJECTS.has(one as ThreadProject));
-          return project ? [[thread.id, project] as const] : [];
+        [...before.places].flatMap(([id, place]) => {
+          if (!before.appOnly.includes(id)) return [];
+          const project = [place.filed, place.project].find((one): one is ThreadProject => typeof one === "string" && APP_ONLY_PROJECTS.has(one as ThreadProject));
+          return project ? [[id, project] as const] : [];
         }),
       );
       commands.splitConversations(plan, appOnly, now().toISOString());

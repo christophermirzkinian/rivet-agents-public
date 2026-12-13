@@ -86,12 +86,26 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
     return "session";
   }
 
+  /**
+   * A finished run's red cards, then the Seen updates due: the store keeps one until its card is in (200, or 409 as its
+   * id is on the board already), so a refused one goes again at a later sweep. A refusal is logged once.
+   * A refused write still rewrites the board (a full one answers 507 after it), so the pass stops at the first refusal,
+   * and a refused note waits a few minutes before it goes again. Notes refused least go first, so one the board always
+   * refuses sinks. Once one refused before is in, the pass stops too: the board had no room, so it sends no more now.
+   * A board at MAX_CARDS still makes room as it does for every update card (roomForCards: Seen ones first, then the
+   * oldest), so a later card can push one already in off it.
+   */
   function publish(outcome: JobOutcome | undefined): void {
-    if (!outcome) return;
-    pushFailing(push, logger, outcome.fresh);
-    for (const note of outcome.notes) {
+    if (outcome) pushFailing(push, logger, outcome.fresh);
+    const at = now();
+    for (const id of jobs.dropStaleNotes(at)) logger.error(`[jobs] update ${id} dropped: still not added two days after it was due`);
+    for (const note of jobs.dueNotes(at)) {
       const added = addUpdate({ id: note.id, title: note.title, ask: note.ask });
-      if (added.status !== 200 && added.status !== 409) logger.error(`[jobs] update ${note.id} not added: ${added.error ?? added.status}`);
+      if (added.status === 200 || added.status === 409) {
+        jobs.noteSent(note.id);
+        if (note.tries === 0) continue;
+      } else if (jobs.noteRefused(note.id, at) === 1) logger.error(`[jobs] update ${note.id} not added: ${added.error ?? added.status}; it goes again in a few minutes`);
+      break;
     }
   }
 
@@ -330,10 +344,8 @@ export function registerJobs(router: Router, commands: CommandStore, deps: JobRo
       else if (action.op === "run" && failed) jobs.runNotStarted(action.id, entry.id, why("the Mac could not run it"), now());
       else if (action.op === "create" && entry.status === "succeeded") {
         const next = nextRunTime(job.spec.when, now());
-        publish({
-          fresh: [],
-          notes: [{ id: `${JOB_NOTE_PREFIX}${job.id}-set`, title: `Job set: ${job.spec.name}`, ask: `${whenWords(job.spec.when)}.${next ? ` Next run ${dayTimeWords(next)}.` : ""}` }],
-        });
+        jobs.queueNote({ id: `${JOB_NOTE_PREFIX}${job.id}-set`, title: `Job set: ${job.spec.name}`, ask: `${whenWords(job.spec.when)}.${next ? ` Next run ${dayTimeWords(next)}.` : ""}` }, now());
+        publish(undefined);
       }
     },
   };

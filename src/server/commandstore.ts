@@ -48,6 +48,7 @@ import type { MediaItemType, MediaSource } from "../shared/media.js";
 import { searchNeedles } from "../shared/names.js";
 import { NO_REPO } from "../shared/board.js";
 import { titleTyped } from "./threads.js";
+import { SteadyStamps } from "./timers.js";
 import { APP_ONLY_PROJECTS, MAX_THREAD_STEPS, MAX_THREAD_TITLE, textMentions, threadTitle, type Mentions, type PrRef, type StepKind, type ThreadPatch, type ThreadProject, type ThreadStatus } from "../shared/threads.js";
 
 // See store.ts: node:sqlite goes through createRequire under vitest.
@@ -598,8 +599,16 @@ export class CommandStore {
   private readonly db: DatabaseSync;
   /** threadRows' last answer, while the chat version it was read at holds. */
   private rows: { version: number; rows: readonly ThreadRow[] } | null = null;
+  /**
+   * Each chat window this process opened or has read since it started, by its lead and opening time: its Send delay and
+   * cap run on the monotonic clock from then, so a wall clock stepped back never holds the lines and a step forward
+   * after that never cuts the delay or its Cancel (a step before a restart's first read still counts).
+   */
+  private readonly windows: SteadyStamps;
 
-  constructor(dataDir: string) {
+  /** `clock` is the monotonic clock chat windows are timed on (timers.ts monotonicClock); absent, they run on the wall clock. */
+  constructor(dataDir: string, clock?: () => number) {
+    this.windows = new SteadyStamps(clock);
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, "rivet.sqlite"));
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
@@ -666,6 +675,8 @@ export class CommandStore {
     maxText = BATCH_MAX_TEXT,
     maxImages = MAX_CHAT_IMAGES,
   ): { entry: AuditEntry; closed: AuditEntry | null; sent: AuditEntry | null } {
+    // Read with the caller's `now`, before any read or lock wait, so a window marked here is timed from that moment.
+    const mono = this.windows.reading();
     const existing = this.getActionByClientId(input.clientId);
     if (existing) return { entry: existing, closed: null, sent: null };
     const delay = this.chatSendDelay();
@@ -676,6 +687,8 @@ export class CommandStore {
       const open = this.db
         .prepare("SELECT * FROM audit WHERE kind = 'chat' AND status = 'collecting' AND batch_id = id ORDER BY rowid DESC LIMIT 1")
         .get() as Row | undefined;
+      // The open window's time now, on the clock it is timed on: a line that joins it moves its deadline on that clock.
+      const windowNow = open ? this.windowNow(open, now, mono) : now;
       if (open) {
         const batch = this.combined(toEntry(open));
         const text = chatWindowText([batch.text, input.request.text]);
@@ -688,7 +701,7 @@ export class CommandStore {
         // A reply leads its own window, so the window's one line says what it answers; a window holds one conversation.
         const conversation = input.request.conversation;
         const sameConversation = conversation === undefined || (conversation !== null && this.threadOf(open.id as string) === conversation);
-        const fits = now < deadline(open) && photosFit && filesFit && text.length <= maxText && !input.request.replyTo && sameConversation;
+        const fits = windowNow < deadline(open) && photosFit && filesFit && text.length <= maxText && !input.request.replyTo && sameConversation;
         if (fits) lead = open.id as string;
         else closed = this.flush(open.id as string, input.at);
       }
@@ -709,7 +722,7 @@ export class CommandStore {
           // A new window keeps the Send delay it opened with: a change later never moves a countdown already running.
           lead ? null : delay.on ? delay.seconds * 1000 : 0,
         );
-      if (lead) this.db.prepare("UPDATE audit SET batch_last_at = ? WHERE id = ?").run(now, lead);
+      if (lead) this.db.prepare("UPDATE audit SET batch_last_at = ? WHERE id = ?").run(windowNow, lead);
       const { conversation } = input.request;
       this.addChatMessage({
         id: input.id,
@@ -724,6 +737,7 @@ export class CommandStore {
       // Send delay Off: the window this line is in goes now, with no countdown and so no Cancel.
       const sent = delay.on ? null : this.flush(lead ?? input.id, input.at);
       this.db.exec("COMMIT");
+      if (!lead && !sent) this.windows.mark(input.id, now, now, mono);
       return { entry: this.getAction(input.id)!, closed, sent };
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -733,13 +747,31 @@ export class CommandStore {
 
   /** Closes every chat window whose deadline has passed; each comes back as its lead, carrying the whole window. */
   flushDue(now: number, at: string): AuditEntry[] {
-    const due = this.db
-      .prepare(
-        `SELECT id FROM audit WHERE kind = 'chat' AND status = 'collecting' AND batch_id = id
-           AND MIN(batch_last_at + COALESCE(batch_quiet_ms, ?), batch_first_at + ?) <= ? ORDER BY rowid`,
-      )
-      .all(BATCH_QUIET_MS, BATCH_CAP_MS, now) as Row[];
-    return due.map((row) => this.flush(row.id as string, at)).filter((entry): entry is AuditEntry => entry !== null);
+    const mono = this.windows.reading();
+    const open = this.db
+      .prepare("SELECT id, batch_first_at, batch_last_at, batch_quiet_ms FROM audit WHERE kind = 'chat' AND status = 'collecting' AND batch_id = id ORDER BY rowid")
+      .all() as Row[];
+    // A window gone (sent, cancelled, or closed by a line) needs its mark no longer; one still collecting keeps it, so a
+    // due window whose flush throws below is still timed on the monotonic clock at the next sweep.
+    const collecting = new Set(open.map((row) => row.id as string));
+    this.windows.prune((id) => collecting.has(id));
+    const due = open.filter((row) => deadline(row) <= this.windowNow(row, now, mono)).map((row) => row.id as string);
+    return due.map((id) => this.flush(id, at)).filter((entry): entry is AuditEntry => entry !== null);
+  }
+
+  /**
+   * The time now for window `lead`, on the monotonic clock: from its opening when this process opened it, else from
+   * when this process first read it, then taken as `now` or its last line if later. A window written before a restart
+   * after the wall clock was stepped back is otherwise held by the step.
+   */
+  private windowNow(lead: Row, now: number, mono: number | undefined): number {
+    const id = lead.id as string;
+    const first = lead.batch_first_at as number | null;
+    if (first !== null && !this.windows.has(id, first)) {
+      const last = typeof lead.batch_last_at === "number" ? lead.batch_last_at : now;
+      this.windows.mark(id, first, Math.max(now, last), mono);
+    }
+    return this.windows.now(id, first, now, mono);
   }
 
   /**
@@ -885,9 +917,9 @@ export class CommandStore {
     ).map((row) => ({ id: row.id as string, kind: row.kind as ActionKind }));
   }
 
-  /** GitHub issue writes the bridge has not answered yet, oldest first: each attach sends them again. */
+  /** GitHub issue writes the bridge has not answered yet, in written order (never `at`, which a stepped clock moves): each attach sends them again. */
   queuedIssueWrites(): AuditEntry[] {
-    return (this.db.prepare("SELECT * FROM audit WHERE kind = 'issue' AND status = 'queued' ORDER BY at, rowid").all() as Row[]).map(toEntry);
+    return (this.db.prepare("SELECT * FROM audit WHERE kind = 'issue' AND status = 'queued' ORDER BY rowid").all() as Row[]).map(toEntry);
   }
 
   /** One issue's GitHub writes, newest first. */
@@ -1368,7 +1400,7 @@ export class CommandStore {
 
   /**
    * Moves what splitPlan planned into conversations of their own; each keeps the app-only folder it left. `appOnly`:
-   * the app-only project of each conversation the plan splits that is app-only, however it came to be (threads.summaries).
+   * the app-only project of each conversation the plan splits that is app-only, however it came to be (threads.places).
    */
   splitConversations(plan: readonly SplitGroup[], appOnly: ReadonlyMap<string, ThreadProject>, at: string): void {
     this.db.exec("BEGIN IMMEDIATE");

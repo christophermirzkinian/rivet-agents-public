@@ -217,7 +217,10 @@ describe("the floor's life", () => {
     app.workers = null;
     app.workersAt = null;
     app.board = null;
+    app.status = null;
     opsData.timeline = null;
+    opsData.statusesLoaded = false;
+    opsData.statusesFailed = false;
     document.body.replaceChildren();
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -305,8 +308,19 @@ describe("the floor's life", () => {
     }
   });
 
+  /** A board and who is on what read, with nothing wrong: Rivet's own face is happy. */
+  function allRead(): void {
+    const at = new Date(NOW).toISOString();
+    app.board = { version: 1, updatedAt: at, board: { updatedAt: at, needs: [], coming: [], chats: [], shipped: [] } } as never;
+    app.status = { board: { version: 1, updatedAt: at }, bridge: { connected: true, lastSeenAt: null } } as never;
+    opsData.statusesLoaded = true;
+    // An earlier test's read of who is on what, failed with no server, may have landed since.
+    opsData.statusesFailed = false;
+  }
+
   it("cheers a merge made while the floor is open, never one it found on opening", () => {
     layOut(false);
+    allRead();
     opsData.timeline = timeline(merge(418, 40));
     const el = mount();
     const rivet = () => el.querySelector<HTMLElement>(".desk.is-rivet")!;
@@ -325,6 +339,20 @@ describe("the floor's life", () => {
     vi.advanceTimersByTime(5_000);
     expect(rivet().classList.contains("is-cheer")).toBe(false);
     expect(rivet().querySelector(".desk-mood")!.textContent).not.toBe(MOOD_WORDS.happy);
+  });
+
+  it("never cheers a merge while who is on what is unread: his desk keeps its own face and words", () => {
+    layOut(false);
+    allRead();
+    opsData.statusesLoaded = false;
+    opsData.statusesFailed = true;
+    opsData.timeline = timeline(merge(52, 40));
+    const el = mount();
+    opsData.timeline = timeline(merge(52, 40), merge(53, 1, { title: "Quiz: the last fixes (#53)" }));
+    changed();
+    const desk = el.querySelector<HTMLElement>(".desk.is-rivet")!;
+    expect(said(el).join(" ")).not.toContain("Merged:");
+    expect([desk.classList.contains("is-cheer"), desk.querySelector(".desk-mood")!.textContent === MOOD_WORDS.happy]).toEqual([false, false]);
   });
 
   it("stopped with a turn, a trip and a bubble pending, the floor leaves no timer behind, and a late paint starts none", () => {

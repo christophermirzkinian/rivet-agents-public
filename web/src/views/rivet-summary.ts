@@ -1,6 +1,8 @@
 import { agentName, paintAiTag } from "../cloud-agent.js";
 import { h } from "../dom.js";
-import { copyButtons } from "./agents.js";
+import { watchOps } from "../ops-data.js";
+import { subscribe } from "../state.js";
+import { copyButtons, readsNote } from "./agents.js";
 import { showRivetChat } from "./chat.js";
 import { closeSheet, openSheet } from "./sheet.js";
 
@@ -21,7 +23,20 @@ export function openRivetSummary(): void {
     },
     `${agentName()}'s chat`,
   );
-  openSheet(agentName(), { mount: (el) => el.append(copyButtons()), unmount: () => {} }, "Close", chat, { className: "rivet-sum", use: "rivet-summary" });
+  // What the summary could not read shows over it, and goes when a read lands.
+  const notes = h("div", { class: "agents-reads" });
+  const paint = () => notes.replaceChildren(...readsNote());
+  let stops: (() => void)[] = [];
+  const mount = (el: HTMLElement) => {
+    paint();
+    stops = [subscribe(paint), watchOps(paint)];
+    el.append(notes, copyButtons());
+  };
+  const unmount = () => {
+    for (const stop of stops) stop();
+    stops = [];
+  };
+  openSheet(agentName(), { mount, unmount }, "Close", chat, { className: "rivet-sum", use: "rivet-summary" });
   // The desk's sheet is headed by the agent's name: on a hosted machine with its AI tag, as the band and Chat are.
   const heading = document.querySelector<HTMLElement>(".rivet-sum .sheet-title");
   if (heading) paintAiTag(heading);

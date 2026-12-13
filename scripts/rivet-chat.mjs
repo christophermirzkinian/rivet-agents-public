@@ -15,7 +15,8 @@
 //                                types the text, then Enter
 //   interrupt <chat>             Escape
 //   read <chat> [--lines N]      the last N lines of its screen
-//   close <chat>                 ends its own process group and session; it is finished, and its report moves to read/
+//   close <chat>                 ends its own process group and session; it is finished, and its report moves to read/.
+//                                An agent not seen to stop keeps its session, and close says it may still be running
 //   archive <chat>               moves its report to read/ and leaves the chat open (it still has work)
 //   open <chat>                  attaches this terminal
 //
@@ -110,7 +111,10 @@ export async function main(argv = process.argv.slice(2), { ctx = runner.context(
       return 0;
     case "close": {
       const entry = runner.close(ctx, one(args, "close"));
-      out(`${entry.session} finished${entry.sessionLeft ? "; its tmux session was left running (it has no pane of the chat's)" : ""}`);
+      const stop = entry.stopUnconfirmed
+        ? "; its agent is not confirmed stopped and may still be running: check its tmux session"
+        : entry.sessionLeft ? "; its agent stopped, and its tmux session was left running" : "";
+      out(`${entry.session} finished${stop}`);
       return 0;
     }
     case "archive": {

@@ -1,5 +1,6 @@
 import { BadAnswer, CliError, claudeArgs, isRefusal, makeClaudeRun, cliDetail, MAX_STRIKES, TITLER_EFFORT, TITLER_MODEL } from "./threads-titler.mjs";
 import { ONE_LINE_RE } from "./threads.mjs";
+import { unconfused } from "./lookalikes.mjs";
 import { modelPickFile, readModelPick } from "./model-pick.mjs";
 
 // The row titler: every minute it asks the server for asks and chat rows whose words no Haiku pass has named
@@ -48,11 +49,42 @@ export const ROW_UNSAID_WORD = /\blive\b/i;
 const HIDDEN = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 /** @param {string} s */
 const bare = (s) => s.normalize("NFKD").replace(/\p{M}/gu, "").normalize("NFKC");
-/** Whether any reading of `s` the server makes has a word it refuses. @param {string} s */
+/** Whether any reading of `s` the server makes has a word it refuses, lookalikes (`🅻іᴠе`) read as letters too. @param {string} s */
 export function saysUnsaid(s) {
   const out = s.replace(HIDDEN, "");
   const spaced = s.replace(HIDDEN, " ");
-  return [s, out, spaced, out.normalize("NFKC"), spaced.normalize("NFKC"), bare(out), bare(spaced)].some((reading) => ROW_UNSAID_WORD.test(reading));
+  const readings = [s, out, spaced, out.normalize("NFKC"), spaced.normalize("NFKC"), bare(out), bare(spaced), unconfused(bare(out)), unconfused(bare(spaced))];
+  return readings.some((reading) => ROW_UNSAID_WORD.test(reading)) || saysBesideLookalike(s);
+}
+
+const WHOLE_UNSAID = new RegExp(`^(?:${ROW_UNSAID_WORD.source.replace(/^\\b|\\b$/g, "")})$`, "i");
+/**
+ * The server's saysBesideLookalike, word for word: a word that starts and ends at a word's edge or beside a character
+ * its fold changes (a lookalike, an accented letter, `™`), with lookalikes read as letters (`мlіvе`). @param {string} s
+ */
+function saysBesideLookalike(s) {
+  let text = "";
+  /** @type {Set<number>} */
+  const cut = new Set();
+  for (const c of s.replace(HIDDEN, "")) {
+    const out = unconfused(bare(c)).toLowerCase();
+    if (out === c.toLowerCase()) text += out;
+    else {
+      cut.add(text.length);
+      text += out;
+      cut.add(text.length);
+    }
+  }
+  if (cut.size === 0) return false;
+  /** @param {number} i */
+  const after = (i) => cut.has(i) || !/\w/.test(text[i - 1] ?? "");
+  /** @param {number} i */
+  const before = (i) => cut.has(i) || !/\w/.test(text[i] ?? "");
+  for (let i = 0; i < text.length; i += 1) {
+    if (!after(i)) continue;
+    for (let j = i + 1; j <= Math.min(text.length, i + 12); j += 1) if (before(j) && WHOLE_UNSAID.test(text.slice(i, j))) return true;
+  }
+  return false;
 }
 
 /**

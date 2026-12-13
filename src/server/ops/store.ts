@@ -12,6 +12,7 @@ import type { TicketRecord } from "../../shared/ticket.js";
 import type { PickupState } from "./pickup.js";
 import type { PushCategory, PushPayload } from "../push.js";
 import type { LateLog } from "./late.js";
+import { SteadyStamps } from "../timers.js";
 
 // See store.ts: node:sqlite goes through createRequire under vitest.
 const nodeRequire = createRequire(import.meta.url);
@@ -146,10 +147,16 @@ interface Snapshots {
 export class OpsStore {
   private readonly db: DatabaseSync;
   private readonly maxAlerts: number;
+  /**
+   * Each queued push's retry and expiry times as this process wrote them, so they run on the monotonic clock: a wall
+   * clock stepped back never delays a retry, and a step forward never drops a push unsent.
+   */
+  private readonly outbox: SteadyStamps;
 
-  /** `maxAlerts` is only lowered by tests, so the cap is checked without thousands of writes. */
-  constructor(dataDir: string, { maxAlerts = MAX_ALERTS }: { maxAlerts?: number } = {}) {
+  /** `maxAlerts` is only lowered by tests, so the cap is checked without thousands of writes; `clock` is the monotonic clock. */
+  constructor(dataDir: string, { maxAlerts = MAX_ALERTS, clock }: { maxAlerts?: number; clock?: () => number } = {}) {
     this.maxAlerts = maxAlerts;
+    this.outbox = new SteadyStamps(clock);
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, "rivet.sqlite"));
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
@@ -238,10 +245,20 @@ export class OpsStore {
     }
   }
 
-  private enqueue(push: QueuedPush, at: Date): void {
-    this.db
+  /** The monotonic clock now, to read beside the wall time a caller passes to addBriefing or raiseAlerts. */
+  reading(): number | undefined {
+    return this.outbox.reading();
+  }
+
+  private enqueue(push: QueuedPush, at: Date, mono: number | undefined): void {
+    const inserted = this.db
       .prepare("INSERT INTO ops_outbox (key, category, json, retry_at, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING")
-      .run(push.key, push.category, JSON.stringify(push.payload), at.toISOString(), push.expiresAt.toISOString());
+      .run(push.key, push.category, JSON.stringify(push.payload), at.toISOString(), push.expiresAt.toISOString()).changes;
+    // Marked before the commit: a rollback leaves a mark that matches no stored time, and the next duePushes drops it.
+    if (inserted) {
+      this.outbox.mark(`retry:${push.key}`, at.toISOString(), at.getTime(), mono);
+      this.outbox.mark(`expires:${push.key}`, push.expiresAt.toISOString(), at.getTime(), mono);
+    }
     if (push.category === "briefing") return;
     const pruned = this.db
       .prepare(
@@ -255,8 +272,11 @@ export class OpsStore {
     this.db.prepare("DELETE FROM ops_alert_pending WHERE held = 0 AND push NOT IN (SELECT key FROM ops_outbox)").run();
   }
 
-  /** Stores a briefing once per slot id, with its push queued in the same step; false when that slot already has one. */
-  addBriefing(briefing: Briefing, push: QueuedPush | null = null, at = new Date(briefing.composedAt)): boolean {
+  /**
+   * Stores a briefing once per slot id, with its push queued in the same step; false when that slot already has one.
+   * `mono` is the monotonic clock read with `at` (reading()), so the push's retry and expiry are timed from then.
+   */
+  addBriefing(briefing: Briefing, push: QueuedPush | null = null, at = new Date(briefing.composedAt), mono = this.reading()): boolean {
     return this.tx(() => {
       const result = this.db
         .prepare("INSERT INTO briefings (id, json, composed_at) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING")
@@ -265,7 +285,7 @@ export class OpsStore {
       this.db
         .prepare("DELETE FROM briefings WHERE id NOT IN (SELECT id FROM briefings ORDER BY composed_at DESC, id DESC LIMIT ?)")
         .run(KEEP_BRIEFINGS);
-      if (push) this.enqueue(push, at);
+      if (push) this.enqueue(push, at, mono);
       return true;
     });
   }
@@ -277,9 +297,9 @@ export class OpsStore {
   /**
    * Queues the alerts neither told nor waiting in the outbox, so each alert pushes once; a key is recorded as told when its
    * push is delivered, and raises again if the outbox gives up on it. More than ALERT_BATCH new alerts of one kind go as
-   * `summarise(group)`. Returns the new keys.
+   * `summarise(group)`. Returns the new keys. `mono` is the monotonic clock read with `at` (reading()).
    */
-  raiseAlerts(pushes: readonly QueuedPush[], at: Date, summarise: (group: QueuedPush[]) => QueuedPush): string[] {
+  raiseAlerts(pushes: readonly QueuedPush[], at: Date, summarise: (group: QueuedPush[]) => QueuedPush, mono = this.reading()): string[] {
     return this.tx(() => {
       this.db.prepare("DELETE FROM ops_alerts WHERE at < ?").run(new Date(at.getTime() - ALERT_TTL_MS).toISOString());
       const told = this.db.prepare("SELECT 1 FROM ops_alerts WHERE key = ? UNION ALL SELECT 1 FROM ops_alert_pending WHERE key = ?");
@@ -288,7 +308,7 @@ export class OpsStore {
       if (!fresh.length) return [];
       const pending = this.db.prepare("INSERT INTO ops_alert_pending (key, push, owner) VALUES (?, ?, ?)");
       const queue = (push: QueuedPush, alerts: readonly QueuedPush[]) => {
-        this.enqueue(push, at);
+        this.enqueue(push, at, mono);
         for (const alert of alerts) pending.run(alert.key, push.key, alert.owner ? JSON.stringify(alert.owner) : null);
       };
       const groups = new Map<OpsCategory, QueuedPush[]>();
@@ -310,18 +330,31 @@ export class OpsStore {
    * `unlisted` counts alert pushes pruned for room that no push has mentioned yet.
    */
   duePushes(now: Date): { due: OutboxItem[]; dropped: number; unlisted: number } {
-    const dropped = this.tx(() => {
+    const wall = now.getTime();
+    // Each push's times are read on the clock they were written on (see `outbox`).
+    const reached = (key: string, at: string) => Date.parse(at) <= this.outbox.now(key, at, wall);
+    const { dropped, rows } = this.tx(() => {
+      const queued = this.db
+        .prepare("SELECT key, category, json, attempts, retry_at, expires_at FROM ops_outbox ORDER BY id ASC")
+        .all() as { key: string; category: OpsCategory; json: string; attempts: number; retry_at: string; expires_at: string }[];
+      const gone = new Set(
+        queued.filter((row) => row.attempts >= MAX_PUSH_ATTEMPTS || reached(`expires:${row.key}`, row.expires_at)).map((row) => row.key),
+      );
       // An alert given up on was never told: it raises again while it holds.
-      this.db
-        .prepare("DELETE FROM ops_alert_pending WHERE push IN (SELECT key FROM ops_outbox WHERE expires_at <= ? OR attempts >= ?)")
-        .run(now.toISOString(), MAX_PUSH_ATTEMPTS);
-      return this.db.prepare("DELETE FROM ops_outbox WHERE expires_at <= ? OR attempts >= ?").run(now.toISOString(), MAX_PUSH_ATTEMPTS).changes;
+      const untell = this.db.prepare("DELETE FROM ops_alert_pending WHERE push = ?");
+      const remove = this.db.prepare("DELETE FROM ops_outbox WHERE key = ?");
+      let removed = 0;
+      for (const key of gone) {
+        untell.run(key);
+        removed += Number(remove.run(key).changes);
+      }
+      return { dropped: removed, rows: queued.filter((row) => !gone.has(row.key)) };
     });
-    const rows = this.db
-      .prepare("SELECT key, category, json, attempts FROM ops_outbox WHERE retry_at <= ? ORDER BY id ASC")
-      .all(now.toISOString()) as { key: string; category: OpsCategory; json: string; attempts: number }[];
+    const left = new Set(rows.map((row) => row.key));
+    this.outbox.prune((key) => left.has(key.slice(key.indexOf(":") + 1)));
+    const due = rows.filter((row) => reached(`retry:${row.key}`, row.retry_at));
     return {
-      due: rows.map((row) => ({ key: row.key, category: row.category, payload: JSON.parse(row.json) as PushPayload, attempts: row.attempts })),
+      due: due.map((row) => ({ key: row.key, category: row.category, payload: JSON.parse(row.json) as PushPayload, attempts: row.attempts })),
       dropped: Number(dropped),
       unlisted: (this.db.prepare("SELECT dropped FROM ops_outbox_meta WHERE id = 1").get() as { dropped: number }).dropped,
     };
@@ -394,9 +427,11 @@ export class OpsStore {
   }
 
   pushFailed(key: string, now: Date): void {
-    this.db
-      .prepare("UPDATE ops_outbox SET attempts = attempts + 1, retry_at = ? WHERE key = ?")
-      .run(new Date(now.getTime() + PUSH_RETRY_MS).toISOString(), key);
+    const mono = this.outbox.reading();
+    const retryAt = new Date(now.getTime() + PUSH_RETRY_MS).toISOString();
+    if (this.db.prepare("UPDATE ops_outbox SET attempts = attempts + 1, retry_at = ? WHERE key = ?").run(retryAt, key).changes) {
+      this.outbox.mark(`retry:${key}`, retryAt, now.getTime(), mono);
+    }
   }
 
   pendingPushes(): number {
