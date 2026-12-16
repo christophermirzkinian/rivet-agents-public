@@ -1,6 +1,6 @@
 import os from "node:os";
 import { redactKeepingLines } from "./redact-cut.mjs";
-import { redactLine, SECRET_WORDS, shortenHome, shown } from "./redact.mjs";
+import { keepingOwnLinks, redactLine, SECRET_WORDS, shortenHome, shown } from "./redact.mjs";
 import { INVISIBLE, LINE_BREAK } from "./templates.mjs";
 
 // Whether the redactor would change a text: the server's rule for what the board token writes (src/server/redact.ts),
@@ -147,9 +147,17 @@ const onlyLongIds = (line) => {
  * The refusal for the human-text `fields` (label, text) of a message or card the redactor would change, or null when it
  * would change none, and a note for each field with a guess, which is sent all the same. Both name the field, the line
  * and the rule, never a character of the text. A home folder, which the board shows as ~, is no change.
- * @param {[string, unknown][]} fields @param {string} [home] @returns {{ refusal: string | null, notes: string[] }}
+ * With `keepOwnLinks`, a link on our own domain is read as the board's say and card text reads it (`keepingOwnLinks`),
+ * so the check matches what the board keeps.
+ * @param {[string, unknown][]} fields @param {string} [home] @param {{ keepOwnLinks?: boolean }} [options]
+ * @returns {{ refusal: string | null, notes: string[] }}
  */
-export function sendRefusal(fields, home = os.homedir()) {
+export function sendRefusal(fields, home = os.homedir(), { keepOwnLinks = false } = {}) {
+  return keepOwnLinks ? keepingOwnLinks(() => readRefusal(fields, home)) : readRefusal(fields, home);
+}
+
+/** sendRefusal's reading. @param {[string, unknown][]} fields @param {string} home */
+function readRefusal(fields, home) {
   const refused = [];
   const notes = [];
   for (const [label, value] of fields) {

@@ -5,6 +5,7 @@ import type { ReopenEvent } from "../shared/answered.js";
 import type { Reply } from "../shared/board.js";
 import { chatWindowText, MAX_CHAT_IMAGES } from "../shared/command.js";
 import { mayActByCode } from "./answer-acts.js";
+import { replyForOthers, withoutOwnLinks } from "./redact.js";
 import { BATCH_MAX_TEXT, OLD_BRIDGE_CHAT_TEXT, SHORT_CHAT_BRIDGE_TEXT, SHORT_CHAT_WINDOW_TEXT } from "./commandstore.js";
 
 const PING_MS = 15_000;
@@ -113,7 +114,8 @@ export class BridgeChannel {
     if (!this.current || this.features?.has("reopen") !== true) return false;
     // It names a code-made answer: an older bridge would leave that out.
     if (event.earlier.via !== undefined && !this.features.has("code-answer")) return false;
-    this.current.response.write(`event: reopen\nid: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
+    // The card's title as the board kept it; the monitor chat gets it the default way.
+    this.current.response.write(`event: reopen\nid: ${event.id}\ndata: ${JSON.stringify(withoutOwnLinks(event))}\n\n`);
     return true;
   }
 
@@ -215,7 +217,8 @@ export class BridgeChannel {
     // An answer code may not act on, or one that changes a code-made one, waits for a bridge that reads the marks: an older
     // one drops them, and acts on it or relays it as the owner's own.
     if ((!mayActByCode(reply) || reply.item.changes?.via !== undefined) && this.features?.has("code-answer") !== true) return;
-    this.current?.response.write(`event: reply\nid: ${reply.id}\ndata: ${JSON.stringify(reply)}\n\n`);
+    // The board kept its own links whole for the owner; the bridge posts this to GitHub and other chats.
+    this.current?.response.write(`event: reply\nid: ${reply.id}\ndata: ${JSON.stringify(replyForOthers(reply))}\n\n`);
   }
 
   /**

@@ -1,6 +1,6 @@
 import { SHORT_HASH_PATTERN, SHORT_PENDING_MAX, shortTitleAnswerSchema } from "../../shared/short-titles.js";
 import { HttpError, json, readJson, requireBearer } from "../httputil.js";
-import { parseRedacted } from "../redact.js";
+import { parseRedacted, redactText } from "../redact.js";
 import type { Router } from "./router.js";
 
 // The bridge's Haiku pass over the rows' short titles (bridge/lib/row-titler.mjs): the words still queued, newest
@@ -18,7 +18,8 @@ export function register(router: Router): void {
     const limit = raw === null ? 10 : Number(raw);
     if (!Number.isInteger(limit) || limit < 1 || limit > SHORT_PENDING_MAX) throw new HttpError(400, `limit is 1 to ${SHORT_PENDING_MAX}`);
     bridge.seen();
-    json(response, 200, { rows: titles.pending(limit) });
+    // Read again by default: the board keeps an own-domain link whole, never for the titler's model.
+    json(response, 200, { rows: titles.pending(limit).map((row) => ({ ...row, text: redactText(row.text) })) });
   });
 
   router.onPrefix("POST", PREFIX, async ({ request, response, url }) => {

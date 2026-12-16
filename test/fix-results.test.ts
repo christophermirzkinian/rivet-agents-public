@@ -9,7 +9,8 @@ import type { OpsStatus } from "../src/shared/ops-status.js";
 import type { Health, OpsResponse, PullRequest, WorkflowRun } from "../src/shared/ops.js";
 import { HANDLER_BY } from "../src/shared/ops-owned.js";
 import { setKnownRepos } from "../src/shared/repos.js";
-import { backlogGreen, fixCard, fixResults, itemGreen, keyName, FIX_RESULT_WINDOW_MS, postsFixCard } from "../src/server/ops/fixes.js";
+import { backlogGreen, fixCard, fixResults, itemGreen, keyName, FIX_RESULT_WINDOW_MS, FIX_RESULT_WORK_WAIT_MS, postsFixCard } from "../src/server/ops/fixes.js";
+import { NOTES_WORK_IDS } from "../src/shared/schedules.js";
 import { FIX_IT_NOTE, PICKUP_WHY } from "../src/shared/command.js";
 import { CHAT_CLOSED, FIX_OPENING_NOTE, PICKUP_NOTE, QUEUE_FULL } from "../src/shared/pickup-lines.js";
 import { createOps } from "../src/server/ops/service.js";
@@ -71,6 +72,11 @@ describe("Fix result", () => {
     expect(itemGreen(sched, { view: view(), schedules: item("ok") })).toBe(true);
     expect(itemGreen(sched, { view: view(), schedules: item("failed") })).toBe(false);
     expect(itemGreen(sched, { view: view(), schedules: null })).toBeNull();
+    // A job that notes its work reads green only once a run did it, after the failure began.
+    const worked = (at: string | null) => [{ id: "nightly", name: "Nightly sweep", lastRun: { at: NOW.toISOString(), result: "ok" }, worked: at }] as never;
+    expect(itemGreen(sched, { view: view(), schedules: worked(SINCE) })).toBeNull();
+    expect(itemGreen(sched, { view: view(), schedules: worked(null) })).toBeNull();
+    expect(itemGreen(sched, { view: view(), schedules: worked(NOW.toISOString()) })).toBe(true);
     expect(itemGreen(status({ kind: "machine", key: "mac" }), { view: view(), schedules: null })).toBeNull();
   });
 
@@ -308,6 +314,29 @@ describe("Fix result", () => {
     expect(fixResults([fixed], green, new Date(NOW.getTime() + FIX_RESULT_WINDOW_MS + 1), seen)).toEqual([]);
     // Set fixed while the item still reads red: no "back up" card yet.
     expect(fixResults([fixed], red, NOW, seen)).toEqual([]);
+    // A job that notes its work, set fixed: no "passing again" card on a run with nothing to do, one on a run that did it.
+    const noting = status({ kind: "schedule", key: "nightly", state: "fixed", updatedAt: NOW.toISOString() });
+    const job = (worked: string | null) => ({ view: view(), schedules: [{ id: "nightly", name: "Nightly sweep", lastRun: { at: NOW.toISOString(), result: "ok" }, worked }] as never });
+    expect(fixResults([noting], job(SINCE), NOW, seen)).toEqual([]);
+    expect(fixResults([noting], job(null), NOW, seen)).toEqual([]);
+    expect(fixResults([noting], job(NOW.toISOString()), NOW, seen)).toEqual([{ status: noting, green: false }]);
+    // Its next run with work to do may be hours off: the card waits up to a day for it, not the hour.
+    const later = new Date(NOW.getTime() + 10 * 3600_000);
+    const workedLater = { view: view(), schedules: [{ id: "nightly", name: "Nightly sweep", lastRun: { at: later.toISOString(), result: "ok" }, worked: later.toISOString() }] as never };
+    expect(fixResults([noting], workedLater, later, seen)).toEqual([{ status: noting, green: false }]);
+    expect(fixResults([noting], workedLater, new Date(NOW.getTime() + FIX_RESULT_WORK_WAIT_MS + 1), seen)).toEqual([]);
+    // A schedule that notes no work keeps its card on any reading but red, as before.
+    expect(fixResults([noting], { view: view(), schedules: null }, NOW, seen)).toEqual([{ status: noting, green: false }]);
+    // A job known to note its work, while the Mac's snapshot is stale (no reading of it): no card then.
+    const [knownId] = NOTES_WORK_IDS;
+    expect(knownId).toBeTypeOf("string");
+    const known = status({ kind: "schedule", key: opsStatusKey("schedule", knownId as string), state: "fixed", updatedAt: NOW.toISOString() });
+    expect(fixResults([known], { view: view(), schedules: [] }, NOW, seen)).toEqual([]);
+    // Picked up after its failed runs, with no work since: not back, so the run that does the work gets the card.
+    const picked = status({ kind: "schedule", key: "nightly", state: "investigating" });
+    expect(fixResults([picked], job(SINCE), NOW, seen)).toEqual([]);
+    expect(fixResults([picked], job(NOW.toISOString()), NOW, seen)).toEqual([{ status: picked, green: true }]);
+    expect(fixResults([], job(null), NOW, seen)).toEqual([]);
     // A record gone from the store is forgotten.
     expect(seen.size).toBe(0);
   });

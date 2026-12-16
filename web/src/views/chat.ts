@@ -67,7 +67,7 @@ import {
 import { onSessionReset } from "../session.js";
 import { lostNotice, type Shared } from "../share-target.js";
 import { talkBeside } from "../talk/index.js";
-import { autoSpeak, canSpeak, say, setAutoSpeak, stopVoice, unlockOnTap, unlockVoice, AUTO_SPEAK_EVENT } from "../voice.js";
+import { autoSpeak, canSpeak, say, setAutoSpeak, stopVoice, unlockOnTap, unlockVoice, AUTO_SPEAK_EVENT, SILENT_EVENT, type Silence } from "../voice.js";
 import { SHARE_WAIT_MS } from "../within.js";
 import {
   dropPhotos,
@@ -809,6 +809,16 @@ let draftBox: { text: HTMLTextAreaElement; fit: () => void } | null = null;
  */
 let home: string | null = null;
 const heard = new Set<string>();
+/** Why read-aloud went unheard, flashed once a page per reason (voice.ts SILENT_EVENT). */
+const silencesFlashed = new Set<Silence>();
+export const NO_VOICE_FLASH = "No English voice on this phone — see Settings › Voice";
+function flashSilence(event: Event): void {
+  const reason = (event as CustomEvent<Silence>).detail;
+  if (reason !== "tap" && reason !== "no-voice") return;
+  if (silencesFlashed.has(reason)) return;
+  silencesFlashed.add(reason);
+  flash(reason === "tap" ? `Tap to hear ${agentName()}` : NO_VOICE_FLASH, "warn", 5000);
+}
 const listTop = (rows: readonly ConversationSummary[]): string | null =>
   rows.reduce<string | null>(
     (top, row) => (top === null || row.lastAt > top ? row.lastAt : top),
@@ -3538,6 +3548,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
   };
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener(AUTO_SPEAK_EVENT, renderSpeak);
+  window.addEventListener(SILENT_EVENT, flashSilence);
   // A sheet or dialog over the conversation holds its read marker back until it closes.
   let wasCovered = coveredOver(section);
   const coverage = new MutationObserver(() => {
@@ -3568,6 +3579,7 @@ export function mount(el: HTMLElement, later?: (then: () => void) => void): void
     document.removeEventListener("fullscreenchange", onFullscreen);
     document.removeEventListener("visibilitychange", onVisible);
     window.removeEventListener(AUTO_SPEAK_EVENT, renderSpeak);
+    window.removeEventListener(SILENT_EVENT, flashSilence);
     coverage.disconnect();
     foot.stop();
     if (draftBox === box) draftBox = null;

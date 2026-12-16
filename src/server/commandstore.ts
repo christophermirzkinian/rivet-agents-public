@@ -254,6 +254,10 @@ function migrate(db: DatabaseSync): void {
   // A finished upload's answer, so a finish tried again after a restart answers as the first did; `answer` is its JSON.
   db.exec(`CREATE TABLE IF NOT EXISTS upload_answers (
     id TEXT PRIMARY KEY, session TEXT NOT NULL, status INTEGER NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL)`);
+  // Writes the server makes after a request was answered (a card answer's line, a card note),
+  // held from before each is tried until it went in, so a start does again what a failure or a restart cut off.
+  // `payload` is the JSON its `kind` replays from.
+  db.exec("CREATE TABLE IF NOT EXISTS held_writes (key TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, at TEXT NOT NULL)");
   fillThreads(db);
   const fresh = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media_seen'").get() === undefined;
   db.exec(MEDIA_SEEN);
@@ -1020,6 +1024,82 @@ export class CommandStore {
     return stored;
   }
 
+  /**
+   * A say's line with the title of the conversation it starts (say --new --title) and, with `replied`, your
+   * lines it answers marked replied (markReplied of `replyTo`), in one transaction: a failure leaves none of them, so the
+   * writer's resend after a 500 adds the line once. The ids marked replied come back with it.
+   */
+  addSayLine(message: Parameters<CommandStore["addChatMessage"]>[0], { title, replied, replyTo }: { title?: string; replied: boolean; replyTo?: string }): { message: ChatMessage; replied: string[] } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const stored = this.addChatMessage(message);
+      if (title !== undefined) this.writeThreadPatch(message.id, { title }, message.at, false);
+      const marked = replied ? this.markReplied(replyTo, message.at) : [];
+      this.db.exec("COMMIT");
+      return { message: stored, replied: marked };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Forgets a card the board took back before its say's line went in: its filing, a retry of it, the photos
+   * and videos Media recorded for it, and Rivet's line showing it in a conversation, which the board write posts for a
+   * card the say did not file first (a Team-room card, or one replying in a conversation that owns no card), so the
+   * writer's resend leaves one card line, not two. Only a line inside a conversation and answered by none is removed.
+   * The ids of the lines removed come back.
+   */
+  forgetCard(card: string): string[] {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const lines = (
+        this.db
+          .prepare(
+            `SELECT m.id FROM chat_messages m WHERE m.sender = 'rivet' AND m.thread_id IS NOT NULL AND m.media IS NOT NULL
+              AND json_extract(m.media, '$.posted.id') = ?1
+              AND NOT EXISTS (SELECT 1 FROM chat_messages r WHERE r.reply_to = m.id OR r.thread_id = m.id)`,
+          )
+          .all(card) as Row[]
+      ).map((row) => row.id as string);
+      const remove = this.db.prepare("DELETE FROM chat_messages WHERE id = ?");
+      const unsave = this.db.prepare("DELETE FROM chat_saved WHERE message = ?");
+      for (const one of lines) {
+        remove.run(one);
+        unsave.run(one);
+      }
+      this.db.prepare("DELETE FROM card_conversations WHERE card = ?").run(card);
+      this.db.prepare("DELETE FROM card_retries WHERE card = ?").run(card);
+      this.db.prepare("DELETE FROM media_seen WHERE source = 'card' AND ref = ?").run(card);
+      this.db.exec("COMMIT");
+      return lines;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Holds a write the server must finish under `key`, replacing any held there, until dropWrite. */
+  holdWrite(key: string, kind: string, payload: string, at: string): void {
+    this.db
+      .prepare("INSERT INTO held_writes (key, kind, payload, at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET kind = excluded.kind, payload = excluded.payload, at = excluded.at")
+      .run(key, kind, payload, at);
+  }
+
+  dropWrite(key: string): void {
+    this.db.prepare("DELETE FROM held_writes WHERE key = ?").run(key);
+  }
+
+  /** The held writes, oldest first. */
+  heldWrites(): { key: string; kind: string; payload: string; at: string }[] {
+    return (this.db.prepare("SELECT key, kind, payload, at FROM held_writes ORDER BY at, rowid").all() as Row[]).map((row) => ({
+      key: row.key as string,
+      kind: row.kind as string,
+      payload: row.payload as string,
+      at: row.at as string,
+    }));
+  }
+
   /** A new message's thread: what it answers, when that is a message here; its window's lead, for a later member; else its own. */
   private threadFor(id: string, replyTo: string | undefined, thread: string | undefined): string {
     if (replyTo !== undefined) {
@@ -1295,7 +1375,7 @@ export class CommandStore {
    * thread, Rivet's steps, the PRs it linked and its Media rows. `into` keeps its id, title and settings; `from`'s
    * settings go. Answers how many messages moved: 0 when `from` is no longer a conversation of its own.
    */
-  mergeConversation(from: string, into: string): number {
+  mergeConversation(from: string, into: string, keep?: { project: ThreadProject; at: string }): number {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const moved = Number(this.db.prepare("UPDATE chat_messages SET thread_id = ? WHERE COALESCE(thread_id, id) = ?").run(into, from).changes);
@@ -1306,6 +1386,8 @@ export class CommandStore {
         this.db.prepare("UPDATE media_seen SET conversation = ? WHERE conversation = ?").run(into, from);
         this.db.prepare("DELETE FROM chat_threads WHERE root_id = ?").run(from);
       }
+      // `keep`: the app-only project `into` is filed under with the move, so a failure never leaves one without the other.
+      if (keep) this.writeThreadPatch(into, { project: keep.project }, keep.at, false);
       this.db.exec("COMMIT");
       return moved;
     } catch (error) {
@@ -2145,11 +2227,13 @@ export class CommandStore {
   /** Rivet answered: the message it names, or every line typed so far when it names none; each with its whole window. */
   /**
    * Sets Rivet's ack on the newest of your messages in `replyTo`'s window, replacing an earlier one. The message
-   * acked; null when `replyTo` is none of your.
+   * acked; null when `replyTo` is none of yours, or, with `keepNewer` (a write done again), when its
+   * ack is newer than `at`.
    */
-  setAck(replyTo: string, text: string, at: string): string | null {
+  setAck(replyTo: string, text: string, at: string, keepNewer = false): string | null {
     const id = this.batchIds(this.leadOf(replyTo)).at(-1)!;
-    const changed = this.db.prepare("UPDATE chat_messages SET ack = ? WHERE id = ? AND sender = 'owner'").run(JSON.stringify({ text, at }), id).changes;
+    const newer = keepNewer ? " AND (ack IS NULL OR json_extract(ack, '$.at') <= ?)" : "";
+    const changed = this.db.prepare(`UPDATE chat_messages SET ack = ? WHERE id = ? AND sender = 'owner'${newer}`).run(JSON.stringify({ text, at }), id, ...(keepNewer ? [at] : [])).changes;
     return changed ? id : null;
   }
 

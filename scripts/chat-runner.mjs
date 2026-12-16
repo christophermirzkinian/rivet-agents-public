@@ -44,6 +44,7 @@ const PLAIN_PATH_RE = /^[A-Za-z0-9._/@+-]+$/;
 /**
  * The runner's context: every root and dependency, injectable. `bins` maps a provider to the program it runs
  * (default its own name on PATH), and `copilot-status` to the program that says whether Copilot is signed in.
+ * `sendCheckMs` (default 0, never) is how long after its Enter send() reads a fresh Claude chat's screen back.
  */
 export function context(opts = {}) {
   const env = opts.env ?? process.env;
@@ -63,6 +64,8 @@ export function context(opts = {}) {
     routeLists: opts.routeLists ?? (() => projectLists(env, home)),
     log: opts.log ?? ((line) => process.stderr.write(`${line}\n`)),
     reports: opts.reports ?? reportsDir(home),
+    // 0: send() never reads the screen back (in-process sends); rivet-chat's own context sets it.
+    sendCheckMs: opts.sendCheckMs ?? 0,
   };
 }
 
@@ -309,9 +312,10 @@ const extraArgs = (value) => String(value ?? "").split(/\s+/).filter(Boolean);
 
 /**
  * A chat's argv: the provider's program, the user's extra args (RIVET_CLAUDE_ARGS / RIVET_CODEX_ARGS /
- * RIVET_COPILOT_ARGS), a Claude chat's `--add-dir` for each of `dirs`, then its prompt.
+ * RIVET_COPILOT_ARGS), a Claude chat's `--add-dir` for each of `dirs` and its `--name`, then its prompt.
+ * A Claude chat is named its chat name, so SendMessage reaches it by that name, never by a title Claude gave its session.
  */
-export function launchFor(ctx, provider, prompt = null, dirs = []) {
+export function launchFor(ctx, provider, prompt = null, dirs = [], name = null) {
   if (!PROVIDERS.has(provider)) throw new Error(`rivet-chat: --provider is claude, codex or copilot, not ${provider}`);
   if (provider === "copilot") {
     // Copilot takes a chat's first words as an option's value, and after `=` words that name a flag are never read as one.
@@ -322,7 +326,8 @@ export function launchFor(ctx, provider, prompt = null, dirs = []) {
   // A hosted agent's Codex chat asks as its Claude chat does (bridge/lib/job-drivers.mjs codexChatArgs).
   const base = provider === "codex" && plansOn(ctx.env) ? [...codexChatArgs(ctx.env), ...extra] : extra;
   // A Claude chat may write in `dirs` (its report folder) as in its own folder, with no prompt outside it.
-  const args = provider === "claude" ? [...base, ...dirs.flatMap((dir) => ["--add-dir", dir])] : base;
+  const named = name && NAME_RE.test(name) ? ["--name", name] : [];
+  const args = provider === "claude" ? [...base, ...dirs.flatMap((dir) => ["--add-dir", dir]), ...named] : base;
   // `--`: a prompt that starts with `-` is never read as a flag. It does not stop a first operand that names a Claude
   // subcommand (`update`), so create refuses a one-word Claude prompt.
   return { command: ctx.bins[provider], args: prompt ? [...args, "--", prompt] : args };
@@ -508,7 +513,7 @@ export function create(ctx, { name, cwd, provider = plansOn(ctx.env) ? firstProv
   // report, so there is none; a chat named as the main agent gets none either.
   const monitor = monitorOf(ctx.env);
   const footer = Boolean(prompt) && report !== false && monitor !== null && name !== monitor;
-  const launch = launchFor(ctx, provider, footer ? `${prompt}\n${reportFooter(ctx, name, provider)}` : prompt || null, footer ? [ctx.reports] : []);
+  const launch = launchFor(ctx, provider, footer ? `${prompt}\n${reportFooter(ctx, name, provider)}` : prompt || null, footer ? [ctx.reports] : [], name);
   if (footer && provider === "claude") fs.mkdirSync(ctx.reports, { recursive: true, mode: 0o700 });
   const held = readRegistry(ctx).chats[name];
   if (held && held.status !== "finished") throw new Error(`rivet-chat: ${name} is already a chat (${held.status}); close it first`);
@@ -612,14 +617,134 @@ export function sendPieces(text) {
   return piece ? [...pieces, piece] : pieces;
 }
 
-/** Types `text` into the chat, then Enter. */
-export function send(ctx, ref, text) {
+/** How recently a Claude chat was started for rivet-chat's send to read its screen around the send. */
+const SEND_FRESH_MS = 60_000;
+
+/**
+ * Types `text` into the chat, then Enter. With `ctx.sendCheckMs` set (rivet-chat's own send), a Claude chat started in
+ * the last SEND_FRESH_MS is read once first: a menu, prompt or dialog on it (menuLine) is sent nothing, an error naming
+ * the line (rivet-chat exits 1), so a caller knows the text did not land. That long after the Enter the screen is read
+ * once more, and a box still holding the text (a Claude still drawing its first screen can keep the text and lose the
+ * Enter) is only logged. No key is ever sent beyond the text and its one Enter; `enter: false` sends the text alone (a
+ * menu's digit, whose Enter could land in a draft the menu hid).
+ */
+export function send(ctx, ref, text, { enter = true } = {}) {
   const entry = runningChat(ctx, ref);
-  for (const keys of [...sendPieces(text).map((piece) => ["-l", "--", piece]), ["Enter"]]) {
+  const fresh = ctx.sendCheckMs > 0 && entry.provider === "claude" && ctx.now() - Date.parse(entry.started ?? "") < SEND_FRESH_MS;
+  if (fresh) {
+    const before = capturePane(ctx, entry);
+    const asking = before === null ? undefined : menuLine(before);
+    if (asking !== undefined) {
+      throw new Error(`rivet-chat: ${entry.session} shows a menu, prompt or dialog ("${asking.trim().slice(0, 120)}"); nothing sent`);
+    }
+  }
+  for (const keys of [...sendPieces(text).map((piece) => ["-l", "--", piece]), ...(enter ? [["Enter"]] : [])]) {
     const r = tmux(ctx, ["send-keys", "-t", entry.paneId, ...keys]);
     if (!r.ok) throw new Error(`rivet-chat: send to ${entry.session} failed (${r.stderr.trim().slice(0, 200)})`);
   }
+  if (fresh) {
+    pause(ctx.sendCheckMs);
+    const after = capturePane(ctx, entry);
+    const flat = (s) => s.replace(/\s+/g, " ").trim();
+    if (after !== null && flat(text) && inputBox(after) === flat(text)) {
+      ctx.log(`rivet-chat: ${entry.session}'s input box still holds the text after its Enter; nothing more keyed, check the chat`);
+    }
+  }
   return entry;
+}
+
+function capturePane(ctx, entry) {
+  const r = tmux(ctx, ["capture-pane", "-p", "-J", "-t", entry.paneId]);
+  return r.ok ? r.stdout : null;
+}
+
+// A rule of Claude's input box, the one above it followed by its prompt. Claude Code draws the top one with a --name
+// chat's name near its right end ("──…── main-agent ─"); a label at its left end is read too. Short dashes on both
+// sides ("─ Worked for 1m ─") are no rule. bridge/lib/chat-source.mjs keeps a copy (RULE_RE).
+export const BOX_RULE_RE = /^\s*(?:─{10,}|─{10,} [^─\s](?:[^─]*[^─\s])? ─+|─{1,3} [^─\s](?:[^─]*[^─\s])? ─{10,})\s*$/;
+const PROMPT_RE = /^\s*❯/;
+// A menu Claude waits on, up only while one of its options carries the cursor below it, near the bottom of the screen:
+// the same words in the conversation are no menu. Claude Code draws the hint in lower case too.
+const MENU_RE = /[Ee]nter to confirm|[Ee]sc to cancel|Do you want to proceed|What do you want to do\?/;
+const MENU_CURSOR_RE = /^\s*[❯›]\s*\d+\.\s+\S/;
+const MENU_LINES = 20;
+
+/**
+ * The text in Claude's input box (the last rule followed by a ❯ line, down to the next rule), whitespace collapsed and
+ * the ❯ left out: "" for an empty box, null when no whole box is drawn.
+ */
+export function inputBox(screen) {
+  const lines = screen.replace(/\s+$/, "").split("\n");
+  const top = lines.findLastIndex((l, i) => BOX_RULE_RE.test(l) && PROMPT_RE.test(lines[i + 1] ?? ""));
+  if (top < 0) return null;
+  const end = lines.findIndex((l, i) => i > top + 1 && BOX_RULE_RE.test(l));
+  if (end < 0) return null;
+  return lines.slice(top + 1, end).join(" ").replace(/^\s*❯/, "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * A menu, prompt or dialog on a Claude screen, or undefined: in the last MENU_LINES lines above the input box (all of
+ * them with no box drawn), a MENU_RE line with a numbered ❯ option (MENU_CURSOR_RE) below it. Gives that MENU_RE line.
+ * Words such as "Allow" in the conversation, or an echoed prompt such as "❯ 1. do this", are not a menu. Else a dialog
+ * drawn last above the box (footDialog), however many blank rows lie between them, or drawn last on the screen: a box
+ * top quoted in the conversation above it is no box.
+ */
+export function menuLine(screen) {
+  const lines = screen.replace(/\s+$/, "").split("\n");
+  const top = lines.findLastIndex((l, i) => BOX_RULE_RE.test(l) && PROMPT_RE.test(lines[i + 1] ?? ""));
+  const from = Math.max(lines.length - MENU_LINES, 0);
+  const shown = lines.slice(from, top >= from ? top : lines.length);
+  const menu = shown.findIndex((l) => MENU_RE.test(l));
+  if (menu >= 0 && shown.slice(menu + 1).some((l) => MENU_CURSOR_RE.test(l))) return shown[menu];
+  // A real box's own bottom rule ends a whole-screen walk from its footer, so that pass counts a dialog drawn under a
+  // false top (or a hint row just above a box with one footer row: a false dialog, which only holds a key back).
+  return footDialog(lines) ?? (top >= 0 ? footDialog(lines.slice(0, top)) : undefined);
+}
+
+// A dialog's hint row, with its hint anywhere in it ("Esc to cancel · Tab to amend", "Enter to select · ↑/↓ to
+// navigate · Esc to cancel") and no conversation mark at its start (a reply naming one is no hint), an option row
+// ("❯ 1. Yes", "  2. No"), and an option's wrapped text: indented, with no conversation mark (❯ prompt, ⏺ reply,
+// ⎿ result, ✻ status, ! shell) at its start.
+const DIALOG_HINT_RE = /^(?!\s*[❯›⏺⎿✻!]).*(?:[Ee]nter to confirm|[Ee]sc to cancel)/;
+const FOOTER_RE = /^\s*(?:⏵⏵|⏸|\? for shortcuts)/;
+const OPTION_RE = /^\s*[❯›]?\s*\d+\.\s+\S/;
+const WRAPPED_RE = /^\s+[^\s❯›⏺⎿✻!─]/;
+// The rows a hint or footer row may have under it: Claude's status rows ("ctx 82% · <model>", "1 shell · ↓ to manage").
+const FOOT_ROWS = 6;
+
+/**
+ * A dialog drawn last above the input box, told by its shape, not by a row window: the non-blank rows just above the
+ * box (`above`, the screen's rows over its top rule, or all of them with no box drawn) end in option rows, with their
+ * wrapped text and any hint rows under them, one of them highlighted (MENU_CURSOR_RE). Blank rows between it and the
+ * box do not hide it. Gives the row over its first option (its question), else the highlighted one, or undefined.
+ * An old question with conversation under it is not drawn last, so it is no dialog; nor is an echoed "❯ 1. do this" or
+ * a reply's own numbered list, with a reply or status row under it or no highlight.
+ */
+function footDialog(above) {
+  const seen = above.filter((l) => l.trim());
+  // Claude's footer rows ("⏵⏵ accept edits on", "⏸ plan mode on", "? for shortcuts") under a dialog drawn with no box,
+  // and any status rows (a status line's own rule too) between or under those and its hint: a walk starts at each hint or
+  // footer row in its last FOOT_ROWS rows, and at the last row, and any one that finds a dialog counts. A hint-like row in
+  // the dialog's own body ("rg 'Esc to cancel'") so never hides it; a false dialog only holds a key back.
+  const starts = seen.flatMap((l, i) => (i >= seen.length - FOOT_ROWS && (FOOTER_RE.test(l) || DIALOG_HINT_RE.test(l)) ? [i] : []));
+  for (const start of [...starts, seen.length - 1]) {
+    const found = walkDialog(seen, start);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function walkDialog(seen, start) {
+  let at = start;
+  while (at >= 0 && (FOOTER_RE.test(seen[at]) || DIALOG_HINT_RE.test(seen[at]))) at -= 1;
+  let cursor = -1;
+  let first = -1;
+  for (; at >= 0 && (OPTION_RE.test(seen[at]) || WRAPPED_RE.test(seen[at])); at -= 1) {
+    if (OPTION_RE.test(seen[at])) first = at;
+    if (MENU_CURSOR_RE.test(seen[at])) cursor = at;
+  }
+  if (cursor < 0) return undefined;
+  return first > 0 ? seen[first - 1] : seen[cursor];
 }
 
 /** Escape: the agent's own pause. */

@@ -124,7 +124,7 @@ test("new, ls, send, read and close a chat on a throwaway socket", { skip }, asy
   assert.equal(row.state, "alive");
   assert.equal(row.provider, "claude");
 
-  const started = await waitFor(() => runner.read(ctx, "first").includes("agent up as first: -- hello there"));
+  const started = await waitFor(() => runner.read(ctx, "first").includes("agent up as first: --name first -- hello there"));
   assert.ok(started, runner.read(ctx, "first"));
   // The pane knows its chat's name (RIVET_CHAT_NAME, which card add takes for --chat). The spec file removed itself, and
   // the pane never saw a secret from the caller's environment.
@@ -212,7 +212,7 @@ test("create refuses a one-word Claude prompt, footer or none, and starts nothin
     assert.equal(runner.sessions(ctx).has(name), false, `${name} has no tmux session`);
   }
   assert.equal(runner.create(ctx, { name: "one-3", cwd: workdir, provider: "claude", prompt: "update the readme", report: false }).status, "running");
-  assert.ok(await waitFor(() => runner.read(ctx, "one-3").includes("agent up as one-3: -- update the readme")), runner.read(ctx, "one-3"));
+  assert.ok(await waitFor(() => runner.read(ctx, "one-3").includes("agent up as one-3: --name one-3 -- update the readme")), runner.read(ctx, "one-3"));
   runner.close(ctx, "one-3");
 });
 
@@ -732,4 +732,190 @@ test("the cwd's own project is checked even with a repo named, a ~/ folder count
   fs.mkdirSync(path.join(routes, "recipe-box", "..notes"));
   assert.throws(() => runner.create(t, { name: "own-4", cwd: path.join(routes, "recipe-box", "..notes"), prompt: "pack the trip planner bags" }), /This ask matches trip-planner \(.+\), not recipe-box\./);
   for (const name of ["own-2", "own-5"]) runner.close(c, name);
+});
+
+// A Claude screen whose input box holds `draft`, with `above` drawn over the box.
+const RULE = "─".repeat(40);
+const claudeScreen = (draft, above = ["⏺ Resumed."]) => [...above, "", RULE, `❯ ${draft}`, RULE, "  ? for shortcuts", ""].join("\n");
+const PERMISSION = ["⏺ Bash(ls)", "Do you want to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel"];
+// The box top Claude draws for a --name chat: its name near the right end.
+const NAMED_RULE = `${"─".repeat(60)} main-agent ─`;
+const namedScreen = (draft, above) => claudeScreen(draft, above).replace(RULE, NAMED_RULE);
+
+test("inputBox: the text in Claude's input box, whitespace collapsed; null with no whole box drawn", () => {
+  const text = "please carry on with the plan";
+  assert.equal(runner.inputBox(claudeScreen(text)), text);
+  assert.equal(runner.inputBox(claudeScreen("")), "");
+  // Claude wraps a long draft itself, at a space, onto indented lines.
+  const long = "please carry on with the plan and then run the tests and write the report when it is done";
+  const cut = long.indexOf(" ", 45);
+  assert.equal(runner.inputBox([RULE, `❯ ${long.slice(0, cut)}`, `  ${long.slice(cut + 1)}`, RULE].join("\n")), long);
+  assert.equal(runner.inputBox(`⏺ ${text}\n`), null);
+  assert.equal(runner.inputBox(["⏺ Resumed.", RULE, "❯ "].join("\n")), null);
+});
+
+test("inputBox and menuLine read a box whose top rule carries the chat's name as a plain one", () => {
+  for (const draft of ["", "please carry on with the plan"]) assert.equal(runner.inputBox(namedScreen(draft)), runner.inputBox(claudeScreen(draft)));
+  for (const above of [undefined, PERMISSION, ["What do you want to do?", "❯ 1. Stop and wait for limit to reset"], ["⏺ Done."]]) {
+    assert.equal(runner.menuLine(namedScreen("", above)), runner.menuLine(claudeScreen("", above)));
+  }
+  assert.equal(runner.menuLine(namedScreen("", PERMISSION)), "Do you want to proceed?");
+});
+
+test("BOX_RULE_RE: a plain rule or one with a label at either end; never short dashes round words, or a line with dashes in it", () => {
+  for (const line of [RULE, `  ${RULE}  `, NAMED_RULE, `${"─".repeat(30)} main-agent ─`, `─ main-agent ${"─".repeat(30)}`, `─── my chat ${"─".repeat(12)}`]) {
+    assert.match(line, runner.BOX_RULE_RE, line);
+  }
+  for (const line of ["─ Worked for 1m ─", "⏺ ── note ──", `⏺ ${RULE}`, "plain text", `${RULE} text`, `text ${RULE}`, "─".repeat(9), `──── note ${"─".repeat(30)}`, `${"─".repeat(30)} ─ ${"─".repeat(3)}`]) {
+    assert.doesNotMatch(line, runner.BOX_RULE_RE, line);
+  }
+});
+
+test("the bridge's copy of the box rule stays equal to the runner's", () => {
+  const text = fs.readFileSync(new URL("../lib/chat-source.mjs", import.meta.url), "utf8");
+  assert.equal(text.match(/^const RULE_RE = \/(.+)\/;$/m)?.[1], runner.BOX_RULE_RE.source);
+});
+
+// Screens a fresh chat is sent nothing on, each with the line send() names.
+const EDIT_ASK = "Do you want to make this edit to chat-runner.mjs?";
+const MENUS = [
+  [claudeScreen("", PERMISSION), "Do you want to proceed?"],
+  [claudeScreen("", ["What do you want to do?", "❯ 1. Stop and wait for limit to reset"]), "What do you want to do?"],
+  // Drawn in place of the box.
+  [["Do you want to proceed?", "❯ 1. Yes", "  2. No"].join("\n"), "Do you want to proceed?"],
+  // Its hint last and no question words, 20 blank rows above the box, or none: told by its shape.
+  [claudeScreen("", ["⏺ Done.", "Would you like to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel", ...Array(20).fill("")]), "Would you like to proceed?"],
+  [claudeScreen("", ["Would you like to proceed?", "  1. Yes", "❯ 2. No, and tell Claude what", "     to do differently", "Esc to cancel · Tab to amend"]), "Would you like to proceed?"],
+  // A select dialog's hint, its cancel hint last in the row.
+  [claudeScreen("", ["Which approach should I take?", "❯ 1. Refactor the parser", "  2. Patch the call site", "Enter to select · ↑/↓ to navigate · Esc to cancel"]), "Which approach should I take?"],
+  // Its hint in lower case, no question words.
+  [claudeScreen("", ["⏺ Done.", "Pick one", "❯ 1. Refactor the parser", "  2. Patch the call site", "enter to select · ↑/↓ to navigate · esc to cancel"]), "Pick one"],
+  // No box drawn, a footer row under the hint.
+  [["⏺ Edit:", EDIT_ASK, "❯ 1. Yes", "  2. No", "Esc to cancel", "  ⏵⏵ accept edits on"].join("\n"), EDIT_ASK],
+  // Status rows under the footer, or under the hint with no footer.
+  [["⏺ Edit:", EDIT_ASK, "❯ 1. Yes", "  2. No", "Esc to cancel", "  ⏵⏵ accept edits on", "  ctx 82% · model-x"].join("\n"), EDIT_ASK],
+  [["⏺ Edit:", EDIT_ASK, "❯ 1. Yes", "  2. No", "Esc to cancel", "  1 shell · ↓ to manage", "  Context left until auto-compact: 9%"].join("\n"), EDIT_ASK],
+  // A status line drawing its own rule under the footer, or a status row between the hint and the footer.
+  [["⏺ Edit:", EDIT_ASK, "❯ 1. Yes", "  2. No", "Esc to cancel", "  ⏵⏵ accept edits on", "─".repeat(40), "  ctx 82% · model-x"].join("\n"), EDIT_ASK],
+  [["⏺ Edit:", EDIT_ASK, "❯ 1. Yes", "  2. No", "Esc to cancel", "  1 shell · ↓ to manage", "  ⏵⏵ accept edits on"].join("\n"), EDIT_ASK],
+  // A hint-like row in the dialog's own body, 20 blank rows above a box with a footer and a status row under it.
+  [["⏺ Checking the hint rows.", " Bash command", '   rg -n "Esc to cancel" scripts/chat-runner.mjs', "   Find the hint regex", " Do you want to proceed?", " ❯ 1. Yes", "   2. No", " Esc to cancel", ...Array(20).fill(""), RULE, "❯ ", RULE, "  ⏵⏵ accept edits on", "  ctx 82% · model-x"].join("\n"), " Do you want to proceed?"],
+  // No box drawn, a quoted footer or hint row just above a short dialog, inside its last FOOT_ROWS rows.
+  [["⏺ Switched modes. The footer now shows:", "  ⏵⏵ accept edits on", EDIT_ASK, "❯ 1. Yes", "  2. No", "Esc to cancel"].join("\n"), EDIT_ASK],
+  [["⏺ The dialog reads:", "  " + "─".repeat(20), "  ❯ /model x", "  Enter to confirm · Esc to cancel", EDIT_ASK, "❯ 1. Yes", "  2. No", "Esc to cancel"].join("\n"), EDIT_ASK],
+  // No box drawn, a box top quoted in the conversation more than 20 rows up: the dialog drawn last still counts.
+  [["⏺ The box:", "  " + "─".repeat(20), "  ❯ /restart", ...Array(24).fill("⏺ more."), EDIT_ASK, "❯ 1. Yes", "  2. Yes, allow all edits during this session", "  3. No", "Esc to cancel"].join("\n"), EDIT_ASK],
+];
+// Rows above an empty box that are no menu.
+const NOT_MENUS = [
+  ["⏺ Allow button implemented. Do you want to continue?", "  Enter to confirm is in the footer now."],
+  ["❯ 1. do this", "⏺ Waiting for GO."],
+  ["› 2. and this", "⏺ Steps:", "  1. read the diff", "  2. run the tests"],
+  // An old question 20 blank rows up with conversation under it: not drawn last, so no dialog.
+  ["⏺ Do you want to proceed?", "❯ 1. continue", ...Array(20).fill(""), "⏺ Carried on."],
+  ["Would you like to proceed?", "❯ 1. Yes", "  ⎿  Interrupted"],
+  // A reply naming a hint is no hint row.
+  ["❯ 1. tidy the menu code", "⏺ Done: the dialog now says Esc to cancel."],
+];
+
+test("menuLine names a permission prompt, menu or dialog, above the box, in its place or with no box drawn", () => {
+  for (const [screen, line] of MENUS) assert.equal(runner.menuLine(screen), line, screen);
+});
+
+test("menuLine: menu words, an echoed numbered prompt or a numbered reply above an empty box are not a menu", () => {
+  for (const above of NOT_MENUS) assert.equal(runner.menuLine(claudeScreen("", above)), undefined, above.join("\n"));
+});
+
+const fakeRoots = [];
+after(() => {
+  for (const dir of fakeRoots) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+/**
+ * A Claude chat started on a fake tmux that shows `screen`, and the keys sent. `then` is the screens the next captures
+ * show, one each, the last kept. `order` is one letter a call: c a capture, k a send-keys.
+ */
+function sendCheckChat(screen, { then = [] } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-send-"));
+  fakeRoots.push(dir);
+  const calls = path.join(dir, "calls");
+  const fakeTmux = path.join(dir, "fake-tmux");
+  fs.writeFileSync(`${calls}.screen`, screen);
+  fs.writeFileSync(`${calls}.then`, JSON.stringify(then));
+  const script = `#!${process.execPath}
+const fs = require("node:fs"), calls = ${JSON.stringify(calls)}, a = process.argv.slice(2), last = a[a.length - 1];
+if (a.includes("send-keys")) { fs.appendFileSync(calls + ".keys", JSON.stringify(a.slice(a.indexOf("send-keys") + 3)) + "\\n"); fs.appendFileSync(calls + ".order", "k"); }
+if (a.includes("list-sessions")) { process.stderr.write("no server running on /x\\n"); process.exit(1); }
+if (a.includes("new-session")) process.stdout.write("%5 4242\\n");
+if (a.includes("set-option") && a.includes("@rivet_chat")) fs.writeFileSync(calls + ".name", last);
+if (a.includes("list-panes")) process.stdout.write("%5 0 4242\\n");
+if (a.includes("display-message") && last === "#{@rivet_chat}") process.stdout.write((fs.existsSync(calls + ".name") ? fs.readFileSync(calls + ".name", "utf8") : "") + "\\n");
+if (a.includes("capture-pane")) {
+  fs.appendFileSync(calls + ".order", "c");
+  process.stdout.write(fs.readFileSync(calls + ".screen", "utf8"));
+  const then = JSON.parse(fs.readFileSync(calls + ".then", "utf8"));
+  if (then.length) {
+    fs.writeFileSync(calls + ".screen", then.shift());
+    fs.writeFileSync(calls + ".then", JSON.stringify(then));
+  }
+}
+`;
+  fs.writeFileSync(fakeTmux, script, { mode: 0o755 });
+  const logged = [];
+  const c = runner.context({ env: { TMUX_TMPDIR: dir }, home: dir, socket: "fake", tmuxBin: fakeTmux, sendCheckMs: 1, log: (line) => logged.push(line) });
+  const entry = runner.create(c, { name: "my-chat", cwd: dir, provider: "claude", prompt: null, report: false });
+  const keys = () => (fs.existsSync(`${calls}.keys`) ? fs.readFileSync(`${calls}.keys`, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  const order = () => (fs.existsSync(`${calls}.order`) ? fs.readFileSync(`${calls}.order`, "utf8") : "");
+  fs.rmSync(`${calls}.keys`, { force: true });
+  fs.rmSync(`${calls}.order`, { force: true });
+  return { ctx: c, entry, keys, order, logged };
+}
+
+const TEXT = "carry on from the handover";
+const TYPED = [["-l", "--", TEXT], ["Enter"]];
+
+test("send: a fresh Claude chat is read once before the text and once after its Enter; nothing else is keyed", () => {
+  const chat = sendCheckChat("Resuming the conversation…", { then: [claudeScreen("")] });
+  runner.send(chat.ctx, chat.entry.name, TEXT);
+  assert.deepEqual(chat.keys(), TYPED);
+  assert.equal(chat.order(), "ckkc");
+  assert.deepEqual(chat.logged, []);
+});
+
+test("send: a box still holding the text after its Enter is logged, and no other key is sent", () => {
+  const chat = sendCheckChat(claudeScreen(""), { then: [claudeScreen(TEXT)] });
+  runner.send(chat.ctx, chat.entry.name, TEXT);
+  assert.deepEqual(chat.keys(), TYPED);
+  assert.deepEqual(chat.logged, [`rivet-chat: ${chat.entry.session}'s input box still holds the text after its Enter; nothing more keyed, check the chat`]);
+});
+
+test("send: a fresh chat showing a permission prompt, menu or dialog is sent nothing", () => {
+  // A throw is rivet-chat's exit 1 with the message on stderr, so a caller knows the text did not land.
+  for (const [screen, line] of [MENUS[0], MENUS[2], MENUS[3], MENUS[7]]) {
+    const chat = sendCheckChat(screen);
+    assert.throws(() => runner.send(chat.ctx, chat.entry.name, TEXT), { message: `rivet-chat: ${chat.entry.session} shows a menu, prompt or dialog ("${line.trim()}"); nothing sent` });
+    assert.deepEqual(chat.keys(), []);
+    assert.equal(chat.order(), "c");
+  }
+});
+
+test("send: menu words or a numbered reply above an empty box are typed into as usual", () => {
+  for (const above of [NOT_MENUS[0], NOT_MENUS[3]]) {
+    const chat = sendCheckChat(claudeScreen("", above));
+    runner.send(chat.ctx, chat.entry.name, TEXT);
+    assert.deepEqual(chat.keys(), TYPED);
+    assert.deepEqual(chat.logged, []);
+  }
+});
+
+test("send: an older chat, or the check off, is typed into at once with no reads", () => {
+  const old = sendCheckChat(claudeScreen(""));
+  runner.send({ ...old.ctx, now: () => old.ctx.now() + 61_000 }, old.entry.name, TEXT);
+  assert.deepEqual(old.keys(), TYPED);
+  assert.equal(old.order(), "kk");
+  const off = sendCheckChat(claudeScreen(""));
+  runner.send({ ...off.ctx, sendCheckMs: 0 }, off.entry.name, TEXT);
+  assert.deepEqual(off.keys(), TYPED);
+  assert.equal(off.order(), "kk");
+  assert.deepEqual([old.logged, off.logged], [[], []]);
 });

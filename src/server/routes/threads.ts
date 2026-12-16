@@ -61,7 +61,7 @@ import {
   type ThreadLinks,
 } from "../threads.js";
 import { deriveWorkers } from "../workers.js";
-import { parseRedacted } from "../redact.js";
+import { parseRedacted, redactText, withoutOwnLinks } from "../redact.js";
 import type { Router } from "./router.js";
 
 // Chat threads (src/shared/threads.ts): your phone reads them and moves them (your session), Rivet sets their
@@ -453,7 +453,12 @@ export function registerThreads(router: Router, commands: CommandStore, announce
       if (row.aiTitledAt !== null || Date.parse(row.lastAt) < cutoff || ownsNoCard(row.id)) continue;
       const root = commands.getChatMessage(row.id);
       const recent = commands.threadMessages(row.id, AI_RECENT_MESSAGES).messages.filter((message) => message.id !== row.id);
-      const messages = [...(root ? [root] : []), ...recent].map((message) => ({ from: message.from, text: clip(message.text) }));
+      // Rivet's say is read again by default: it keeps an own-domain link whole for the board, never for the titler's
+      // model. The owner's lines go as they always have but for own links, which an answer copies from the card's title.
+      const messages = [...(root ? [root] : []), ...recent].map((message) => ({
+        from: message.from,
+        text: clip(message.from === "rivet" ? redactText(message.text) : withoutOwnLinks(message.text)),
+      }));
       untitled.push({ id: row.id, project: threadPlace(row, asks.get(row.id)).project, messages });
     }
     json(response, 200, { threads: untitled });

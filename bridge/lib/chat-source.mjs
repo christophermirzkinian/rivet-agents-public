@@ -20,7 +20,8 @@ const SUBMIT_POLL_MS = 500;
 const SUBMIT_ENTER_AT = 2;
 /** Escape must arrive alone: text straight after it would read as an Alt key. */
 const INTERRUPT_SETTLE_MS = 400;
-const RULE_RE = /^\s*─{10,}\s*$/;
+/** scripts/chat-runner.mjs BOX_RULE_RE, held equal by bridge/test/rivet-chat.test.mjs. */
+const RULE_RE = /^\s*(?:─{10,}|─{10,} [^─\s](?:[^─]*[^─\s])? ─+|─{1,3} [^─\s](?:[^─]*[^─\s])? ─{10,})\s*$/;
 const PROMPT_RE = /^\s*[│|]?\s*[❯>]/;
 const MENU_RE = /^\s*[│|]?\s*[❯>]\s*\d+\.\s/;
 const CODEX_PROMPT_RE = /^›(\s|$)/;

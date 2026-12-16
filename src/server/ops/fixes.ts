@@ -17,7 +17,7 @@ import {
 } from "../../shared/ops.js";
 import { fixedLines, keyName, plainName, plannedLines } from "../../shared/pickup-lines.js";
 import { isReaderRecord } from "../../shared/readers.js";
-import { newestFinished, type Schedule } from "../../shared/schedules.js";
+import { greenSince, NOTES_WORK_IDS, type Schedule } from "../../shared/schedules.js";
 import { itemId, machineReds } from "./pickup.js";
 
 // Fix result: when a failed Ops item with work under way goes green, or its record is set fixed, an
@@ -25,6 +25,8 @@ import { itemId, machineReds } from "./pickup.js";
 
 /** A record set fixed by hand gets its card when the next pass sees it within this long. */
 export const FIX_RESULT_WINDOW_MS = 3600_000;
+/** How long a record set fixed waits for its card on a job that notes its work: no run may do it within the hour. */
+export const FIX_RESULT_WORK_WAIT_MS = 24 * 3600_000;
 /** The card ids already posted that are remembered, newest last. */
 export const MAX_FIX_RESULTS = 500;
 
@@ -130,10 +132,9 @@ export function itemGreen(status: OpsStatus, readings: FixReadings): boolean | n
   if (status.kind === "schedule") {
     const found = schedule(status, readings);
     // The newest finished run, as failingStreak and auto-clear read it, not lastRun alone. A pass from before the
-    // failure began cannot say: a rerun of the failed run is left out of the finished runs while it runs.
-    const newest = found ? newestFinished(found) : null;
-    if (newest?.result === "failed") return false;
-    return newest?.result === "ok" && !!newest.at && after(newest.at, status.since) ? true : null;
+    // failure began cannot say: a rerun of the failed run is left out of the finished runs while it runs. Nor can a
+    // pass with nothing to do, from a job that notes when it did its work (greenSince).
+    return found ? greenSince(found, status.since) : null;
   }
   if (status.kind === "machine" || status.kind === "disk" || status.kind === "runner") {
     if (machineReds(readings.view).some((item) => itemId(item) === itemId(status))) return false;
@@ -238,14 +239,23 @@ export function fixResults(statuses: readonly OpsStatus[], readings: FixReadings
   for (const status of statuses) {
     if (status.by === HANDLER_BY) continue;
     const failure = `${status.kind}/${status.key}/${status.since}`;
+    // A job that notes its work, known by its id too, so a pass whose readings lack it (the Mac's snapshot stale) does
+    // not read as green.
+    const noting = schedule(status, readings)?.worked !== undefined || (status.kind === "schedule" && NOTES_WORK_IDS.some((id) => opsStatusKey("schedule", id) === status.key));
     if (status.state === "fixed") {
-      // A record set fixed while its item still reads red says nothing is back yet: no card until it reads green.
-      if (now.getTime() - Date.parse(status.updatedAt) <= FIX_RESULT_WINDOW_MS && itemGreen(status, readings) !== false) due.push({ status, green: false });
+      // A record set fixed while its item still reads red says nothing is back yet: no card while it reads red. A job
+      // that notes its work gets its card only on a run that did it, as one with nothing to do would make "passing
+      // again" untrue; it may not do it within the hour (no posts overnight), so it waits up to a day.
+      const read = itemGreen(status, readings);
+      const age = now.getTime() - Date.parse(status.updatedAt);
+      if (noting ? read === true && age <= FIX_RESULT_WORK_WAIT_MS : read !== false && age <= FIX_RESULT_WINDOW_MS) due.push({ status, green: false });
       continue;
     }
     if (!underWay(status)) continue;
     const green = itemGreen(status, readings);
-    if (green === false) seenRed.add(failure);
+    // A noting job with no work since its failure is not back either, though its newest run passed: picked up then,
+    // its card still waits for the run that does the work.
+    if (green === false || (green === null && noting)) seenRed.add(failure);
     else if (green === true && seenRed.has(failure)) due.push({ status, green: true });
   }
   return due;

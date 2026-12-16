@@ -4,7 +4,7 @@ import { type FeedEntry, logFeed } from "../shared/log-feed.js";
 import { screenView, type ScreenItem } from "../shared/screen-view.js";
 
 // @ts-expect-error the bridge is plain ESM without type declarations
-import { NAMED_SHAPES as bridgeShapes, redactCutTop as bridgeCutTop } from "../../bridge/lib/redact.mjs";
+import { keepingOwnLinks as bridgeKeeping, NAMED_SHAPES as bridgeShapes, ownLinksKeptNow as bridgeKeptNow, readingByDefault as bridgeByDefault, redactCutTop as bridgeCutTop } from "../../bridge/lib/redact.mjs";
 // @ts-expect-error the bridge is plain ESM without type declarations
 import { redactKeepingLines as bridgeRedact } from "../../bridge/lib/redact-cut.mjs";
 // @ts-expect-error the bridge is plain ESM without type declarations
@@ -13,6 +13,21 @@ import { cutAtWord as bridgeCut } from "../../bridge/lib/templates.mjs";
 import * as bridgeCheck from "../../bridge/lib/redact-check.mjs";
 
 const NAMED_SHAPES = bridgeShapes as RegExp[];
+/**
+ * `read()`'s result with links on our own domain kept whole: for text the owner reads on the board, a
+ * say and a card, and nowhere else. `read` must be synchronous.
+ */
+export const keepingOwnLinks = bridgeKeeping as <T>(read: () => T) => T;
+/** Whether a read inside `keepingOwnLinks` is running: each memo here keys on it, so neither reading answers for the other. */
+const ownLinksKeptNow = bridgeKeptNow as () => boolean;
+/** `read()`'s result with the default reading, even inside `keepingOwnLinks`. */
+const readingByDefault = bridgeByDefault as <T>(read: () => T) => T;
+/** Options for a reading the owner sees on the board: `keepOwnLinks` keeps a link on our own domain whole. */
+export interface ReadFor {
+  keepOwnLinks?: boolean;
+}
+/** The board's reading, where the owner reads a say or a card: a link on our own domain is kept whole. */
+export const BOARD_READS: ReadFor = Object.freeze({ keepOwnLinks: true });
 const redactKeepingLines = bridgeRedact as (text: string) => string;
 const redactCutTop = bridgeCutTop as (lines: string[], home: string | undefined, options: object, from: number) => string[];
 const cutAtWord = bridgeCut as (text: string, max: number) => string;
@@ -38,10 +53,89 @@ export const TEXT_DOCUMENT_TOO_BIG = bridgeCheck.TEXT_DOCUMENT_TOO_BIG as string
 // at most MEMO_MAX × MEMO_TEXT_MAX characters however many large boards are written.
 const MEMO_MAX = 4000;
 const MEMO_TEXT_MAX = 2048;
-const memo = new Set<string>();
+const cleanMemo = new Set<string>();
+/** The same, for texts read inside `keepingOwnLinks`: a link kept there is no clean text to any other reader. */
+const ownLinkMemo = new Set<string>();
+
+const OWN_DOMAIN = /example\.com/gi;
+
+/** `text` with each space-free run that names our domain read the default way; found by the domain, so linear in `text`. */
+function ownRunsCut(text: string): string {
+  let out = "";
+  let done = 0;
+  for (const hit of text.matchAll(OWN_DOMAIN)) {
+    if (hit.index < done) continue;
+    let start = hit.index;
+    while (start > done && !/\s/.test(text[start - 1]!)) start -= 1;
+    let end = hit.index + hit[0].length;
+    while (end < text.length && !/\s/.test(text[end]!)) end += 1;
+    out += text.slice(done, start) + redactText(text.slice(start, end));
+    done = end;
+  }
+  return done === 0 ? text : out + text.slice(done);
+}
+
+/**
+ * Board text (`BOARD_READS`) as any other reader gets it: each own-domain link the board kept whole is read the default
+ * way, and nothing else changes, so ids and hashes stay as they are. For what leaves the board: the bridge's reply,
+ * reopen and chat events (GitHub comments, other chats' lines) and the titlers' models. Always the default reading,
+ * whatever scope it runs in. A link button's `url` is read as an address first (`redactUrl`: a link in its query goes),
+ * then its own link as text, so an access token in its path goes too.
+ */
+export function withoutOwnLinks<T>(value: T): T {
+  return readingByDefault(() => ownLinksCut(value));
+}
+
+/** A part of our own link that is a plain word, shorter than any token the redactor guesses at (16). */
+const OWN_URL_WORD = /^[A-Za-z0-9._~-]{0,15}$/;
+
+/**
+ * A link button's address. Its host is read as a browser reads it, so ours written another way (a line break or tab in
+ * the address, `%2e`, an ideographic full stop) is still found. Ours keeps only plain short words: each path segment,
+ * query and fragment that is anything else (a token, however escaped or split) goes, so no spelling of one gets past.
+ */
+function ownUrlCut(value: string): string {
+  const read = redactUrl(value);
+  let parsed: URL;
+  try {
+    parsed = new URL(read);
+  } catch {
+    return ownRunsCut(read);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (host !== "example.com" && !host.endsWith(".example.com")) return ownRunsCut(read);
+  const word = (part: string) => (OWN_URL_WORD.test(part) ? part : "[redacted]");
+  const path = parsed.pathname.split("/").map(word).join("/");
+  const pairs = (raw: string, mark: string) => (raw ? mark + raw.slice(1).split("&").map((pair) => pair.split("=").map(word).join("=")).join("&") : "");
+  return `${parsed.origin}${path}${pairs(parsed.search, "?")}${parsed.hash ? `#${word(parsed.hash.slice(1))}` : ""}`;
+}
+
+function ownLinksCut<T>(value: T, key?: string): T {
+  if (typeof value === "string") return (key === "url" ? ownUrlCut(value) : ownRunsCut(value)) as T;
+  if (Array.isArray(value)) return value.map((item: unknown) => ownLinksCut(item)) as T;
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, ownLinksCut(item, name)])) as T;
+  return value;
+}
+
+/**
+ * An answer as the bridge and agents get it: what it copied from the card (title, choice, ask and the rest of `item`)
+ * loses the own links the board kept, and the owner's own words (`text`) stay as he typed them, as they always went.
+ * The reply event and the reply record (`GET /api/replies/:id` with the board token) both serve this, so a decision
+ * comment still reads the same as the record it is checked against.
+ */
+export function replyForOthers<R extends { itemTitle: string; choice?: string; item: object }>(reply: R): R {
+  return {
+    ...reply,
+    itemTitle: withoutOwnLinks(reply.itemTitle),
+    ...(reply.choice === undefined ? {} : { choice: withoutOwnLinks(reply.choice) }),
+    item: withoutOwnLinks(reply.item),
+  };
+}
 
 /** `text` as Rivet may store it: unchanged unless the redactor finds something in it. */
-export function redactText(text: string): string {
+export function redactText(text: string, { keepOwnLinks = false }: ReadFor = {}): string {
+  if (keepOwnLinks) return keepingOwnLinks(() => redactText(text));
+  const memo = ownLinksKeptNow() ? ownLinkMemo : cleanMemo;
   if (memo.has(text)) return text;
   const redacted = redactKeepingLines(text);
   if (CONTROL.test(text) || seen(redacted) !== seen(text)) return cutAtWord(redacted, text.length).trimEnd();
@@ -172,12 +266,13 @@ function picked(word: string): boolean {
 /** The places in a window the redactor takes out, read once for each window. */
 function readWindow(piece: string[]): number[] {
   const line = piece.join(" ");
-  const known = windowMemo.get(line);
+  const key = `${ownLinksKeptNow() ? "own" : ""}\u0002${line}`;
+  const known = windowMemo.get(key);
   if (known) return known;
   const read = redactKeepingLines(line);
   const out = read === line ? [] : dropped(piece, read.split(/\s+/).filter(Boolean));
   if (windowMemo.size >= WINDOW_MEMO) windowMemo.delete(windowMemo.keys().next().value!);
-  windowMemo.set(line, out);
+  windowMemo.set(key, out);
   return out;
 }
 
@@ -225,7 +320,7 @@ export function redactBlock(text: string): string {
 
 function redactAcross(texts: string[]): string[] {
   // The count leads the key: [] and [""] join to the same text and must not share an answer.
-  const key = `${texts.length}\u0001${texts.join("\u0000")}`;
+  const key = `${ownLinksKeptNow() ? "own" : ""}\u0002${texts.length}\u0001${texts.join("\u0000")}`;
   const known = acrossMemo.get(key);
   if (known) return known;
   const shown = texts.map((text) => text.split("\n").map(redactLine).join("\n"));
@@ -334,7 +429,9 @@ export function redactUrl(value: string): string {
   // Each parameter on its own line, as written and decoded, so `?%70assword=…` reads as the password it is.
   const tail = `${url.search}${url.hash}`.replace(/[?&#;]/g, "\n");
   const plain = decoded(tail);
-  if (plain === null || redactText(tail) !== tail || redactText(plain) !== plain) {
+  // Read the default way: a line here starts inside this link, so an own link on it is no link of its own.
+  const changes = (text: string) => readingByDefault(() => redactText(text)) !== text;
+  if (plain === null || changes(tail) || changes(plain)) {
     url.search = "";
     url.hash = "";
   }
@@ -368,8 +465,8 @@ function decoded(text: string): string | null {
  * string where `fields` names its own redactor is read with that one. Run on a body
  * before its schema, so an id-like field that held a secret fails the schema's pattern rather than being stored.
  */
-export function redactBody<T>(value: T, media: MediaAt = NO_MEDIA, fields: FieldAt = NO_FIELDS): T {
-  return walk(value, [], media, fields);
+export function redactBody<T>(value: T, media: MediaAt = NO_MEDIA, fields: FieldAt = NO_FIELDS, { keepOwnLinks = false }: ReadFor = {}): T {
+  return keepOwnLinks ? keepingOwnLinks(() => walk(value, [], media, fields)) : walk(value, [], media, fields);
 }
 
 function walk<T>(value: T, path: readonly string[], media: MediaAt, fields: FieldAt): T {
@@ -401,7 +498,8 @@ export function parseRedacted<S extends z.ZodTypeAny>(
   raw: unknown,
   media: MediaAt = NO_MEDIA,
   fields: FieldAt = NO_FIELDS,
+  readFor: ReadFor = {},
 ): z.SafeParseReturnType<unknown, z.output<S>> {
   const sent = schema.safeParse(raw);
-  return sent.success ? schema.safeParse(redactBody(sent.data, media, fields)) : sent;
+  return sent.success ? schema.safeParse(redactBody(sent.data, media, fields, readFor)) : sent;
 }

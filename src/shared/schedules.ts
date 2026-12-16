@@ -72,6 +72,12 @@ export const scheduleSchema = z
     /** A Mac reader job's passes and last real work, from the file it writes (bridge readerWork): its runs can't say. */
     work: z.object({ up: iso, seen: iso, at: iso.optional(), slot: z.string().regex(WORK_SLOT_RE).optional() }).strict().optional(),
     /**
+     * A Mac job's last ok run that did its work, from the `<job>.worked.json` it writes (bridge jobWorked), null when no
+     * run has yet; absent for a job that notes none. A run that exits 0 with nothing to do says nothing of the step that
+     * failed, so a failure's record clears only after one that did (greenSince).
+     */
+    worked: iso.nullable().optional(),
+    /**
      * A timed Mac job loaded with launchd's run count at 0 (a bootstrap resets it: switched on, or the Mac restarted):
      * when the bridge first saw it so. Gone from its first run, which a run stopped by a signal counts as too.
      */
@@ -123,6 +129,40 @@ export interface Streak {
  */
 export function newestFinished(item: Schedule): RecentRun | LastRun | null {
   return [...(item.runs ?? [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0] ?? (item.lastRun?.result === "running" ? null : item.lastRun);
+}
+
+/** The schedules whose ok runs note when they did their work (the bridge's NOTES_WORK), known while no reading shows them. */
+export const NOTES_WORK_IDS: readonly string[] = ["mac:dev.rivet-agents.daily-post"];
+
+/** How far a work note may be after the bridge's time for the run that wrote it: a pass reads its jobs in turn. */
+export const WORKED_SLACK_MS = 120_000;
+
+/**
+ * Whether the schedule reads green again for a failure that began at `since`: false while its newest finished run
+ * failed, true when that run passed after `since`, else null (nothing to say yet). A job that notes when an ok run did
+ * its work (`worked`, null until one has) reads green only once that work is newer than `since`, more than
+ * WORKED_SLACK_MS after its last failed or unseen run, no older than the oldest run the reading still holds, and no
+ * more than WORKED_SLACK_MS after its newest finished run: a run that exits 0 because it had nothing to do never
+ * reached the step that failed. One job's record was once set fixed by two such runs while every send still
+ * got the bridge's 403. A job in NOTES_WORK_IDS whose reading has no `worked` (a bridge from before the notes) cannot
+ * say either.
+ */
+export function greenSince(item: Schedule, since: string): boolean | null {
+  const newest = newestFinished(item);
+  if (newest?.result === "failed") return false;
+  if (newest?.result !== "ok" || !newest.at || !(Date.parse(newest.at) > Date.parse(since))) return null;
+  if (item.worked === undefined) return NOTES_WORK_IDS.includes(item.id) ? null : true;
+  if (item.worked === null) return null;
+  // The note is written as an ok run ends, and the bridge times a run at the start of the pass that sees it ended (a
+  // pass reads its jobs in turn), so a run may end up to WORKED_SLACK_MS after its time: the note may be that far
+  // after its own run's time, and must be further than that after a failed one's. Runs the bridge missed ("unknown")
+  // may have failed after the work. Only the newest runs are held, so a note older than all of them may have failures
+  // after it that the reading no longer shows. A note further ahead (a clock set ahead) cannot say.
+  const worked = Date.parse(item.worked);
+  const runs = item.runs ?? [];
+  const failedAt = Math.max(...runs.filter((run) => run.result === "failed" || run.result === "unknown").map((run) => Date.parse(run.at)));
+  const oldest = runs.length ? Math.min(...runs.map((run) => Date.parse(run.at))) : -Infinity;
+  return worked > Math.max(Date.parse(since), failedAt + WORKED_SLACK_MS) && worked >= oldest && worked <= Date.parse(newest.at) + WORKED_SLACK_MS ? true : null;
 }
 
 /** The newest finished runs failing in a row within FAILING_WINDOW_MS, when at least FAILING_AFTER of them did. */

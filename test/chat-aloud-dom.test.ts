@@ -294,3 +294,34 @@ describe("a refresh of Chat", () => {
     expect(root.textContent).toContain("line 72");
   });
 });
+
+const { SILENT_EVENT } = await import("../web/src/voice.js");
+const { mountToasts } = await import("../web/src/views/toast.js");
+
+describe("a line read-aloud could not say", () => {
+  const silence = (reason: string) => window.dispatchEvent(new CustomEvent(SILENT_EVENT, { detail: reason }));
+
+  it("flashes why, once a page per reason, and only while Chat is open", async () => {
+    const toasts = document.createElement("div");
+    document.body.append(toasts);
+    mountToasts(toasts);
+    silence("tap");
+    expect(toasts.textContent).toBe("");
+
+    chat.mount(root);
+    await settle();
+    silence("tap");
+    expect(toasts.textContent).toBe("Tap to hear Rivet");
+    toasts.replaceChildren();
+    silence("tap");
+    expect(toasts.textContent).toBe("");
+    silence("no-voice");
+    expect(toasts.textContent).toBe(chat.NO_VOICE_FLASH);
+    expect(chat.NO_VOICE_FLASH).toBe("No English voice on this phone — see Settings › Voice");
+    toasts.replaceChildren();
+    silence("no-voice");
+    silence("something-else");
+    expect(toasts.textContent).toBe("");
+    mountToasts(null);
+  });
+});

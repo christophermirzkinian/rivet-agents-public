@@ -1,4 +1,4 @@
-import { redactLines, redactText, SECRET_NAME, shown } from "./redact.mjs";
+import { keepingOwnLinks, redactLines, redactText, SECRET_NAME, shown } from "./redact.mjs";
 import { cutAtWord, LINE_BREAK } from "./templates.mjs";
 
 // Text bound for Rivet is redacted whole before anything is cut or withheld: a cut before the redactor can leave a
@@ -131,9 +131,13 @@ export function shapeText(raw, limit, fold = " / ") {
  * line taken out first loses what marks a secret around it (a block's header, a continued line). Shape the line taken
  * before showing it. Lines are read up to LINE_MAX units, as some of the redactor's rules take time quadratic in a
  * line: one past it, with every piece of a continued line it is in, shows as `[redacted]`, and the lines after it too.
- * @param {unknown} text
+ * With `keepOwnLinks`, a link on our own domain is kept whole (`keepingOwnLinks`): only for text the owner reads.
+ * @param {unknown} text @param {{ keepOwnLinks?: boolean }} [options]
  */
-export const redactKeepingLines = (text) => redactLines(capped(text, LINE_MAX, () => "[redacted]"), { inKey: false }, undefined, { rest: true, max: Infinity }).join("\n");
+export const redactKeepingLines = (text, { keepOwnLinks = false } = {}) => {
+  const read = () => redactLines(capped(text, LINE_MAX, () => "[redacted]"), { inKey: false }, undefined, { rest: true, max: Infinity }).join("\n");
+  return keepOwnLinks ? keepingOwnLinks(read) : read();
+};
 
 /** The start of `text`, redacted whole, then cut to `max` units at a word with its lines kept. @param {unknown} text @param {number} max */
 export const redactHead = (text, max) => shapeText(text, max, "\n");

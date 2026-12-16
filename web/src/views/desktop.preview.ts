@@ -55,7 +55,7 @@ const weekLimit = (percent: number, severity: "normal" | "warning"): ClaudeUsage
   at: ago(1),
   limits: [{ kind: "weekly_all", label: "This week", percent, severity, resetsAt: friday, active: true }],
 });
-// ?usage=near: the week near its cap, as the Floor's line names it.
+// ?usage=near: the week near its cap, as the menu's Usage tile colours it.
 const NEAR = new URLSearchParams(location.search).get("usage") === "near";
 const CHIP: ClaudeUsageSnapshot | null = NEAR ? weekLimit(92, "warning") : new URLSearchParams(location.search).get("chip") === "1" ? weekLimit(30, "normal") : null;
 const sha = (c: string) => c.repeat(64);

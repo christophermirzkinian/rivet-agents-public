@@ -44,6 +44,15 @@ const LOWER_RUN = cat("q7m2v9k4z8p1w6r3", "n5t0h2j9s4x8b1c6");
 const LOWER_LETTERS = cat("xkqzvbwmtrplgnhd", "fjcsyrkvqzwx");
 export const KEY_BEGIN = cat("-----BEGIN RSA ", "PRIVATE KEY-----");
 export const KEY_END = cat("-----END RSA ", "PRIVATE KEY-----");
+/** A made-up access token as an onboarding link carries one: 43 characters of base64url. */
+export const OWN_TOKEN = cat("Qk7Zr2Wp9Lx4", "Vn8Tb3Hs6Jm1", "Fd5Gc0Ya_Ke-", "Ru2Xo7N");
+export const STRIPE_SECRET = cat("sk_", "live_", "51Hq8ZxAbCdEfGh", "IjKlMnOpQrStUv");
+export const STRIPE_RESTRICTED = cat("rk_", "test_", "51Hq8ZxAbCdEfGh", "IjKlMnOpQrStUv");
+export const STRIPE_WEBHOOK = cat("wh", "sec_", "AbCdEfGhIjKlMnOp", "QrStUvWxYz012345");
+/** Every Stripe secret prefix, the CLI sandbox's `rkcs_` too, each with a made-up tail. */
+const STRIPE_KEYS = ["sk", "rk", "rkcs"].flatMap((kind) =>
+  ["test", "live"].map((mode, i) => cat(kind, "_", mode, "_", i ? "9Tb3Hs6Jm1Fd5Gc0" : "Qk7Zr2Wp9Lx4Vn8T", "Ya4Ke2Ru7Xo")),
+);
 
 /** @type {{ line: string, secret: string[], keep?: string[] }[]} */
 export const REDACT = [
@@ -188,6 +197,13 @@ export const REDACT = [
   { line: `DB_**password**: ${PW}`, secret: [PW] },
   { line: `prefix**password**: ${PW}`, secret: [PW] },
   { line: "**Round** ends: soon and **Why:** `scripts/x.mjs`", secret: [], keep: ["**Round** ends: soon and **Why:** `scripts/x.mjs`"] },
+  // A log keeps taking out an access token in a link on our own domain: only the board's reading keeps it (own-links.test.mjs).
+  { line: `Onboarding link: https://play.example.com/operator/${OWN_TOKEN}`, secret: [OWN_TOKEN], keep: ["Onboarding link: https:"] },
+  { line: `https://example.com/${OWN_TOKEN}`, secret: [OWN_TOKEN] },
+  // Stripe's keys go by their shape, wherever they stand.
+  { line: `STRIPE=${STRIPE_SECRET} and ${STRIPE_RESTRICTED}`, secret: [STRIPE_SECRET, STRIPE_RESTRICTED], keep: ["[redacted api key]"] },
+  ...STRIPE_KEYS.map((key) => ({ line: `stripe said ${key} for the sandbox`, secret: [key], keep: ["stripe said [redacted api key] for the sandbox"] })),
+  { line: `the hook signs with ${STRIPE_WEBHOOK}`, secret: [STRIPE_WEBHOOK], keep: ["[redacted api key]"] },
 ];
 
 export { HOME };

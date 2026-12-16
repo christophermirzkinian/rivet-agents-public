@@ -296,14 +296,40 @@ export function takeLock(file = LOCK_FILE, { platform = process.platform } = {})
   };
 }
 
-/** Processes started from a tree: cwd or command line inside it, and everything under those. Returns the first command matching re, or "". */
+/** An interpreter, whose first plain word is the script it runs (`node <tree>/x.mjs`, `/bin/sh <tree>/node_modules/.bin/vite`). */
+const INTERPRETER = /^(\S*\/)?(node|nodejs|deno|bun|tsx|python[0-9.]*|ruby|perl|sh|bash|zsh)$/;
+
+/**
+ * Processes started from a tree, and everything under those: a process's cwd inside it, or a command-line word that is a
+ * path inside it run as the program, as an interpreter's script, or given as a long flag's or `-C`'s value (`--cwd /tree`,
+ * `--cwd=/tree`, `-C /tree`). Options are read only up to the first plain word (one straight after a long option or `-C` is
+ * its value; a short option takes none, so `-p` never swallows a prompt's first word), so a prompt, even one quoting
+ * `git -C <tree>`, and a path given as a plain argument (`tail -f <tree>/log`, `sh -c ls <tree>`) start nothing there. ps joins argv with spaces, so a prompt that opens with an option and a tree path still counts. Returns the first
+ * command matching re, or "".
+ */
 function fromTree(/** @type {string} */ dir, /** @type {Proc[]} */ procs, /** @type {Map<number, string>} */ cwds, /** @type {RegExp} */ re) {
-  const inTree = (/** @type {string} */ s) => s === dir || s.startsWith(dir + "/") || s.includes(dir + "/") || s.endsWith(dir);
+  const inTree = (/** @type {string} */ s) => s === dir || s.startsWith(dir + "/");
+  const startedIn = (/** @type {Proc} */ p) => {
+    const words = p.command.trim().split(/\s+/);
+    if (inTree(words[0])) return true;
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (w.startsWith("--") && w.includes("=")) {
+        if (inTree(w.slice(w.indexOf("=") + 1))) return true;
+      } else if (w.startsWith("-") && w !== "-" && w !== "--") {
+        const next = words[i + 1];
+        const takesValue = /^--./.test(w) || w === "-C";
+        if (takesValue && next !== undefined && inTree(next)) return true;
+        if (takesValue && next !== undefined && !next.startsWith("-")) i++;
+      } else return INTERPRETER.test(words[0]) && inTree(w);
+    }
+    return false;
+  };
   /** @type {Map<number, Proc[]>} */
   const kids = new Map();
   for (const p of procs) kids.set(p.ppid, [...(kids.get(p.ppid) || []), p]);
   const byPid = new Map(procs.map((p) => [p.pid, p]));
-  const todo = procs.filter((p) => inTree(p.command) || (cwds.get(p.pid) && inTree(/** @type {string} */ (cwds.get(p.pid))))).map((p) => p.pid);
+  const todo = procs.filter((p) => startedIn(p) || (cwds.get(p.pid) && inTree(/** @type {string} */ (cwds.get(p.pid))))).map((p) => p.pid);
   const seen = new Set();
   while (todo.length) {
     const pid = /** @type {number} */ (todo.pop());

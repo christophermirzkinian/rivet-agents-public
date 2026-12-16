@@ -92,9 +92,49 @@ export function voiceAvailable(): boolean {
 /** Fired on window when the phone's list of voices changes, so Settings can say whether there is one. */
 export const VOICES_EVENT = "rivet:voices";
 
+/**
+ * Why read-aloud said nothing: `tap`, the browser refused a line made before any tap on the page (Android Chrome's
+ * `not-allowed`); `no-voice`, the phone lists no English voice.
+ */
+export type Silence = "tap" | "no-voice";
+/** Fired on window, its detail a Silence, each time a line goes unsaid for one of those reasons. */
+export const SILENT_EVENT = "rivet:voice-silent";
+/** A line refused for want of a tap is said on the next tap within this long; after that it is stale and dropped. */
+export const HELD_MS = 2 * 60_000;
+
+function silent(reason: Silence): void {
+  window.dispatchEvent(new CustomEvent<Silence>(SILENT_EVENT, { detail: reason }));
+}
+
+/** A line as say() took it: `at` when it was asked for, `seq` its place in the order lines were asked for. */
+type Line = { text: string; at: number; seq: number };
 let watching = false;
-let waiting: string[] = [];
+let waiting: Line[] = [];
+/** Runs from the first line that finds no voice list; later lines wait on the same clock. 0 when none is set. */
 let waitTimer = 0;
+let asked = 0;
+/** Moved by stopVoice, so a refusal that lands after it holds nothing. */
+let era = 0;
+/** The newest line the browser refused before a tap; an older one never replaces it, and none is queued. */
+let held: Line | null = null;
+/** The newest line ever held: an older one refused later, even after that one was said, is never held. */
+let newest = 0;
+let disarmHeld: (() => void) | null = null;
+
+/** Keeps `line` for the next tap, which unlocks the voice and says it if it is still fresh. */
+function hold(line: Line): void {
+  if (line.seq < newest) return;
+  newest = line.seq;
+  held = line;
+  unlocked = false;
+  disarmHeld ??= unlockOnTap(() => {
+    disarmHeld = null;
+    const kept = held;
+    held = null;
+    if (kept && Date.now() - kept.at <= HELD_MS) speak(kept);
+  });
+  silent("tap");
+}
 
 /** Chrome lists its voices a moment after the page loads: lines asked for before then speak once it has. */
 function watchVoices(s: SpeechSynthesis): void {
@@ -106,8 +146,20 @@ function watchVoices(s: SpeechSynthesis): void {
     const lines = waiting;
     waiting = [];
     window.clearTimeout(waitTimer);
-    for (const line of lines) say(line);
+    waitTimer = 0;
+    for (const line of lines) speak(line);
   });
+}
+
+/** Keeps `line` until the phone lists its voices, up to VOICES_WAIT_MS from the first line kept; then all are dropped. */
+function wait(line: Line): void {
+  waiting.push(line);
+  if (waitTimer) return;
+  waitTimer = window.setTimeout(() => {
+    waitTimer = 0;
+    waiting = [];
+    silent("no-voice");
+  }, VOICES_WAIT_MS);
 }
 
 /** Phone-sized pieces, cut at a sentence end or a space where there is one. */
@@ -125,27 +177,38 @@ function pieces(text: string): string[] {
   return out;
 }
 
-/** Queues `text` in the phone's voice; with no English voice it is skipped in silence. */
+/**
+ * Queues `text` in the phone's voice. With no English voice it is skipped, and SILENT_EVENT says so; a line the
+ * browser refuses before any tap is held for the next tap (hold).
+ */
 export function say(said: string): void {
   const text = rivetWords(said);
   const s = synth();
   if (!s || !text.trim()) return;
   watchVoices(s);
+  speak({ text, at: Date.now(), seq: (asked += 1) });
+}
+
+function speak(line: Line): void {
+  const s = synth();
+  if (!s) return;
   const voices = s.getVoices();
-  if (voices.length === 0) {
-    waiting.push(text);
-    window.clearTimeout(waitTimer);
-    waitTimer = window.setTimeout(() => (waiting = []), VOICES_WAIT_MS);
-    return;
-  }
+  if (voices.length === 0) return wait(line);
   const voice = pickVoice(voices);
-  if (!voice) return;
-  for (const piece of pieces(text)) {
+  if (!voice) return silent("no-voice");
+  const since = era;
+  let refused = false;
+  for (const piece of pieces(line.text)) {
     const utterance = new SpeechSynthesisUtterance(piece);
     utterance.voice = voice;
     utterance.lang = voice.lang;
-    // A failed line is skipped; nothing is shown.
-    utterance.onerror = () => undefined;
+    // Refused before any tap: the whole line waits for the next one, keeping when it was asked for. Any other failure,
+    // or a refusal after stopVoice, is skipped; nothing is shown.
+    utterance.onerror = (event) => {
+      if (refused || event?.error !== "not-allowed" || era !== since) return;
+      refused = true;
+      hold(line);
+    };
     try {
       s.speak(utterance);
     } catch {
@@ -156,7 +219,12 @@ export function say(said: string): void {
 
 export function stopVoice(): void {
   waiting = [];
+  era += 1;
+  held = null;
+  disarmHeld?.();
+  disarmHeld = null;
   window.clearTimeout(waitTimer);
+  waitTimer = 0;
   synth()?.cancel();
 }
 
@@ -173,14 +241,15 @@ export function unlockVoice(): void {
   } catch {}
 }
 
-/** Unlocks on the next tap. Returns the remover. */
-export function unlockOnTap(): () => void {
+/** Unlocks on the next tap, then runs `then` inside it. Returns the remover. */
+export function unlockOnTap(then?: () => void): () => void {
   const remove = () => {
     for (const type of TAP_EVENTS) document.removeEventListener(type, tap, true);
   };
   const tap = () => {
-    unlockVoice();
     remove();
+    unlockVoice();
+    then?.();
   };
   for (const type of TAP_EVENTS) document.addEventListener(type, tap, true);
   return remove;

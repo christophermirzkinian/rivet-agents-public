@@ -107,6 +107,50 @@ describe("Stale Ops records clear themselves", () => {
     expect(staleRecords([aged], readings({ github: github({ runs: [run("success", "2026-10-13T00:00:00Z")] }) }))).toEqual([]);
   });
 
+  it("leaves a schedule record open on a green run that did no work, for a job that notes when it did its work", () => {
+    // One job's runs (UTC): 403s at 21:03 and 21:13 (record opened 21:14), clean exits with nothing to send
+    // at 21:23 and 21:34. Its last send was the night before.
+    const record = status({ kind: "schedule", key: opsStatusKey("schedule", "mac:dev.rivet-agents.daily-post"), since: "2026-12-15T21:14:00.000Z" });
+    const runs = [
+      { id: "4", at: "2026-12-15T21:34:30.000Z", result: "ok" },
+      { id: "3", at: "2026-12-15T21:23:30.000Z", result: "ok" },
+      { id: "2", at: "2026-12-15T21:13:30.000Z", result: "failed" },
+      { id: "1", at: "2026-12-15T21:03:30.000Z", result: "failed" },
+    ];
+    const job = (worked?: string | null, extra: { at: string; result: string }[] = []) =>
+      [{ id: "mac:dev.rivet-agents.daily-post", source: "mac", lastRun: null, runs: [...extra, ...runs].slice(0, 5), ...(worked !== undefined ? { worked } : {}) }] as unknown as Schedule[];
+    expect(staleRecords([record], readings({ schedules: job("2026-12-15T09:00:20.000Z") }))).toEqual([]);
+    // A job that notes its work but has no note yet has done none since it began noting.
+    expect(staleRecords([record], readings({ schedules: job(null) }))).toEqual([]);
+    // A bridge from before the notes sends none for it: its green run cannot say either.
+    expect(staleRecords([record], readings({ schedules: job() }))).toEqual([]);
+    // A job that notes none says nothing beyond its exit: its green run still clears, as before.
+    const other = status({ kind: "schedule", key: opsStatusKey("schedule", "mac:dev.rivet-agents.nightly-collect"), since: "2026-12-15T21:14:00.000Z" });
+    const plain = [{ id: "mac:dev.rivet-agents.nightly-collect", source: "mac", lastRun: null, runs }] as unknown as Schedule[];
+    expect(staleRecords([other], readings({ schedules: plain }))).toEqual([{ status: other }]);
+    // A note from the future (the Mac's clock set ahead) is no run's work.
+    expect(staleRecords([record], readings({ schedules: job("2099-01-01T00:00:00.000Z") }))).toEqual([]);
+    // The 23:00 UTC post went (its note 23:00:20), and its run passed.
+    const sent = [{ at: "2026-12-15T23:01:00.000Z", result: "ok" }];
+    expect(staleRecords([record], readings({ schedules: job("2026-12-15T23:00:20.000Z", sent) }))).toEqual([{ status: record }]);
+    // A note older than a failed run the bridge saw is no work of a run after that failure.
+    const sentThenFailed = [{ at: "2026-12-15T23:11:00.000Z", result: "ok" }, { at: "2026-12-15T23:01:00.000Z", result: "failed" }];
+    expect(staleRecords([record], readings({ schedules: job("2026-12-15T23:00:20.000Z", sentThenFailed) }))).toEqual([]);
+    // The bridge missed runs after the send (one "unknown" for them): one may have failed after it, so it cannot say.
+    const missed = [{ at: "2026-12-15T23:21:00.000Z", result: "ok" }, { at: "2026-12-15T23:20:30.000Z", result: "unknown" }, { at: "2026-12-15T23:01:00.000Z", result: "ok" }];
+    expect(staleRecords([record], readings({ schedules: job("2026-12-15T23:00:20.000Z", missed) }))).toEqual([]);
+    // The bridge times a run at the start of its pass, so the sending run's note may be a little after its time.
+    const late = [{ at: "2026-12-15T23:01:00.000Z", result: "ok" }];
+    expect(staleRecords([record], readings({ schedules: job("2026-12-15T23:01:30.000Z", late) }))).toEqual([{ status: record }]);
+    expect(staleRecords([record], readings({ schedules: job("2026-12-15T23:04:00.000Z", late) }))).toEqual([]);
+    // A failed run may end that far after its time too: a note 30 s after it may be its own, before it failed.
+    const failedLate = [{ at: "2026-12-15T23:11:00.000Z", result: "ok" }, { at: "2026-12-15T23:01:00.000Z", result: "failed" }];
+    expect(staleRecords([record], readings({ schedules: job("2026-12-15T23:01:30.000Z", failedLate) }))).toEqual([]);
+    // Only the newest five runs are held: a note older than all of them may have failures after it the reading has lost.
+    const held = ["03:40", "03:30", "03:20", "03:10", "03:00"].map((time) => ({ at: `2026-12-16T${time}:00.000Z`, result: "ok" }));
+    expect(staleRecords([record], readings({ schedules: job("2026-12-15T23:00:20.000Z", held) }))).toEqual([]);
+  });
+
   it("sets a schedule record fixed once its next run passes", () => {
     const record = status({ kind: "schedule", key: "nightly" });
     const schedule = (result: string, at: string, runs?: { at: string; result: string }[]) => [{ id: "nightly", source: "github", lastRun: { at, result }, runs }] as unknown as Schedule[];

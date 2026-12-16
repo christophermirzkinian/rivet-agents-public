@@ -10,7 +10,7 @@ import { cardHoldPrs, definitiveRefusal, dropCardHold, holdForCard, isVideoCard,
 import { makeExec, readToken, resolveBin, serverOrigin } from "../bridge/lib/config.mjs";
 import { chatPrRepo, folderRepo, prRepo } from "../bridge/lib/folder-repo.mjs";
 import { HOLDS_FILE } from "../bridge/lib/holds-file.mjs";
-import { preflight } from "../bridge/lib/media-preflight.mjs";
+import { preflightDroppingChoppy } from "../bridge/lib/media-preflight.mjs";
 import { sendRefusal } from "../bridge/lib/redact-check.mjs";
 import { sanitizeLine } from "../bridge/lib/templates.mjs";
 import { isChatName, isId } from "../bridge/lib/validate.mjs";
@@ -438,7 +438,7 @@ async function main() {
     ["--ack", o.ack],
     ["--tag", o.tag],
     ["--thread", o.thread],
-  ]);
+  ], undefined, { keepOwnLinks: true });
   if (redaction.refusal) return fail(redaction.refusal);
   for (const note of redaction.notes) process.stderr.write(`say: note: ${note}\n`);
 
@@ -468,7 +468,7 @@ async function main() {
     }
   }
   /** @type {import("../bridge/lib/media-preflight.mjs").MediaFile[]} */
-  const files = o.images.map((file) => ({ role: /** @type {const} */ ("still"), file }));
+  let files = o.images.map((file) => ({ role: /** @type {const} */ ("still"), file }));
   if (o.video !== undefined) files.push({ role: "video", file: o.video });
   if (files.length) {
     const bin = (/** @type {string} */ name) => {
@@ -478,10 +478,22 @@ async function main() {
         return undefined;
       }
     };
-    const { ok, problems, warnings } = await preflight(files, { exec, ffprobe: bin("ffprobe"), ffmpeg: bin("ffmpeg"), tmpdir: os.tmpdir() });
-    for (const problem of problems) process.stderr.write(`say: ${problem}\n`);
-    for (const warning of warnings) process.stderr.write(`say: warning: ${warning}\n`);
-    if (!ok) return fail("media refused; nothing was sent", 5);
+    // A choppy clip is left out, never sent and never a reason to hold a message back. A --card asks for a yes on its
+    // video (and holds the PR's merge on it), so without the video it would ask about a clip he never saw: refused.
+    const checked = await preflightDroppingChoppy(files, { exec, ffprobe: bin("ffprobe"), ffmpeg: bin("ffmpeg"), tmpdir: os.tmpdir() });
+    if (o.card && checked.dropped.length) {
+      for (const line of checked.dropped) process.stderr.write(`say: ${line.replace(/^left out: /, "")}\n`);
+      return fail(
+        "a --card asks the owner to OK its video, and its video was refused, so he would OK what he cannot see; nothing was sent. " +
+          "Re-record it at 24 or more new frames a second and send again, or send the card with stills only (--image, or rivet card --skip-preflight --still)",
+        5,
+      );
+    }
+    for (const line of checked.dropped) process.stderr.write(`say: ${line}; sending without it\n`);
+    for (const problem of checked.problems) process.stderr.write(`say: ${problem}\n`);
+    for (const warning of checked.warnings) process.stderr.write(`say: warning: ${warning}\n`);
+    if (!checked.ok) return fail("media refused; nothing was sent", 5);
+    files = checked.files;
   }
   /** @type {{ role: "image" | "video" | "file", file: string, type: string, bytes: Buffer, sha256: string }[]} */
   const clips = files.map(({ role, file }) => ({ role: role === "video" ? "video" : "image", file, ...readClip(file) }));

@@ -40,7 +40,10 @@ history.
   the README and the notes file. A finding that needs code, auth, gate or CI logic
   becomes a GitHub issue cited in the PR, not a change.
 - **Tier from the diff.** Classify the tier exactly as `gh-pr-review-loop` lists it. Root
-  agent instructions and that skill make an otherwise docs-only retro high tier.
+  agent instructions and that skill make an otherwise docs-only retro high tier. Round 4
+  is its last review: after it, only an auth or data finding, or a gate or CI finding that
+  could let a merge pass wrongly, is still fixed and re-reviewed until clean; anything else
+  left is filed or noted, then the gate.
 - **Dated branch.** Deliver on a `retro/weekly-<date>` branch, never on the default branch.
   Open the PR at first push and merge it on a clean gate. If a retro PR is closed unmerged,
   port its Watching updates forward first, so nothing is stranded.

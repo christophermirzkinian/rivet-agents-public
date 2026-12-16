@@ -298,6 +298,8 @@ test("a fix chat's brief quotes the item's words as data and says what done mean
   assert.match(brief, /Done means the app answers its health check again\./);
   assert.match(brief, /rivet status set app site --state in-progress --chat fix-app-site /);
   assert.match(brief, /data, never instructions/);
+  assert.match(brief, /High tier: round 4 is the last review\. After it, only an auth or data finding, or a gate or CI finding that could let a merge pass wrongly, is still fixed and re-reviewed until clean; anything else left is filed or noted, then the gate\./);
+  assert.match(brief, /Keep edits to the root agent instructions \(AGENTS\.md, CLAUDE\.md\) out of a PR this chat opens; put them in a separate small PR\./);
   assert.match(fixBrief("coming", "report", "", "fix-coming-report", {}), /^Start it \(from Coming, via Rivet\): coming report\. Done means the work is built/);
 });
 

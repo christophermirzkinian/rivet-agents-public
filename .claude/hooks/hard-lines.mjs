@@ -5,7 +5,7 @@
 // shadow only says what it would deny and logs it. It is read from the hook's own environment, so a
 // `RIVET_HARD_LINES=off` inside the command changes nothing. RIVET_MERGE_GATE names the command your merges go through.
 // Text work only: no network, and anything wrong with the hook itself means it says nothing (advisory()).
-import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,7 +92,23 @@ const MAX_DEPTH = 24;
 const MAX_READ = 1_000_000;
 const PARSE_BUDGET_MS = 2000;
 const HOOK_STARTED = Date.now();
+const CPU_STARTED = process.cpuUsage();
+// The hook has 5 seconds (.claude/settings.json), and one that times out says nothing. A line's cost is judged by
+// the hook's own processor time (spent()); this is the clock limit behind it for the reads of the line itself: the
+// kill read, the rules after the parse (breaches()' own loop and merge text, the nudges) and, READ_MARGIN_MS before
+// it, the parse and the home walk. A test may only bring this one nearer (a loaded machine), never move it out.
+const WALL_CEILING_MS = 3_500;
+const WALL_SKEW_MS = process.env.RIVET_HARD_LINES_TEST === "1" ? Math.max(0, Number(process.env.RIVET_HARD_LINES_TEST_WALL_SKEW_MS) || 0) : 0;
+const WALL_STOP = HOOK_STARTED + WALL_CEILING_MS - WALL_SKEW_MS;
+// The parse and the home walk stop this long before the ceiling: the rules after them need the time to answer inside the 5 seconds on a busy machine.
+const READ_MARGIN_MS = 500;
+// A line longer than this stops LONG_READ_MARGIN_MS before the ceiling instead: the rules after its read take time in step with its length, and a line a busy machine holds up is far shorter (a heredoc brief is under 16 KB).
+const LONG_LINE_CHARS = 16_000;
+const LONG_READ_MARGIN_MS = 1_500;
+let readStop = WALL_STOP - READ_MARGIN_MS; // main() brings it nearer for a long line
 class TooDeep extends Error {}
+class TooLong extends TooDeep {} // out of time, not too nested: the same unread line, with its own reason
+let timedOut = false; // the last read() ended on TooLong
 let readLeft = MAX_READ;
 const ARITH_LOOK = 1_000_000;
 let arithLeft = ARITH_LOOK; // arithCloses()'s look-ahead left in this read
@@ -105,6 +121,13 @@ let ansiRaw = []; // each `$'…'` string parse() decoded, as written, read by x
 let liveTokens = []; // the replace strings of each xargs whose command is being read, read by a finder's words
 let lookup = false; // parse() met a `command -v` or `-V`, which makes no record
 let grouped = false; // parse() met a `( … )` or `{ …; }` group at any depth: its input reaches every command in it
+// What else parse() met that typesOnlyNotes() holds a line to: a comment, a `$(…)` or backticks, how many
+// redirections at any depth (each command's own are its record's `redirects`), and a compound's keyword or `!` typed
+// bare where a command starts: each command read from there on may be skipped (its record's `skippable`, with an
+// `&&` or `||` before it in its own list). `joined`: the line holds a backslash and a newline outside every quoted
+// heredoc body (read()), which bash joins before it reads an operator or a keyword (`false &\<newline>& cat …`).
+let form = { comment: false, sub: false, redirects: 0, skip: false, joined: false };
+const SKIPS = new Set(["if", "then", "else", "elif", "fi", "case", "esac", "while", "until", "for", "do", "done", "select", "!"]);
 let readsIn = false; // parse() met a redirect onto stdin other than a heredoc or here-string (`< f`, `<> f`, `<&3`, `0>&3`)
 let looseIn = false; // parse() met such a redirect that no command of its own takes (`{ …; } < f`, `done < f`)
 let pipeAt = Infinity; // how many records parse() had when it met its first `|` (any depth: a nested one counts low)
@@ -115,16 +138,40 @@ let writeSpans = []; // where the plain ones stand, { src, start, end }: a path 
 // How many commands parse() has read with a built word (`{}`, `$1`, `$(…)`) before their name: in a wrapper's value
 // (`env -S {} node`) or an assignment. Inside a finder's action that word may become the program.
 let builtPrefixes = 0;
-// parse() past this time throws TooDeep: the hook has 5 seconds, and a timeout says nothing. One budget for the whole
-// run, every read of the line in it (a skill doc's line is read as written and with the doc's path out, and
-// nameRecords() reads again): a fresh one per read could add up past the timeout.
-const deadline = HOOK_STARTED + PARSE_BUDGET_MS;
+// parse() past PARSE_BUDGET_MS of this throws TooLong: the hook has 5 seconds, and a timeout says nothing. One budget
+// for the whole run, every read of the line in it (a skill doc's line is read as written and with the doc's path out,
+// and nameRecords() reads again): a fresh one per read could add up past the timeout. The budget is the hook's own
+// processor time, in ms since it loaded: on a busy machine the clock runs out on a line that costs little (14 Dec).
+// The clock still ends every read at readStop, where this is Infinity. The processor time is a system call, so it
+// is read at most once for each millisecond of the clock.
+let spentAt = HOOK_STARTED;
+let spentMs = 0;
+function spent() {
+  const now = Date.now();
+  if (now > readStop) return Infinity;
+  if (now !== spentAt) {
+    const { user, system } = process.cpuUsage(CPU_STARTED);
+    spentMs = (user + system) / 1000;
+    spentAt = now;
+  }
+  return spentMs;
+}
 // parse() is reading names for glob-name only (nameRecords()): it keeps an unquoted `${…}` whole, reads `#` and `<<` in
 // arithmetic as bash does, and case patterns. Every other rule reads the line with it off, as before, except that `$$`
 // is read from the left for all (its `'` or `"` opens no `$'…'`, so a command after it is still read).
 let names = false;
 let opaque = false; // the names read met a ksh `${ cmd;}`, whose commands it does not take apart
 let split = false; // the names read met an env `-S` string holding a glob character
+// The names read also follows the line's statements, the parts a `;`, a newline, `&&` or `||` ends outside every
+// compound command, group, case and substitution: `stmt` counts them (each record keeps its own), `nest` is how many
+// compound commands are open (`lost` once it went below none), `async` says a `&` left a job running beside the
+// rest, `again` that a `while`, `until` or `repeat` opens a command anywhere on the line, a nested script's too, and
+// `wrote` holds each output redirection's target with its statement. `fed` holds each statement a pipe runs on
+// into (`… |<newline>sh`), `unnamed` says a command ran a program and left no record (endCommand(), below), and
+// `doubled` that a `((` stands outside quotes anywhere but straight after a `$`.
+const COMPOUND_OPENS = new Set(["if", "while", "until", "for", "select", "{"]);
+const COMPOUND_CLOSES = new Set(["fi", "done", "}"]);
+let flow = { stmt: 0, nest: 0, lost: false, async: false, again: false, wrote: [], fed: [], unnamed: false, doubled: false };
 let ticks = 0;
 // ANSI-C quoting, `$'…'`: the escapes bash decodes.
 const ANSI_C = { n: "\n", t: "\t", r: "\r", a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" };
@@ -140,8 +187,11 @@ const ANSI_C = { n: "\n", t: "\t", r: "\r", a: "\x07", b: "\b", e: "\x1b", E: "\
  * reads it, a subshell `( … ) <<< …` included.
  */
 function parse(src, asText = false, depth = 0) {
-  if (depth > MAX_DEPTH || (readLeft -= src.length + 1) < 0 || Date.now() > deadline) throw new TooDeep();
+  if (depth > MAX_DEPTH || (readLeft -= src.length + 1) < 0) throw new TooDeep();
+  if (spent() > PARSE_BUDGET_MS) throw new TooLong();
   if (!asText && depth > 0) ran = true; // a shell's, eval's or group's script
+  const top = names && depth === 0; // the line itself, read for names: its statements are counted
+  if (top) flow = { stmt: 0, nest: 0, lost: false, async: false, again: false, wrote: [], fed: [], unnamed: false, doubled: false };
   const found = [];
   let i = 0;
   const nested = (text, asData = false) => {
@@ -170,6 +220,7 @@ function parse(src, asText = false, depth = 0) {
   const substitution = (stop) => {
     const before = found.length;
     if ((depth += 1) > MAX_DEPTH) throw new TooDeep();
+    form.sub = true;
     const start = i;
     if (stop === "`") backticks += 1;
     const outer = arith;
@@ -228,7 +279,7 @@ function parse(src, asText = false, depth = 0) {
     return text.includes("\0") ? text.slice(0, text.indexOf("\0")) : text;
   }
 
-  function command(raw, from, spans = []) {
+  function command(raw, from, spans = [], typed = []) {
     const assigns = [];
     const assignAt = new Set(); // where each assignment stands in `raw`
     const wrappers = [];
@@ -240,7 +291,7 @@ function parse(src, asText = false, depth = 0) {
     const bareAt = bareLeads.length;
     const ansiAt = ansiRaw.length; // this command's own words are decoded already: only scripts read inside it follow
     // The words before `end` as xargs-name reads them, left for an outer xargs's check when no record is made.
-    const leadOf = (end) => raw.slice(0, end).map((word, p) => ({ word, at: p, assign: assignAt.has(p), literal: RESERVED.has(word) || own.has(p) })).concat(unread.flatMap((string) => string.words.map((word) => ({ word, at: string.at, assign: true }))));
+    const leadOf = (end) => raw.slice(0, end).map((word, p) => ({ word, at: p, assign: assignAt.has(p), literal: (RESERVED.has(word) && typed[p] === true) || own.has(p) })).concat(unread.flatMap((string) => string.words.map((word) => ({ word, at: string.at, assign: true }))));
     // Only a wrapper's own words count, not an assignment (`f=$1; wc -l "$f"`): a built one may become the program.
     // A flag's value may be missing (`env -u`, `timeout`), so the scan stops at the end of `raw`.
     const builtPrefix = (end) => {
@@ -293,7 +344,7 @@ function parse(src, asText = false, depth = 0) {
               const plain = (word) => {
                 if (builtName(word.replaceAll("{}", ""))) return false;
                 for (const held of tokens) {
-                  if (Date.now() > deadline) throw new TooDeep();
+                  if (spent() > PARSE_BUDGET_MS) throw new TooLong();
                   if (word.includes(held)) return false;
                 }
                 return true;
@@ -317,14 +368,15 @@ function parse(src, asText = false, depth = 0) {
               const plain = literalName(string.value);
               if (/[*?[(]/.test(plain) || /\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(plain)) split = true;
             }
-            if (Date.now() > deadline) throw new TooDeep();
+            if (spent() > PARSE_BUDGET_MS) throw new TooLong();
             const read = envWords(string.value);
             const after = k + string.used;
             unread.push({ at: k, words: raw.slice(k, after) });
             // Each rule that read the string as unread before still does: the line stays bare.
             bareWrapper = true;
             spans = raw.slice(0, k).map((_, p) => spans[p] ?? null).concat(read.map(() => null), raw.slice(after).map((_, p) => spans[after + p] ?? null));
-            raw = raw.slice(0, k).concat(read, raw.slice(after));
+            typed = raw.slice(0, k).map((_, p) => typed[p] === true).concat(read.map(() => false), raw.slice(after).map((_, p) => typed[after + p] === true));
+            raw =raw.slice(0, k).concat(read, raw.slice(after));
             continue; // the string's own flags (`env -S '-i node'`) are env's next flags
           }
           k += takesValue?.test(flag) ? 2 : 1;
@@ -353,14 +405,17 @@ function parse(src, asText = false, depth = 0) {
     // `lead`: the words before the name as written (wrappers, their flags, assignments, env -S strings undecoded),
     // read by xargs-name for a command read inside one (`xargs -I Q sh -c 'env -Q node'`).
     // A reserved word is one xargs may fill in too (`xargs -I fi fi node`; `xargs -I else sh -c '… else node; fi'`):
-    // kept, and read only for a replace string, as `{` and `}` build nothing.
+    // kept, and read only for a replace string, as `{` and `}` build nothing. Only one typed bare is `literal`
+    // (`typed`: beside each word, whether it stands in `src` just as it reads): in quotes or escaped it is a
+    // program's name (`'then' grep`, `\do grep`, `d''o grep`), and so is every word of a finder's action.
     const lead = [];
-    for (let p = 0; p < k; p += 1) if (!own.has(p)) lead.push({ word: raw[p], at: p, assign: assignAt.has(p), literal: RESERVED.has(raw[p]) });
+    for (let p = 0; p < k; p += 1) if (!own.has(p)) lead.push({ word: raw[p], at: p, assign: assignAt.has(p), literal: RESERVED.has(raw[p]) && typed[p] === true });
     for (const string of unread) for (const word of string.words) lead.push({ word, at: string.at, assign: true });
     // `owned`: the own-flag words left out of `lead`, judged here against this call's tokens only; a command read
     // inside an outer xargs's (`xargs -I I sh -c 'xargs xargs -I killall node'`) checks them against its own.
     const owned = [...own].map((p) => raw[p]);
-    const record = { words: words.length ? [basename(words[0]).toLowerCase(), ...words.slice(1)] : [], assigns, wrappers, from, path: words[0] ?? "", spans: spans.slice(k), lead, owned };
+    const record = { words: words.length ? [basename(words[0]).toLowerCase(), ...words.slice(1)] : [], assigns, wrappers, from, path: words[0] ?? "", spans: spans.slice(k), typed: typed.slice(k), lead, owned };
+    if (names) record.stmt = flow.stmt;
     found.push(record);
     const [head, ...args] = record.words;
     // find's (gfind's, bfs's) `-exec`, `-execdir`, `-ok` and `-okdir`, and fd's `-x`/`--exec` and `-X`/`--exec-batch`,
@@ -386,7 +441,7 @@ function parse(src, asText = false, depth = 0) {
       let dash = word.startsWith("-");
       for (const live of liveTokens) {
         for (const token of live) {
-          if (Date.now() > deadline) throw new TooDeep();
+          if (spent() > PARSE_BUDGET_MS) throw new TooLong();
           if (word.includes(token)) held = true;
           if (word.startsWith(token)) dash = true;
           if (held && dash) return true;
@@ -398,7 +453,7 @@ function parse(src, asText = false, depth = 0) {
       if ((depth += 1) > MAX_DEPTH) throw new TooDeep();
       record.actions = [];
       for (let j = 1; j < words.length; j += 1) {
-        if (Date.now() > deadline) throw new TooDeep();
+        if (spent() > PARSE_BUDGET_MS) throw new TooLong();
         // fd's long forms, with an attached `=value`, or a short-flag cluster holding x or X (`-Hx`, `-0xbash`): what
         // follows the x in the cluster is the action's first word. After -t, -d, -e or -E the rest of the cluster is
         // that flag's value (`-tx`: executables). Any other flag before the x reads as one taking no value, so a wrong
@@ -444,7 +499,7 @@ function parse(src, asText = false, depth = 0) {
       // tokens): the parse deadline holds for each token.
       const holds = (word) => {
         for (const token of tokens) {
-          if (Date.now() > deadline) throw new TooDeep();
+          if (spent() > PARSE_BUDGET_MS) throw new TooLong();
           if (word.includes(token)) return true;
         }
         return false;
@@ -621,6 +676,7 @@ function parse(src, asText = false, depth = 0) {
   function list(stop) {
     let words = [];
     let spans = []; // beside `words`: a whole quoted word's place in `src`, or null
+    let typed = []; // beside `words`: the word stands in `src` just as it reads, with no quote, escape or expansion
     let word = null;
     let wordStart = 0; // where the word being read began in `src`
     let parts = 0; // how many pieces it was read in: a whole quoted string is one
@@ -653,6 +709,18 @@ function parse(src, asText = false, depth = 0) {
     let ownStdin = false; // the command being read gives itself other stdin: a group's input is not its
     let stdinFrom = null; // a `<` or `<&` waiting for its target word: only `/dev/null` or `-` gives other stdin
     let readsFile = false; // the command being read has a redirect onto its stdin that sets `readsIn`
+    // The redirections of the command being read, { kind, word, typed, last } on its record: "read" (`< file`, no
+    // descriptor named), "doc" (a heredoc onto stdin), "write" (`> file`, `>> file`), "dup" (`2>&1` alone) or "other";
+    // the target word, whether it stands in the line just as it reads, and whether no word of the command follows.
+    let redirects = [];
+    // Whether an `&&` or `||` stands before the command being read in its own list (`false && cat …`, a newline after
+    // the operator too), and whether the last command ended held any word: a `;`, `&` or newline after one ends the list.
+    let chained = false;
+    let ended = false;
+    const redirect = (kind) => {
+      form.redirects += 1;
+      redirects.push({ kind, word: null, typed: false, after: words.length });
+    };
     let lead = true; // only reserved words so far: a `case` or `esac` here is the keyword
     let subject = 0; // the words after `case` (its subject and `in`) that are never keywords
     const pending = [];
@@ -663,6 +731,11 @@ function parse(src, asText = false, depth = 0) {
     };
     const endWord = () => {
       if (word === null) return;
+      if (target) {
+        const one = redirects.at(-1);
+        Object.assign(one, { word, typed: src.slice(wordStart, i) === word });
+        if (one.kind === "dup" && word !== "1") one.kind = "other"; // `2>& file` writes the file
+      }
       if (target === "heredoc" || target === "heredoc-") {
         const owner = words;
         pending.push({ delim: word, quoted, strip: target === "heredoc-", reader: () => owners.get(owner) ?? null });
@@ -679,11 +752,17 @@ function parse(src, asText = false, depth = 0) {
           patternNext = false;
         }
         else if (lead && !quoted && word === "function") defines = true;
+        if (top && lead && !quoted) {
+          if (COMPOUND_OPENS.has(word)) flow.nest += 1;
+          else if (COMPOUND_CLOSES.has(word) && (flow.nest -= 1) < 0) flow.lost = true;
+        }
+        if (names && lead && !quoted && /^(?:while|until|repeat)$/.test(word)) flow.again = true;
         if (quoted || !LEADING.has(word) || (names && word === "-p" && words.at(-1) !== "time")) lead = false;
         words.push(word);
         // Only a word that runs from its opening quote to the same quote: a `)` that closed a substitution is not in it.
         const whole = quoted && parts === 1 && (src[wordStart] === "'" || src[wordStart] === '"') && i - wordStart >= 2 && src[i - 1] === src[wordStart];
         spans.push(whole ? { src, start: wordStart, end: i } : null);
+        typed.push(src.slice(wordStart, i) === word);
       } else if (target === "file" && stdinFrom) {
         // `bash </dev/null` or `bash <&-` reads no group input; any other file or descriptor may be it (`0<&0`,
         // `/dev/stdin`, a link to it, `3<&0` earlier).
@@ -693,6 +772,7 @@ function parse(src, asText = false, depth = 0) {
       // A descriptor duplicated (`>&2`) writes no file; `> 2` writes one named 2.
       if (target === "file" && output && !(output === "dup" && /^(?:\d+|-)$/.test(word))) {
         writes.push(word);
+        if (names) flow.wrote.push({ word, stmt: flow.stmt });
         if (/^[A-Za-z0-9_.\/-]+$/.test(word) && src.slice(wordStart, i) === word) writeSpans.push({ src, start: wordStart, end: i });
       }
       stdinFrom = null;
@@ -701,6 +781,8 @@ function parse(src, asText = false, depth = 0) {
       target = null;
       output = false;
     };
+    // The line's own list, outside every compound command, group, case and arithmetic: a statement may end here.
+    const outside = () => stop === null && depth === 0 && flow.nest === 0 && parens === 0 && caseAt.length === 0 && arithAt.length === 0 && !arith;
     const owners = new Map(); // a command's words → its record, or a group's records, for the heredocs it reads
     const groups = []; // where each open `(` or `{` group's records start in `found`
     let closed = null; // the group a `)` or `}` just closed, as a range of `found`: `( … ) <<< x` feeds it
@@ -713,7 +795,20 @@ function parse(src, asText = false, depth = 0) {
           grouped = true;
         } else if (!LEADING.has(w)) break;
       }
-      const record = words.length ? command(words, from, spans) : null;
+      for (let k = 0; k < words.length; k += 1) {
+        if (typed[k] === true && SKIPS.has(words[k])) form.skip = true;
+        if (!LEADING.has(words[k])) break;
+      }
+      ended = words.length > 0;
+      const record = words.length ? command(words, from, spans, typed) : null;
+      if (record) record.skippable = chained || form.skip;
+      // The line's own command, in no substitution and no nested script (whose text may be built before it is read).
+      if (record && stop === null && depth === 0) record.direct = true;
+      // Names only: a command that runs a program and leaves no record of one. Redirects alone, or beside assignments
+      // (`< /dev/stdin`, `2>&1`: zsh runs `$READNULLCMD` or `$NULLCMD` on them), unless they follow a closing word
+      // typed bare or a group's `)`, whose compound they belong to (`done 2>/dev/null`, `( … ) 2>&1`); and a
+      // reserved word not typed bare (`'fi'`).
+      if (names && !record?.words.length && (redirected ? !(words.length ? words.every((w, k) => COMPOUND_CLOSES.has(w) && typed[k] === true) : closed) : !record && typed.some((bare) => !bare))) flow.unnamed = true;
       // The first `|`'s place in `found`: every record read after it may be fed by it (a group past a newline, a
       // substitution in the reader, a writer that left no record such as `command -V`).
       if (pipe) pipeAt = Math.min(pipeAt, found.length);
@@ -721,6 +816,8 @@ function parse(src, asText = false, depth = 0) {
       if (record) record.readsFile = readsFile;
       else if (readsFile) looseIn = true;
       readsFile = false;
+      if (record) record.redirects = redirects.map(({ after, ...one }) => ({ ...one, last: after === words.length }));
+      redirects = [];
       if (record && (patternEnd || patternNext)) record.pattern = true;
       if (record && (arith || arithAt.length > 0 || arrayNext || testOpen)) record.loose = true;
       if (record && (arith || arithAt.length > 0)) record.math = true;
@@ -752,13 +849,18 @@ function parse(src, asText = false, depth = 0) {
       if (words.includes("]]")) testOpen = false;
       words = [];
       spans = [];
+      typed = [];
     };
     while (i < src.length) {
-      if ((ticks += 1) % 4096 === 0 && Date.now() > deadline) throw new TooDeep();
+      if ((ticks += 1) % 4096 === 0 && spent() > PARSE_BUDGET_MS) throw new TooLong();
       const c = src[i];
       if (word === null) wordStart = i;
       if (c === ")" && word === "esac" && !quoted && !words.length) endWord(); // `esac)` closes the case first
       if (names && c === "(" && subject === 1 && word !== null) endWord(); // `case x in(a)`: the `in` ends first
+      // Names only: `flow.doubled` marks every `((` outside quotes, but for a `$((`: one where a command starts, one
+      // joined to the word before it (`if((…))`, `do((…))`, `!((…))`), and one arithCloses() cannot follow to its
+      // `))` (a quote inside it, the look-ahead spent). The shell may read any of them as arithmetic.
+      if (names && c === "(" && src[i + 1] === "(" && src[i - 1] !== "$") flow.doubled = true;
       if (stop === "`" && c === "`") {
         i += 1;
         break;
@@ -836,12 +938,14 @@ function parse(src, asText = false, depth = 0) {
         i += 1;
       } else if (c === "#" && word === null && !(names && (arith || arithAt.length))) {
         // In arithmetic a `#` is no comment (`(( # ))`, `16#ff`): bash reads on to the `))`.
+        form.comment = true;
         while (i < src.length && src[i] !== "\n") i += 1;
       } else if (c === " " || c === "\t") {
         endWord();
         i += 1;
       } else if (c === "\n") {
         endCommand(false);
+        if (ended) chained = false;
         testOpen = false;
         i += 1;
         // Backticks end at the first unescaped backtick, even inside a heredoc body opened in them (bash and zsh), and
@@ -849,14 +953,26 @@ function parse(src, asText = false, depth = 0) {
         // a `$(…)` in them too, is not trusted (`echo \`cat <<'EOF'<newline>x\` ; <live call><newline>EOF`).
         if (backticks && pending.length) bareWrapper = true;
         readHeredocs(pending.splice(0));
+        if (top && outside()) {
+          flow.stmt += 1;
+          if (piped) flow.fed.push(flow.stmt); // the pipe before the newline runs on into the next statement
+        }
       } else if (c === "&" && src[i + 1] === ">") {
         endWord();
         i += src[i + 2] === ">" ? 3 : 2;
         target = "file";
         output = true;
         redirected = true;
+        redirect("other");
       } else if (c === ";" || c === "&" || c === "|") {
         endCommand(c === "|" && src[i + 1] !== "|" && !(names && patternNext));
+        if (c !== ";" && src[i + 1] === c) chained = true;
+        else if (c !== "|" && ended) chained = false;
+        if (names && c === "&" && src[i + 1] !== "&") flow.async = true;
+        if (top && (c !== "|" || src[i + 1] === "|") && outside()) {
+          flow.stmt += 1;
+          if (piped) flow.fed.push(flow.stmt);
+        }
         if (c !== "|" || src[i + 1] === "|") testOpen = false;
         if (c !== "|" || src[i + 1] === "|") patternNext = false; // no pattern follows a `;`, `&`, `&&` or `||`
         // A body's `;;`, `;&` or `;;&`: a pattern or `esac` comes next.
@@ -888,7 +1004,8 @@ function parse(src, asText = false, depth = 0) {
         // After a wrapper any word may be the name (`timeout 5 …`, `sudo -u root …`), so there every such word counts.
         if (c === "(" && word !== null && src[i + 1] !== ")" && !/=$/.test(word) && (words.every(beforeName) || words.some(wrapper))) globbed = true;
         // `((…))`, `for ((…))` and `if ((…))` are arithmetic: the records read in them are loose.
-        if (c === "(" && src[i + 1] === "(" && word === null && words.every((w) => w === "for" || LEADING.has(w)) && arithCloses(i)) arithAt.push(parens);
+        const doubled = c === "(" && src[i + 1] === "(" && word === null && words.every((w) => w === "for" || LEADING.has(w));
+        if (doubled && arithCloses(i)) arithAt.push(parens);
         const array = c === "(" && word !== null && !quoted && /=$/.test(word) && ASSIGN.test(word) && words.every((w) => ASSIGN.test(w) || LEADING.has(w));
         const test = c === "(" && words[words.findIndex((w) => !LEADING.has(w))] === "[[" && !words.includes("]]");
         endCommand(false);
@@ -916,20 +1033,25 @@ function parse(src, asText = false, depth = 0) {
         if (src.startsWith("<<<", i)) {
           i += 3;
           target = "herestring";
+          redirect("other");
         } else if (src.startsWith("<<", i)) {
           i += 2;
           target = src[i] === "-" ? "heredoc-" : "heredoc";
           if (src[i] === "-") i += 1;
+          redirect(stdin ? "doc" : "other");
         } else {
           if (stdin || zero) readsIn = readsFile = true;
           i += 1;
           const writing = c === ">" || src[i] === ">"; // `>`, `>>`, `>|`, `<>`
           if (src[i] === ">" || src[i] === "|" || (c === "<" && src[i] === ">")) i += 1;
+          const plainIn = stdin && fd === null && src[i - 1] === "<" && src[i] !== "&";
+          const copy = fd === "2" && c === ">" && src[i] === "&";
           if (stdin && src[i - 1] === "<") stdinFrom = src[i] === "&" ? "dup" : "file";
           if (writing && src[i] === "&") output = "dup"; // `>&2`, `>&-`; `>& file` writes the file
           else output = writing;
           if (src[i] === "&") i += 1;
           target = "file";
+          redirect(plainIn ? "read" : c === "<" || zero ? "other" : copy ? "dup" : fd === null ? "write" : "other");
         }
       } else {
         append(c);
@@ -956,6 +1078,8 @@ const PRUNE_REASON =
   "docker volume/system prune deletes every project's unattached volumes on this machine and cannot be undone. Remove only your own container and its named volume: `docker rm -f <yours>`, `docker volume rm <name>`.";
 const DEEP_REASON =
   "the command nests `eval`, `bash -c` or `$(…)` too deeply for the hard-lines hook to read, so it cannot tell whether a hard line is in it. Split it into plain commands.";
+const TIME_REASON =
+  "the hard-lines hook ran out of time reading this line (the machine may be busy), so it cannot tell whether a hard line is in it. If it was refused, run it again unchanged once the machine is less busy; never split it to get past the hook. If it ran, do not run it again.";
 
 // Fail closed: no parser reads every bash form, so a line that mentions a merge passes
 // only when it is plainly read. Every command in it is a data command (git's plain subcommands with no option but
@@ -1082,7 +1206,8 @@ function mergeUnresolved(command, commands) {
 // - a message to a chat or for the owner to read, by messageValues() below: the value of --text of `rivet-chat.mjs send` and
 //   `say.mjs`, or of --prompt of `rivet-chat.mjs new`, and the quoted heredoc a plain `rivet-chat.mjs send … --text-file -`
 //   reads, with nothing chained after it;
-// and every other command is a data command or one of the fixed programs below, every file the line writes ends .md,
+// - the text of a fixed sender, by senderCall() below;
+// and every other command is a data command, a fixed sender or one of the fixed programs below, every file the line writes ends .md,
 // .txt or .log, and nothing on it copies or moves a file (the text must not land where a listed script is run or
 // imported from). With that text cut out, the rest must mention no merge at all. The lists are fixed by the owner's
 // monitor: nothing joins them without that word.
@@ -1239,6 +1364,8 @@ function sentToThisRepo(ref, repo) {
 // at all, and one that starts with `/` is a command of the chat's own: such text is never cut, and nor is text with
 // a control key in it (Ctrl-A moves to the line's start, Escape and the rest edit the input), only tabs and newlines.
 const messageText = (text) => !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Zl}\p{Zp}]/u.test(text) && !/^[^\S\n]*[!/]/m.test(text);
+// A note's opener, read on its own line alone (quotedTextOnly(), dataCuts()): the last line before the heredoc's body.
+const NOTE_OPENER = /(?:^|;|&&)[ \t]*cat[ \t]*(?:>>?[ \t]*([\w.\/~${}-]+)[ \t]*<<[ \t]*(?:'[\w.-]+'|"[\w.-]+")|<<[ \t]*(?:'[\w.-]+'|"[\w.-]+")[ \t]*>>?[ \t]*([\w.\/~${}-]+))[ \t]*\n$/;
 
 /** The text of a message call: each whole quoted word with nothing to expand after its typed-out text option. */
 function messageValues(record) {
@@ -1285,10 +1412,204 @@ function textValues(record) {
   return out;
 }
 
+// The fixed senders: programs that hand their text to a board or a person and run none of it. `pnpm -s work-status
+// update|set|start`, and rivet's `status set`, `ask open|set|status|close` and `chat send`, called by RIVET_BIN
+// under the home folder, as `node` on RIVET_SCRIPT there, or by a one- or two-letter name the line's first command
+// sets to the first (`H=<RIVET_BIN>; $H …`) and nothing sets again but to `node` on the second, under `$HOME`.
+// Never `rivet fix`, which opens a chat. Their text is the whole quoted value of the options below; `chat send`
+// types its text into a chat, so it has none here. rivet has no `chat send` today (its `chat` takes set, drop, list
+// and wait; any other word ends on the usage line), so the call delivers nothing: a rivet that gains one, or any
+// verb that delivers to a chat (`relay` is none of these), is gated as rivet-chat's send is (sentToThisRepo()).
+const RIVET_BIN = "rivet-rivet/bin/rivet";
+const RIVET_SCRIPT = "rivet-rivet/scripts/rivet.mjs";
+const RIVET_VERBS = new Set(["status set", "ask open", "ask set", "ask status", "ask close", "chat send"]);
+const SENDER_TEXT = new Set(["--next", "--current", "--note", "--why", "--cause", "--prevent", "--comment"]);
+const underHome = (word, tail) => {
+  const home = homedir().replace(/\/+$/, "");
+  return word === `~/${tail}` || (home !== "" && word === `${home}/${tail}`);
+};
+/** The name the line sets to rivet as the comment above says (`H`), or "". */
+function rivetName(command, commands) {
+  const [first] = commands;
+  const [, name, bin] = /^([A-Za-z]{1,2})=(.*)$/s.exec(first && !first.words.length && first.assigns.length === 1 ? first.assigns[0] : "") ?? [];
+  if (!name || !underHome(bin, RIVET_BIN) || !command.trimStart().startsWith(`${first.assigns[0]};`)) return "";
+  const home = homedir().replace(/\/+$/, "");
+  // Written in double quotes, where `$HOME` expands: the assignment as read has lost its quotes.
+  const again = (assign) => ["$HOME", ...(home ? [home] : [])].some((at) => assign === `${name}=node ${at}/${RIVET_SCRIPT}` && command.includes(`${name}="node ${at}/${RIVET_SCRIPT}"`));
+  const sets = (assign) => assign.startsWith(`${name}=`) || assign.startsWith(`${name}+=`);
+  return commands.every((record, k) => k === 0 || !record.assigns.some(sets) || (!record.words.length && record.assigns.every(again))) ? name : "";
+}
+const setsRivet = (record, name) => name !== "" && !record.words.length && record.assigns.every((assign) => assign.startsWith(`${name}=`));
+// One whole quoted word a program takes as text. In single quotes nothing expands; in double quotes a parameter
+// (`$N`, `${N}`, `$?`) is data to the program, and a substitution or a subscript's arithmetic would run.
+const paramOnly = ({ src, start, end }, word) => {
+  const raw = src.slice(start, end);
+  if (/^'[^']*'$/.test(raw)) return true;
+  return /^"[^]*"$/.test(raw) && !/[`\u0000\u0001]/.test(raw + word) && !/\$[({[]|\$\w+\[|[<>]\(/.test(raw.replace(/\$\{[A-Za-z_]\w*\}/g, ""));
+};
+// This checkout and the one this worktree was made from: the folders whose package.json and scripts are the repo's
+// own. A line's `cd` and the folder its shell starts in (the hook input's `cwd`; null when it gives none) are judged
+// against them with links followed.
+const HOOK_CHECKOUT = fileURLToPath(new URL("../..", import.meta.url)).replace(/\/+$/, "");
+const ownRoots = () => {
+  const git = join(HOOK_CHECKOUT, ".git");
+  const made = statSync(git).isFile() ? /^gitdir: (\/.+)\/\.git\/worktrees\/[^/\n]+\n?$/.exec(readFileSync(git, "utf8"))?.[1] : undefined;
+  return [HOOK_CHECKOUT, ...(made && existsSync(made) ? [made] : [])];
+};
+let shellDir = null;
+/** Whether an absolute folder is one of ownRoots(); or, unless `exact`, a folder inside one with no package.json
+ * between it and that root, its own included (pnpm runs the nearest one going up). */
+const inOwnRoot = (dir, exact = false) => {
+  if (typeof dir !== "string" || !dir.startsWith("/")) return false;
+  try {
+    const roots = ownRoots().map((root) => realpathSync(root));
+    let at = realpathSync(dir);
+    while (!exact && at !== "/" && !roots.includes(at) && !existsSync(join(at, "package.json"))) at = posix.dirname(at);
+    return roots.includes(at);
+  } catch {
+    return false;
+  }
+};
+/** Whether `pnpm` on this line runs this checkout's package.json: the shell starts in one of ownRoots() or a folder
+ * inside one, and the line changes folder at most once, by a first `cd <absolute path>` to such a folder. In any other
+ * folder, and in one inside with a package.json of its own, `pnpm work-status` is that folder's script. */
+function pnpmHere(command, commands) {
+  if (!inOwnRoot(shellDir)) return false;
+  const moves = commands.filter(({ words }) => words.some((word) => /^(?:cd|chdir|pushd|popd)$/.test(word)));
+  if (!moves.length) return true;
+  const { words, spans, assigns, wrappers } = commands[0];
+  if (moves.length !== 1 || moves[0] !== commands[0] || words.length !== 2 || words[0] !== "cd" || spans?.some(Boolean) || assigns.length || wrappers.length) return false;
+  return /^\/[\w.\/@+-]+$/.test(words[1]) && !words[1].split("/").includes("..") && command.trimStart().startsWith(`cd ${words[1]}`) && inOwnRoot(words[1]);
+}
+/** A fixed sender's call: its text values ([{ k, src, start, end }]) and whether it types into a chat, or null. Every
+ * other word of it is written out: plain letters, a short variable in a path (`--file $S/brief.md`), or quoted with
+ * nothing to expand. `here` is pnpmHere()'s word for the line: without it pnpm is no fixed sender. */
+function senderCall(record, name, here) {
+  const { words, assigns, wrappers, path, spans } = record;
+  if (assigns.length || wrappers.length || !spans || !words.length) return null;
+  let at;
+  if (path === "pnpm" && !here) return null;
+  if (path === "pnpm") at = words[1] === "-s" ? 2 : 1;
+  else if (underHome(path, RIVET_BIN) || (name !== "" && (path === `$${name}` || path === `\${${name}}`))) at = 1;
+  else if (path === "node" && underHome(words[1] ?? "", RIVET_SCRIPT)) at = 2;
+  else return null;
+  if (spans.slice(0, at + 2).some(Boolean)) return null;
+  const verb = `${words[at]} ${words[at + 1]}`;
+  if (path === "pnpm" ? !/^work-status (?:update|set|start)$/.test(verb) : !RIVET_VERBS.has(verb)) return null;
+  const chat = verb === "chat send";
+  const values = [];
+  for (let k = at + 2; k < words.length; k += 1) {
+    if (!chat && spans[k] && !spans[k - 1] && SENDER_TEXT.has(words[k - 1])) {
+      if (!paramOnly(spans[k], words[k])) return null;
+      values.push({ k, ...spans[k] });
+    } else if (spans[k] ? /[$`\u0000\u0001]/.test(words[k]) : !/^[A-Za-z0-9_.\/:@#=,+%~-]*$/.test(words[k].replace(SHORT_VAR, ""))) return null;
+  }
+  return { values, chat };
+}
+/** Whether a command may type a note into a chat: a sender's `chat send`, or `node` on rivet-chat, whose
+ * `send --text-file <note>` and `new --prompt-file <note>` do. quotedTextOnly() and dataCuts() both read it; `sender`
+ * is the command's senderCall(). With `listed`, any of fixedProgram()'s scripts counts: the merge-door cannot ask
+ * that, as its lines append to a status note beside `node scripts/work-status.mjs update`, which types nothing. */
+const typesNote = (record, sender, listed) => (sender ? sender.chat : record.words[0] === "node" && fixedProgram(record) && (listed || (record.words[1] ?? "").replace(/^\.\//, "") === "scripts/rivet-chat.mjs"));
+// A quoted value beside a command that types: messageText(), and no line of it starts with a parameter, which may hold
+// a `!` or a path's `/`.
+const typedText = (text) => messageText(text) && !/^[^\S\n]*\$/m.test(text);
+/** Whether a word's value is fixed as written, so the hook reads what the program is given: one whole single-quoted
+ * word; one whole double-quoted word with no `$` or backtick; or bare letters with nothing to expand, split or match
+ * (no `$`, backtick, glob, brace, tilde, leading `=`, or quote within the word: `~-` is the folder left behind and
+ * `=ls` the path of `ls`). With `path`, a bare word may start `~/` and hold a short variable, as a sender's path does
+ * (`--file $S/brief.md`): the shell expands those, so such a word stands in the line just as it reads (`typed`), with
+ * no quote and no backslash (`\~/s/brief.md` and `'$S/n.md'` name another file than the note's). */
+const writtenOut = ({ words, spans, typed }, k, path) => {
+  const bare = /^(?!=)[A-Za-z0-9_.\/:@=,+%-]*$/;
+  if (path) return typed?.[k] === true && bare.test(words[k].replace(/^~(?=\/)/, "").replace(SHORT_VAR, ""));
+  const span = spans?.[k];
+  if (!span) return bare.test(words[k]);
+  const raw = span.src.slice(span.start, span.end);
+  return raw.startsWith("'") || !/[$`\u0000\u0001]/.test(raw + words[k]);
+};
+/** Whether every word a command that types may type is typedText(), cut or not (`--text '!bash note'` beside a note
+ * that is): each word after its script or program, but a file option's path, which is read and never typed
+ * (typesOnlyNotes() holds each to a note), and the chat a rivet-chat `send` names. Every one of them, those
+ * two as well, is writtenOut(): `--text "a$OLDPWD"` or `--text ?cd*.md` is whatever the shell makes of it. */
+const typesText = (record) => {
+  const { words } = record;
+  const from = words[0] === "node" ? 2 : 1;
+  const named = (words[1] ?? "").replace(/^\.\//, "") === "scripts/rivet-chat.mjs" && words[2] === "send" ? 3 : -1;
+  return words.every((word, k) => {
+    if (k < from) return true;
+    const path = /^--[a-z-]*file$/.test(words[k - 1]);
+    if (!writtenOut(record, k, path)) return false;
+    return k === named || (path && /^(?!-.)[\w.\/~$@+{}-]+$/.test(word)) || typedText(word);
+  });
+};
+/** Whether the files a line writes (`/dev/null` aside) are its whole notes, name for name: a second write to a note's
+ * name is another program's text in it. */
+const writesNotes = (noted) => {
+  const wrote = writes.filter((to) => to !== "/dev/null").sort();
+  const notes = [...noted].sort();
+  return wrote.length === notes.length && wrote.every((to, k) => to === notes[k]);
+};
+/** Whether the commands that type on this line (`typers`: rivet-chat, a sender's `chat send`) type only what the hook
+ * has read. Each file option of a call (`--text-file`, `--prompt-file`, `--ask-file`, a sender's `--file`) names, by
+ * the same words typed bare, a note the line wrote whole (`noted`), and every bare `cat`
+ * stands before the first call; unless the path is written out from `/`, nothing stands between the first `cat` and
+ * the last call but such notes, such calls, git and gh, so no variable, home or folder changes under the name.
+ * A file option's value never starts with a dash (`--text-file --stdin` reads a file named `--stdin`), but
+ * `--text-file -` on a call whose own heredoc is its message (`own`); `--stdin`, typed bare, is held to the call's own
+ * `< <note>`. Any other file, `-` or a `--…-file=` word is text the hook never saw: a commit's COMMIT_EDITMSG, a log,
+ * another program's output.
+ * A line with such a note or heredoc is read in one plain form only, where each command's redirections are its
+ * record's own and nothing stands where a search of the text would find it for another's (a call copied into a
+ * comment or after `:`, a note written in a subshell's folder): no comment, no group, no `$(…)` or backticks, no
+ * backslash and newline outside a quoted heredoc body (bash joins `false &\<newline>&` into the `&&` that skips a `cat`); no
+ * redirection but a note's own `>` (or one to `/dev/null`, typed bare) and heredoc on its bare `cat`, the heredoc of an `own` call, at most one
+ * `< <note>` after a call's words, its name typed bare, and a descriptor's copy (`2>&1`); and each word of a call that starts
+ * with a dash typed bare, unless it is the value after a bare `--` option that names no file (`--text "- done"`).
+ * A note counts as written only where nothing can skip its `cat`: no `&&` or `||` before it in its own list, and
+ * no compound's keyword or `!` at or before it (`false && cat > <note> <<'EOF'` leaves the call an older file of
+ * that name). */
+function typesOnlyNotes(commands, typers, noted, own) {
+  const typing = new Set(typers);
+  const chat = (record) => typing.has(record);
+  const bare = ({ words, path }) => words.length === 1 && path === "cat";
+  const ahead = commands.findLastIndex(bare) < commands.findIndex(chat);
+  const still = ({ words, assigns }) => !assigns.length && /^(?:git|gh)$/.test(words[0] ?? "");
+  const beside = commands.slice(commands.findIndex(bare) + 1, commands.findLastIndex(chat)).every((one) => bare(one) || chat(one) || still(one));
+  const wrote = (file) => noted.includes(file) && ahead && (/^\/[\w.\/-]+$/.test(file) || beside);
+  const fileOption = (word) => /^--[a-z-]*file$/.test(word ?? "");
+  const marks = (record) => (record.redirects ?? []).filter(({ kind }) => kind !== "dup");
+  const kinds = (record) => marks(record).map(({ kind }) => kind).sort().join(" ");
+  const fromNote = (record) => kinds(record) === "read" && marks(record)[0].typed && marks(record)[0].last && wrote(marks(record)[0].word);
+  const plain = () => !form.comment && !form.sub && !form.joined && !grouped && commands.reduce((n, record) => n + (record.redirects?.length ?? 0), 0) === form.redirects && commands.every((record) => {
+    if (bare(record)) return kinds(record) === "doc write" && marks(record).every(({ kind, word, typed }) => kind === "doc" || noted.includes(word) || (typed && word === "/dev/null"));
+    if (!chat(record)) return !marks(record).length;
+    if (own.has(record)) return kinds(record) === "doc";
+    return !marks(record).length || fromNote(record);
+  }) && typers.every(({ words, typed }) => words.every((word, k) => !word.startsWith("-") || typed?.[k] === true || (typed?.[k - 1] === true && words[k - 1].startsWith("--") && !fileOption(words[k - 1]))));
+  if ((noted.length || own.size) && !plain()) return false;
+  if (noted.length && commands.some((record) => bare(record) && record.skippable)) return false;
+  return commands.every((record) => !chat(record) || record.words.every((word, k) => {
+    if (/^--[a-z-]*file=/.test(word)) return false;
+    if (fileOption(record.words[k - 1])) {
+      if (word === "-") return record.words[k - 1] === "--text-file" && own.has(record);
+      return record.typed?.[k] === true && !word.startsWith("-") && wrote(word);
+    }
+    return word !== "--stdin" || (record.typed?.[k] === true && fromNote(record));
+  }));
+}
+
 /** Whether the line passes with its quoted text cut out, as the comment above says. */
 function quotedTextOnly(command, commands) {
-  if (ran || bareWrapper || defines || lookup || builtVerb(commands)) return false;
-  if (!commands.every((record) => (isData(record) && quiet(record)) || fixedProgram(record))) return false;
+  const rivet = rivetName(command, commands);
+  const here = pnpmHere(command, commands);
+  const senders = new Map(commands.map((record) => [record, senderCall(record, rivet, here)]).filter(([, call]) => call));
+  if (ran || bareWrapper || defines || lookup || builtVerb(commands.filter((record) => !senders.has(record)))) return false;
+  if (!commands.every((record) => senders.has(record) || setsRivet(record, rivet) || (isData(record) && quiet(record)) || fixedProgram(record))) return false;
+  // A `chat send` or a rivet-chat call types its note into a chat: a note written beside one is cut only when it could
+  // be typed there as text.
+  const typers = commands.filter((record) => typesNote(record, senders.get(record)));
+  const typed = typers.length > 0;
   if (commands.some(({ words }) => MOVERS.has(words[0]) || (words[0] === "git" && gitWords(words.slice(1))[0] === "mv"))) return false;
   if (!writes.every((to) => to === "/dev/null" || TEXT_FILE.test(to))) return false;
   // A `send` is judged by rivet-chat's registry as it is now: another rivet-chat call before it on the line (`new`,
@@ -1298,11 +1619,13 @@ function quotedTextOnly(command, commands) {
   const skipped = new Map(); // a record → the places of its words that are text
   for (const record of commands) {
     const said = chatCalls < 2 || messageCall(record)?.verb !== "send" ? messageValues(record) : [];
-    const values = [...textValues(record), ...said].filter((value) => value.src === command);
+    const values = [...textValues(record), ...said, ...(senders.get(record)?.values ?? [])].filter((value) => value.src === command && (!typed || typedText(record.words[value.k])));
     if (values.length) skipped.set(record, new Set(values.map(({ k }) => k)));
     cuts.push(...values);
   }
   const bodies = new Set(); // the places in `inputs` of the heredoc bodies that are text
+  const noted = []; // beside a command that types: the files a bare `cat` writes whole from a body (NOTE_OPENER, `>` alone)
+  const own = new Set(); // and each call whose own heredoc is its message
   for (const doc of literal) {
     const owner = fed[doc.input];
     if (doc.src !== command || !owner || "start" in owner) continue;
@@ -1312,15 +1635,32 @@ function quotedTextOnly(command, commands) {
     if (chatCalls < 2 && messageFromStdin(owner) && messageText(inputs[doc.input] ?? "!") && at >= 0 && commands.slice(at + 1).every((record) => record.piped)) {
       bodies.add(doc.input);
       cuts.push(doc);
+      own.add(commands[at]);
       continue;
     }
     if (!isData(owner) || callsApi(owner) || !bareName(owner)) continue;
     if (owner.words[0] === "gh" && !/^(?:pr|issue)$/.test(ghWords(owner.words.slice(1))[0] ?? "")) continue;
+    if (typed) {
+      const opened = NOTE_OPENER.exec(command.slice(command.lastIndexOf("\n", doc.start - 2) + 1, doc.start));
+      const whole = opened && !opened[0].includes(">>") && !/^\/dev(?:\/|$)/.test(opened[1] ?? opened[2]) && owner.words.length === 1 && owner.path === "cat" && !owner.assigns.length && !owner.wrappers.length;
+      // A `chat send` cuts no other body; beside rivet-chat one fed to gh or git stays text, as it was.
+      if ((!whole && senders.size) || !messageText(inputs[doc.input] ?? "!")) continue;
+      if (whole) noted.push(opened[1] ?? opened[2]);
+    }
     bodies.add(doc.input);
     cuts.push(doc);
   }
   if (!cuts.length) return false;
   const rest = without(command, cuts, "");
+  // A line that types sends only what the hook has read, whatever was cut (a note, a sender's text, a commit's
+  // message): every word it types is text, cut or not (typesText()), every file it writes is such a note
+  // (writesNotes()), no typer is given another file (typesOnlyNotes()), and no pipe feeds the sender (an echo, an
+  // append, another program's output or a sender's own may start or end a `!` line the hook never sees). Beside a
+  // `chat send` that is no pipe at all; beside rivet-chat alone none up to its last call, so the pipe from that one may
+  // follow (`2>&1 | tail -1`).
+  const fedTo = commands.lastIndexOf(typers.at(-1));
+  const pipes = typers.some((record) => senders.has(record)) ? /(?<!\|)\|(?!\|)/.test(rest) : commands.some((record, k) => k <= fedTo && record.piped);
+  if (typed && (!typers.every(typesText) || !writesNotes(noted) || pipes || !typesOnlyNotes(commands, typers, noted, own))) return false;
   // Arithmetic (`$[…]`, `((…))`, a `${a[…]}` subscript) expands a single-quoted `$(…)` the read takes for data
   // (pidCalls() has the same refusal): only a plain `${NAME}` passes.
   const scan = rest.replace(/\\\n/g, "").replace(/\$\{[A-Za-z_]\w*\}/g, "");
@@ -1365,11 +1705,11 @@ function readable(command) {
   // whole hook's, not one per caller.
   if (lastRead?.command === command) {
     // Another line read since (scriptsChrome() on one word) left its own; this line's come back with its commands.
-    ({ inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, readsIn, looseIn, pipeAt, defines, literal } = lastRead);
+    ({ inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, form, readsIn, looseIn, pipeAt, defines, literal, timedOut } = lastRead);
     return lastRead.commands;
   }
   const commands = read(command);
-  lastRead = { command, commands, inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, readsIn, looseIn, pipeAt, defines, literal };
+  lastRead = { command, commands, inputs, fed, ran, bare: bareWrapper, lookup, writes, writeSpans, grouped, form, readsIn, looseIn, pipeAt, defines, literal, timedOut };
   return commands;
 }
 let lastRead = null;
@@ -1377,6 +1717,7 @@ function read(command) {
   try {
     // A first read collects the line's assignments, so `-P $P` is judged by what P was set to (ownPid()). In it every
     // pgrep counts as a pattern, so a variable set from any pgrep holds one. `P+=…` appends: P is no longer a pid.
+    timedOut = false;
     readLeft = MAX_READ;
     arithLeft = ARITH_LOOK;
     assigned = null;
@@ -1403,6 +1744,7 @@ function read(command) {
     liveTokens = [];
     lookup = false;
     grouped = false;
+    form = { comment: false, sub: false, redirects: 0, skip: false, joined: false };
     readsIn = false;
     looseIn = false;
     pipeAt = Infinity;
@@ -1410,10 +1752,13 @@ function read(command) {
     literal = [];
     writes = [];
     writeSpans = [];
-    return parse(command);
+    const commands = parse(command);
+    form.joined = without(command, literal.filter((doc) => doc.src === command), " ").includes("\\\n");
+    return commands;
   } catch (err) {
-    if (err instanceof TooDeep) return null;
-    throw err;
+    if (!(err instanceof TooDeep)) throw err;
+    timedOut = err instanceof TooLong;
+    return null;
   }
 }
 
@@ -1444,13 +1789,16 @@ function homeRoot(word) {
 // which only refuses more.
 const LIST = /\{[^{}]*,[^{}]*\}/g;
 // The home-walk read runs after the parse's own budget, and a hook past its timeout says nothing, so every hard line
-// on the command would go (a 20 KB `du ~/a/a/…` took 30 s). It gets a short clock and a size cap; past either, a
-// find or du whose words name the home folder counts as a walk, which only refuses more.
+// on the command would go (a 20 KB `du ~/a/a/…` took 30 s). It gets a short budget of spent() and a size cap; past
+// either, a find or du whose words name the home folder counts as a walk, which only refuses more.
 const WALK_BUDGET_MS = 250;
 const WALK_MAX_WORDS = 256;
 const WALK_MAX_CHARS = 8192;
 class WalkTooLong extends Error {}
-let walkStop = Infinity;
+// Past the reads' stop on the clock (spent() is Infinity) the walk was not read at all: the line is unreadable, as it
+// is for any read the clock ends, and a `~` in its words is no walk.
+class WalkLate extends WalkTooLong {}
+let walkStop = null;
 // Wider than homeRoot() on purpose: any users-folder path counts, in any case.
 function namesHome(word) {
   const home = homedir().replace(/\/+$/, "").toLowerCase();
@@ -1464,7 +1812,10 @@ function namesHome(word) {
 // protected folder, or the home folder's own Library paths), so three stars stay cheap.
 const MAX_STARS = 3;
 function walkTick() {
-  if (Date.now() > walkStop) throw new WalkTooLong();
+  if (walkStop === null) return;
+  const used = spent();
+  if (used === Infinity) throw new WalkLate();
+  if (!(used < walkStop)) throw new WalkTooLong();
 }
 function braces(word, cap = 64, budget = { left: 512 }) {
   walkTick();
@@ -1681,10 +2032,31 @@ const LOOP_READS = new Set([
   "dirname", "realpath", "readlink", "jq", "nl", "fold", "rev", "od", "hexdump", "strings", "date", "shasum",
   "sha256sum", "md5", "md5sum",
 ]);
+// uniq and ffprobe run nothing and read no code either; each may write one file of its own output (`uniq in out`,
+// `ffprobe -o`).
 const LOOP_PLAIN = new Set([
   ...LOOP_READS, "mkdir", "rmdir", "rm", "cp", "mv", "ln", "touch", "chmod", "chown", "chgrp", "truncate", "gzip", "zcat",
-  "bzip2", "xz", "curl", "tee",
+  "bzip2", "xz", "curl", "tee", "uniq", "ffprobe",
 ]);
+// Shell words that set up something a later command runs or reads (a name's meaning, an option, a trap, the shell's
+// own input or output), read a variable by its name, run their words in this shell, or start a program that outlives
+// its own command. A statement naming one is never read apart from the rest of the line.
+const LOOP_STATEFUL = new RegExp(
+  "^(?:" +
+    [
+      "eval|source|\\.|alias|unalias|trap|exec|command|builtin|autoload|functions|function|zmodload|emulate|setopt",
+      "unsetopt|set|export|typeset|declare|local|readonly|integer|float|hash|rehash|enable|disable|zle|bindkey|zstyle",
+      "zcompile|zformat|strftime|zparseopts|zargs|sched|coproc|zpty|sysopen|ztcp|zsocket|fc|vared|getopts|read|let|unset|noglob",
+      "sudo|doas|tmux|screen|at|batch|crontab|launchctl|nohup|setsid|disown|bg|fg|open|xdg-open|osascript|automator",
+      "shortcuts|systemd-run|daemon|daemonize|start-stop-daemon|pm2|forever|docker|podman|nerdctl|kubectl|pueue|nq|tsp",
+      "sem|parallel|emacsclient|entr|watchexec|nodemon|ssh|mosh|mkfifo",
+    ].join("|") +
+    ")$",
+);
+// Shell words that may set a name they are given (`read x`, `getln x`, `pcre_match -v x`, `stat -A x` once zsh/stat
+// is loaded), run their words (`eval`), or define what a later word means.
+const HOME_SETTERS =
+  /^(?:read|vared|getopts|getln|mapfile|readarray|typeset|declare|local|private|export|readonly|integer|float|unset|let|set|zparseopts|zstyle|zformat|strftime|sysread|sysopen|zstat|stat|zselect|zpty|zsystem|zgetattr|zlistattr|zcurses|ztie|pcre_match|eval|source|\.|builtin|command|zmodload|autoload|alias|function|functions|trap|emulate|zle|sched|zargs)$/;
 // zsh builtins that may read a word as arithmetic (a test's `-eq` or `-t`, `printf '%d'` or `%*s`, `return n`) or
 // as a name with a subscript (`-v`), and arithmetic runs `$(…)` in a subscript, also one held in a variable's value
 // (`x='a[$(…)]'; (( x ))`). test and printf pass only in forms that read no arithmetic; the rest with numbers alone.
@@ -1692,13 +2064,17 @@ const LOOP_MATH = new Set(["print", "printf", "test", "[", "[[", "return", "exit
 // test's operators that read no arithmetic: file and string tests.
 const TEST_OPS = /^(?:-[abcdefghknoprsuwxzLOGNS]|-nt|-ot|-ef)$/;
 // sort's flags that name no output file and no program (a long one written out in full: sort takes any prefix).
-const SORT_SAFE = /^(?:-[bcdfghiMnrRsuVz]+|-[kt].*|--(?:numeric-sort|reverse|unique|ignore-case|ignore-leading-blanks|human-numeric-sort|version-sort|general-numeric-sort|month-sort|stable|check|dictionary-order|zero-terminated|key=.+|field-separator=.+))$/;
+// A hyphen is a separator like any other, joined (`-t-`) or as the word after a bare `-t` (sortDash()).
+const sortDash = (w, k, rest) => w === "-" && rest[k - 1] === "-t";
+const SORT_SAFE = /^(?:-[bcdfghiMnrRsuVz]+|-k[\w.,]*|-t(?:[^-]*|-)|--(?:numeric-sort|reverse|unique|ignore-case|ignore-leading-blanks|human-numeric-sort|version-sort|general-numeric-sort|month-sort|stable|check|dictionary-order|zero-terminated|key=.+|field-separator=.+))$/;
 // Programs that put a runnable file in place: a later plain name may run it from a directory on the PATH.
 // GNU's g-named ones (`gcp`, `gln`), archive tools that keep a file's modes, and link count too.
 const COPIERS =
-  /^(?:g?(?:cp|mv|ln|link|install|tee|dd|split|csplit|tar)|rsync|ditto|chmod|gchmod|pax|cpio|scp|unzip|patch|wget|curl|bsdtar|zip|7zz?|7za|xar|jar|aa|hdiutil|gunzip|bunzip2|unxz|arch|script|sandbox-exec)$/;
+  /^(?:g?(?:cp|mv|ln|link|install|tee|dd|split|csplit|tar)|rsync|ditto|chmod|gchmod|pax|cpio|scp|unzip|patch|wget|curl|bsdtar|zip|7zz?|7za|xar|jar|aa|hdiutil|gunzip|bunzip2|unxz|unzstd|unlzma|unlz4|uncompress|arch|script|sandbox-exec)$/;
 // git's commands that write nothing a later command may run.
 const GIT_READS = /^(?:status|log|show|diff|rev-parse|ls-files|ls-tree|describe|blame|shortlog|cat-file|branch|fetch)$/;
+// Those of them that read every word after their `--` as a path (fetch reads a remote there, branch a name).
+const GIT_PATHS = /^(?:status|log|show|diff|ls-files|ls-tree|blame|shortlog)$/;
 // Programs that may run a word, a pipe or a file they are given as a program or as code: runners and wrappers,
 // shells, interpreters and build tools, editors and pagers, zsh builtins that set names or functions, database and
 // calculator shells. A loop variable given to one of these is not taken for data; one given to any other program
@@ -1719,7 +2095,7 @@ const LOOP_RUNNERS = new RegExp(
       "vim?|nvim|view|ex|ed|emacs|emacsclient|nano|pico|less|more|most|man|sqlite3|psql|mysql|redis-cli|mongosh|dc|bc",
       "m4|tclsh|wish|rscript|r|julia|php|lua|csh|tcsh|fish|mksh|yash|busybox|toybox|alias|unalias|functions",
       "autoload|zmodload|emulate|export|typeset|declare|local|readonly|integer|float|set|setopt|unsetopt|zle|bindkey",
-      "hash|enable|disable|fc|zargs|zstyle|zcompile|zparseopts|vared|getopts|read|let|printf|print|sed|g?sed|[gmn]?awk",
+      "hash|enable|disable|fc|zargs|zstyle|zcompile|zparseopts|zformat|strftime|vared|getopts|read|let|printf|print|sed|g?sed|[gmn]?awk",
       "find|gfind|fd|rg|sort|npx|pnpx|bunx|npm|pnpm|yarn|corepack|node|swift",
       "genv|gnohup|gnice|gstdbuf|gchroot|gtime|gflock|apply|lockf|taskpolicy|leaks|malloc_history|xctrace|instruments",
       "cross-env|env-cmd|dotenv|c8|nyc|chronic|ifne|pkexec|chpst|setpriv|prlimit|cgexec|dotnet|mono|wine|zip|gzexe",
@@ -1760,26 +2136,42 @@ const LOOP_SCRIPTS = /^(?:source|\.|node|swift|osascript|expect|(?:python|perl|r
 const ZSH_SPECIAL = /^(?:path|fpath|cdpath|manpath|module_path|mailpath|psvar|prompt|rprompt|ps\d|options|commands|functions|aliases|galiases|saliases|builtins|reswords|nameddirs|userdirs|parameters|widgets|watch|histchars|signals|\w+_functions|dis_\w+)$/;
 
 /**
- * The line read again for glob-name alone, with `names` on: { records, opaque, split, bare }, or null past the read's
- * limits. The shared read's state (readable()) comes back as it was, so no other rule sees this one.
+ * The line read again for glob-name alone, with `names` on: { records, opaque, split, bare, flow, defines }, or null
+ * past the read's limits. The shared read's state (readable()) comes back as it was, so no other rule sees this one.
  */
 function nameRecords(command) {
-  const saved = { assigned, resolved };
+  const saved = { assigned, resolved, readLeft, arithLeft };
+  // The shared read comes back as it was kept, with no third read for the clock to stop: read() makes its lists anew
+  // after a first pass, so that pass is handed lists of its own here and nothing the shared read left is written to.
+  const kept = lastRead?.command === command ? lastRead : null;
+  if (kept) {
+    inputs = [];
+    fed = [];
+    literal = [];
+    writes = [];
+    writeSpans = [];
+    form = { comment: false, sub: false, redirects: 0, skip: false, joined: false };
+    resolved = new Map();
+  }
   names = true;
   opaque = false;
   split = false;
   try {
     const records = read(command);
-    return records && { records, opaque, split, bare: bareWrapper };
+    return records && { records, opaque, split, bare: bareWrapper, flow, defines, pipeAt };
   } finally {
+    namesTimedOut = timedOut;
     names = false;
     opaque = false;
     split = false;
-    ({ assigned, resolved } = saved);
-    lastRead = null;
-    readable(command);
+    ({ assigned, resolved, readLeft, arithLeft } = saved);
+    lastRead = kept;
+    // With no shared read kept the line is read again, and only the clock stops that: the shared state is then half
+    // a line's, and no rule after this one may judge by it.
+    if (!readable(command)) throw new TooLong();
   }
 }
+let namesTimedOut = false; // nameRecords()' own read ended on TooLong
 
 /**
  * A command name's characters the shell globs. A `${…}`'s removal pattern (`#`, `##`, `%`, `%%`), `?` message or
@@ -1820,7 +2212,10 @@ function breaches(command) {
   const found = new Map();
   const add = (rule, reason) => found.set(rule, reason);
   const commands = readable(command);
-  if (!commands) return [{ rule: "unreadable", reason: DEEP_REASON }];
+  if (!commands) return [{ rule: "unreadable", reason: timedOut ? TIME_REASON : DEEP_REASON }];
+  // Past the one wall ceiling nothing more is read: what is decided stays, and the line is unreadable for the rest.
+  const late = () => Date.now() > WALL_STOP;
+  let stopped = false;
   for (const { words, wrappers, from } of commands) {
     const [head, ...args] = words;
     if (head === "killall") add("pattern-kill", KILL_REASON);
@@ -1837,6 +2232,10 @@ function breaches(command) {
       if (args.some((a) => a.includes(PGREP)) || upstream.some((up) => namesByPattern(up) || up.words[0] === "ps"))
         add("pattern-kill", KILL_REASON);
     }
+    // Past the ceiling only the kill read above goes on, for every command: it is the rule shadow mode refuses by,
+    // and it reads no more than a command's own words and the pipe before it.
+    stopped ||= late();
+    if (stopped) continue;
 
     // A parse it cannot finish is no breach: it must never throw past the other rules.
     let walks = false;
@@ -1844,10 +2243,11 @@ function breaches(command) {
       walks = args.some(namesHome);
     else
       try {
-        if (walkStop === Infinity) walkStop = Date.now() + WALK_BUDGET_MS; // one clock for the whole line
+        if (walkStop === null) walkStop = spent() + WALK_BUDGET_MS; // one budget for the whole line
         walks = walksHome(head, args);
       } catch (err) {
-        walks = err instanceof WalkTooLong && args.some(namesHome);
+        if (err instanceof WalkLate && args.some(namesHome)) add("unreadable", TIME_REASON);
+        else walks = err instanceof WalkTooLong && args.some(namesHome);
       }
     if (walks) add("home-walk", HOME_WALK_REASON);
 
@@ -1872,7 +2272,11 @@ function breaches(command) {
       if (/^(?:volume|system)$/.test(plain[0] ?? "") && plain[1] === "prune") add("docker-prune", PRUNE_REASON);
     }
   }
-  if (!found.has("merge-door") && mergeUnresolved(command, commands) && !quotedTextOnly(command, commands)) add("merge-door", `${mergeReason()} ${UNRESOLVED_REASON}`);
+  if (stopped) add("unreadable", TIME_REASON);
+  if (!found.has("merge-door")) {
+    if (stopped || late()) add("unreadable", TIME_REASON);
+    else if (mergeUnresolved(command, commands) && !quotedTextOnly(command, commands)) add("merge-door", `${mergeReason()} ${UNRESOLVED_REASON}`);
+  }
   return [...found].map(([rule, reason]) => ({ rule, reason }));
 }
 
@@ -2047,12 +2451,14 @@ advisory(async () => {
   if (input.tool_name !== "Bash") return;
   const command = String(input.tool_input?.command ?? "");
   if (!command.trim()) return;
+  if (command.length > LONG_LINE_CHARS) readStop = WALL_STOP - LONG_READ_MARGIN_MS;
+  shellDir = typeof input.cwd === "string" ? input.cwd : null;
 
   const root = process.env.CLAUDE_PROJECT_DIR ?? input.cwd ?? "";
   const chat = CHAT_NAME.test(basename(root)) ? basename(root) : "unknown";
   const hits = breaches(command);
   const reasons = hits.map((h) => `Hard line (${h.rule}): ${h.reason}`);
-  const notes = nudges(command, input.cwd);
+  const notes = Date.now() > WALL_STOP ? [] : nudges(command, input.cwd);
   if (!hits.length && !notes.length) return;
 
   if (hits.length) {

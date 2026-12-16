@@ -894,7 +894,7 @@ export class MediaStore {
     this.serve(request, response, sha);
   }
 
-  /** Serves a video only, for the What's Cooking poster; images, sounds and documents are a 404 here. */
+  /** Serves a video only, for the Daily Post poster; images, sounds and documents are a 404 here. */
   serveVideo(request: IncomingMessage, response: ServerResponse, sha: string): void {
     this.file(sha);
     const meta = this.store.getMedia(sha);

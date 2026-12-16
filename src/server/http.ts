@@ -64,7 +64,7 @@ import { QuietStore } from "./quiet.js";
 import { monotonicClock } from "./timers.js";
 import { announceReopen } from "./routes/answered.js";
 import { registerRoutes } from "./routes/index.js";
-import { createRouter } from "./routes/router.js";
+import { createRouter, type AddedCard } from "./routes/router.js";
 import { SCHEDULE_CARD_PREFIX, scheduleOfPushKey, schedulePushKey, SchedulesStore, type FailingSchedule } from "./schedules.js";
 import { OPS_CARD_PREFIX, opsCardPushKey } from "../shared/ops-cards.js";
 import { morningPushKey } from "./morning.js";
@@ -75,7 +75,7 @@ import { serveStatic } from "./static.js";
 import { Store } from "./store.js";
 import { ShortTitles } from "./short-titles.js";
 import { deriveWorkers } from "./workers.js";
-import { BOARD_MEDIA, parseRedacted, redactBody, redactText } from "./redact.js";
+import { BOARD_MEDIA, BOARD_READS, parseRedacted, redactBody, redactText, replyForOthers } from "./redact.js";
 import { cardFieldRefusals, cardFieldsLine, cardsFieldsLine } from "./card-fields.js";
 import { isRetiredCard, isWait, withoutWaits, withWaits } from "./asks/waits.js";
 import { BehavioursStore, OWNER } from "./behaviours.js";
@@ -394,7 +394,8 @@ export function createApp(
 
     if (path === "/api/replies") {
       if (method === "GET") {
-        if (!hasBearer(request, config.boardTokenDigest)) requireSession(request);
+        const byToken = hasBearer(request, config.boardTokenDigest);
+        if (!byToken) requireSession(request);
         const handledParam = url.searchParams.get("handled");
         const handled = handledParam === "true" ? true : handledParam === "false" ? false : undefined;
         const acted = url.searchParams.get("acted") === "false" ? false : undefined;
@@ -402,7 +403,9 @@ export function createApp(
         // ?item=<card id>, repeatable: only those cards' answers, however many others came after them.
         const items = url.searchParams.getAll("item");
         if (items.length > MAX_REPLY_ITEMS || !items.every((item) => ID_PATTERN.test(item))) throw new HttpError(400, `at most ${MAX_REPLY_ITEMS} item card ids`);
-        const replies = store.listReplies({ handled, acted, limit, ...(items.length ? { items } : {}) });
+        const stored = store.listReplies({ handled, acted, limit, ...(items.length ? { items } : {}) });
+        // The board token's holders get each answer as the bridge's reply event carries it.
+        const replies = byToken ? stored.map(replyForOthers) : stored;
         json(response, 200, acted === false ? { replies, total: store.countUnactedReplies() } : { replies });
         return;
       }
@@ -417,11 +420,13 @@ export function createApp(
 
     const replyMatch = /^\/api\/replies\/([^/]+)$/.exec(path);
     if (replyMatch && method === "GET") {
-      if (!hasBearer(request, config.boardTokenDigest)) requireSession(request);
+      const byToken = hasBearer(request, config.boardTokenDigest);
+      if (!byToken) requireSession(request);
       const id = decodeSegment(replyMatch[1]!, "no such reply");
       const reply = ID_PATTERN.test(id) ? store.getReply(id) : null;
       if (!reply) throw new HttpError(404, "no such reply");
-      json(response, 200, reply);
+      // As the reply event carried it, so a verify reads the decision comment against the same text.
+      json(response, 200, byToken ? replyForOthers(reply) : reply);
       return;
     }
 
@@ -432,7 +437,8 @@ export function createApp(
       if (!ID_PATTERN.test(id)) throw new HttpError(404, "no such reply");
       const reply = store.markHandled(id);
       if (!reply) throw new HttpError(404, "no such reply");
-      json(response, 200, reply);
+      // The board token's holder: as GET /api/replies/:id serves it.
+      json(response, 200, replyForOthers(reply));
       return;
     }
 
@@ -573,14 +579,14 @@ export function createApp(
     const { board: sent, item, touched } = change(current);
     // Every string redacted before anything reads it: what the board token sent, and what was stored before. The
     // board is checked as sent as well, so a redacted field never fits a bound the sent one broke.
-    const board = redactBody(sent, BOARD_MEDIA);
+    const board = redactBody(sent, BOARD_MEDIA, undefined, BOARD_READS);
     // Before making room, which can drop the very update card that would be refused.
     const outcome = progress ? undefined : outcomeUpdate(stored?.board.needs ?? [], proposedUpdates(board));
     if (outcome) return { status: 400, body: { error: outcomeRefusal(outcome.id) } };
     const shaped = (one: unknown, before: Board | null) => boardSchema.safeParse(makeCardRoom(store, withServerFields(before, updatesAsGotIt(before, withoutWaits(one), now().toISOString()), now().toISOString())));
     const asSent = shaped(sent, stored?.board ?? null);
     // The stored board redacted too: the comments and times it keeps on each card go back into the board as stored.
-    const parsed = asSent.success ? shaped(board, redactBody(stored?.board ?? null, BOARD_MEDIA)) : asSent;
+    const parsed = asSent.success ? shaped(board, redactBody(stored?.board ?? null, BOARD_MEDIA, undefined, BOARD_READS)) : asSent;
     if (!parsed.success) return { status: 400, body: { error: "invalid board", issues: parsed.error.issues.slice(0, 20) } };
     // Two options redaction makes read the same could not be told apart when you pick one (createReply).
     const labels = (one: Board) => new Map(one.needs.map((need) => [need.id, new Set(need.options?.map((option) => option.label)).size]));
@@ -591,7 +597,7 @@ export function createApp(
     // makes room. A card stored as it is never blocks a write; a wait card is the server's, and say.mjs's may be a title alone.
     if (check) {
       const storedNeeds = new Map((stored?.board.needs ?? []).map((need) => [need.id, need]));
-      const clean = <T>(row: T) => redactBody(row, BOARD_MEDIA);
+      const clean = <T>(row: T) => redactBody(row, BOARD_MEDIA, undefined, BOARD_READS);
       const wrong = ((withoutWaits(sent) as Partial<Board>).needs ?? []).flatMap((need) => {
         const refusals = cardFieldRefusals(need, { stored: storedNeeds.get(need.id), titled, clean });
         return refusals.length ? [cardFieldsLine(clean({ id: need.id }).id, refusals)] : [];
@@ -644,23 +650,26 @@ export function createApp(
     const written = store.putBoard(next, ifMatch);
     if (!written) return { status: 409, body: { error: "board version is stale", version: store.boardVersion() } };
     const added = newNeeds(previous, next.needs);
-    if (added.length) {
-      // An update card about a schedule's break (say.mjs --schedule) pushes under its schedule's key, so a push quiet hours
-      // held leaves the digest once someone is on the schedule. Only an update card: a question or decision card naming a
-      // schedule is still yours to answer, so its push is never withdrawn. One about a schedule someone is on already is not
-      // pushed at all, as say --schedule does not post it; written straight to the board, it stays there unpushed.
-      const aboutSchedule = (need: Need) => (isUpdate(need) || isGotIt(need)) && typeof need.schedule === "string";
-      // An Ops card's push carries its card's key, so one quiet hours held leaves the digest with its card (ops/service.ts).
-      // An app-down card (push "fyi") is told by its own app-down push, so the board does not push it a second time.
-      const isOpsCard = (need: Need) => need.id.startsWith(OPS_CARD_PREFIX);
-      const keyOf = (need: Need) => (aboutSchedule(need) ? schedulePushKey(need) : isOpsCard(need) ? opsCardPushKey(need.id) : morningPushKey(need));
-      const alerts = added.filter((need) => need.id !== unpushed && !(aboutSchedule(need) && schedules.owned(need.schedule as string)) && !(isOpsCard(need) && need.push === "fyi"));
-      void push.notifyNewNeeds(alerts, keyOf).catch((error: unknown) => {
-        logger.error(`[push] new-card push failed: ${error instanceof Error ? error.message : "error"}`);
-      });
-    }
+    if (added.length) pushNewCards(added, unpushed);
     const answer = { ...written, ...(warnings.length ? { warnings } : {}) };
     return { status: 200, body: item ? { ...answer, item: item(next, settlement?.keep ?? touched?.index) } : answer, headers: etag(written.version) };
+  }
+
+  /** Pushes the cards a board write added, but `unpushed`, each under its key. */
+  function pushNewCards(added: readonly Need[], unpushed?: string): void {
+    // An update card about a schedule's break (say.mjs --schedule) pushes under its schedule's key, so a push quiet hours
+    // held leaves the digest once someone is on the schedule. Only an update card: a question or decision card naming a
+    // schedule is still yours to answer, so its push is never withdrawn. One about a schedule someone is on already is not
+    // pushed at all, as say --schedule does not post it; written straight to the board, it stays there unpushed.
+    const aboutSchedule = (need: Need) => (isUpdate(need) || isGotIt(need)) && typeof need.schedule === "string";
+    // An Ops card's push carries its card's key, so one quiet hours held leaves the digest with its card (ops/service.ts).
+    // An app-down card (push "fyi") is told by its own app-down push, so the board does not push it a second time.
+    const isOpsCard = (need: Need) => need.id.startsWith(OPS_CARD_PREFIX);
+    const keyOf = (need: Need) => (aboutSchedule(need) ? schedulePushKey(need) : isOpsCard(need) ? opsCardPushKey(need.id) : morningPushKey(need));
+    const alerts = added.filter((need) => need.id !== unpushed && !(aboutSchedule(need) && schedules.owned(need.schedule as string)) && !(isOpsCard(need) && need.push === "fyi"));
+    void push.notifyNewNeeds(alerts, keyOf).catch((error: unknown) => {
+      logger.error(`[push] new-card push failed: ${error instanceof Error ? error.message : "error"}`);
+    });
   }
 
   /**
@@ -669,11 +678,12 @@ export function createApp(
    * be one you began, is news all the same (say.mjs with no --reply-to).
    * `check`: a card a chat posts (say.mjs) goes through the card checker; the server's own producers' do not. `sent`: its
    * fields as the chat sent them, before the route redacted them, for the checker's links rule. `silent`: no push.
+   * `held`: no push yet; the answer carries `release`, which pushes it, and `takeBack`, which removes it.
    */
   function addUpdate(
     card: { id: string } & Record<string, unknown>,
-    { progress = false, check = false, sent, silent = false }: { progress?: boolean; check?: boolean; sent?: { id: string } & Partial<Need>; silent?: boolean } = {},
-  ): { status: number; error?: string; warnings?: string[] } {
+    { progress = false, check = false, sent, silent = false, held = false }: { progress?: boolean; check?: boolean; sent?: { id: string } & Partial<Need>; silent?: boolean; held?: boolean } = {},
+  ): AddedCard {
     try {
       const { status, body } = writeBoard(
         null,
@@ -682,17 +692,36 @@ export function createApp(
           const need = { since: now().toISOString(), ...card, kind: card.kind === QUESTION || card.kind === DECISION ? card.kind : UPDATE };
           return { board: stamped(board, "needs", [...board.needs, need]), item: (stored) => stored.needs.find((one) => one.id === card.id) ?? null };
         },
-        { progress, check, titled: true, sentAs: sent, ...(silent ? { unpushed: card.id } : {}) },
+        { progress, check, titled: true, sentAs: sent, ...(silent || held ? { unpushed: card.id } : {}) },
       );
       if (status !== 200) return { status, error: String((body as { error?: unknown }).error) };
       // A full board of question cards makes room by dropping updates, this one included: then it was not added.
       if ((body as { item?: unknown }).item == null) return { status: 507, error: "the board is full of question cards" };
       const { warnings } = body as { warnings?: string[] };
-      return warnings ? { status, warnings } : { status };
+      const added = warnings ? { status, warnings } : { status };
+      return held ? { ...added, release: () => releaseCard(card.id), takeBack: () => takeBackCard(card.id) } : added;
     } catch (error) {
       if (error instanceof HttpError) return { status: error.status, error: error.message };
       throw error;
     }
+  }
+
+  /** A held card's push, once what it waited on is in; none when it has left the board since. */
+  function releaseCard(id: string): void {
+    const need = store.getBoard()?.board.needs.find((one) => one.id === id);
+    if (need) pushNewCards([need]);
+  }
+
+  /** Removes a held card whose line could not go in, so the writer's resend makes it once; false when it stays. */
+  function takeBackCard(id: string): boolean {
+    try {
+      const dropped = writeBoard(null, (board) => ({ board: stamped(board, "needs", board.needs.filter((one) => one.id !== id)) }));
+      if (dropped.status === 200) return true;
+      logger.error(`[board] card ${id} stays without its line: ${String((dropped.body as { error?: unknown }).error)}`);
+    } catch (error) {
+      logger.error(`[board] card ${id} stays without its line: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return false;
   }
 
   /**
@@ -888,7 +917,20 @@ export function createApp(
         existing.rev === body.rev;
       if (!same) throw new HttpError(409, "clientId was already used for a different reply");
       store.replayReply(existing);
-      json(response, 200, existing);
+      // A first try that threw after the answer went in (its 500 is why the app sends it again) finishes here, as the
+      // first try would have; logged and never a 500 for an answer already in.
+      let finished = existing;
+      try {
+        const resent = existing.itemId.startsWith(SCHEDULE_CARD_PREFIX);
+        const failingNow = resent ? scheduleCards().find(({ need }) => need.id === existing.itemId) : undefined;
+        const card = resent ? failingNow?.need : store.getBoard()?.board.needs.find((one) => one.id === existing.itemId);
+        // The card at the revision answered, or none: a card changed or gone since takes nothing more from this answer.
+        const same = card && needRev(card) === existing.rev ? card : undefined;
+        finished = finishReply(same, existing, same ? failingNow : undefined, true);
+      } catch (error) {
+        logger.error(`[board] answer ${existing.id} to ${existing.itemId} not finished on a resend: ${error instanceof Error ? error.message : "error"}`);
+      }
+      json(response, 200, finished);
       return;
     }
 
@@ -1018,30 +1060,45 @@ export function createApp(
       rev: body.rev,
       item,
     });
+    json(response, 201, finishReply(need, reply, failing, false));
+  }
+
+  /**
+   * What an answer does once it is in. `need` is its card at the revision answered (none: changed or gone since), and
+   * `failing` the generated card's schedule. A `repair` is a resend finishing a first try that threw: each step
+   * is safe twice, its comment line goes in only where the first try's did not, and the bridge is sent only an answer it has not taken yet
+   * (neither delivered nor handled), as its backlog is. Returns the answer as it now stands.
+   */
+  function finishReply(need: Need | undefined, reply: Reply, failing: FailingSchedule | undefined, repair: boolean): Reply {
+    const relay = (): void => {
+      if (!repair || (!reply.handled && !reply.delivery)) bridge.send(reply);
+    };
     if (failing) schedules.answer(failing, now());
-    // Kept as answered, for Cards' Answered list and Reopen, once it leaves the feed.
-    if (!generated && keepsAnswer(need)) store.keepAnswered(need, body.rev, reply.id, reply.at);
-    // The ask the card is about takes it as its card, so Answered shows it under way until that ask closes.
-    if (!generated && keepsAnswer(need) && need.askId && body.decision !== "dismiss") linkAsk(need.askId, need.id);
+    if (need && !reply.itemId.startsWith(SCHEDULE_CARD_PREFIX) && keepsAnswer(need)) keepAnswer(need, reply, repair);
     // Seen goes to no chat: it is handled as it lands, and the card leaves the Feed (UPDATE_KEEP_MS keeps it on the board).
-    if (body.decision === "seen") {
+    if (reply.decision === "seen") {
       // Kept as seen, for Show older once it leaves the board.
-      if (isUpdate(need)) store.keepSeenUpdate(need, body.rev, reply.at);
-      json(response, 201, store.markHandled(reply.id) ?? reply);
-      return;
+      if (need && isUpdate(need)) store.keepSeenUpdate(need, reply.rev, reply.at);
+      return store.markHandled(reply.id) ?? reply;
     }
     // Got it on a news card goes to no chat either: handled as it lands, and the card leaves the board at once. With a
     // note, image or file it goes on to its chat like any answer, so nothing he wrote is lost, and the card still goes.
-    if (isGotIt(need) && body.decision === "choice" && body.choice === GOT_IT) {
-      const handled = bareGotIt(reply) ? (store.markHandled(reply.id) ?? reply) : (bridge.send(reply), reply);
-      const dropped = writeBoard(null, (board) => ({ board: stamped(board, "needs", board.needs.filter((one) => one.id !== need.id)) }));
-      if (dropped.status !== 200) logger.error(`[board] card ${need.id} stays after Got it: ${String((dropped.body as { error?: unknown }).error)}`);
-      json(response, 201, handled);
-      return;
+    // A resend whose card has changed or left the board reads it as a news card from the answer, as onAnswer does: only
+    // one handled already, which a bare Got it on any other decision card never is, so that one still goes to the bridge.
+    if ((need ? isGotIt(need) : reply.handled && reply.item.kind === DECISION) && reply.decision === "choice" && reply.choice === GOT_IT) {
+      const handled = bareGotIt(reply) ? (store.markHandled(reply.id) ?? reply) : (relay(), reply);
+      if (need) {
+        const dropped = writeBoard(null, (board) => ({ board: stamped(board, "needs", board.needs.filter((one) => one.id !== need.id)) }));
+        if (dropped.status !== 200) logger.error(`[board] card ${need.id} stays after Got it: ${String((dropped.body as { error?: unknown }).error)}`);
+      }
+      return handled;
     }
-    if (isUpdate(need) && body.decision === "comment") addCommentIfThere(need.id, { from: "owner", text: commentText(text, images.length, files?.length ?? 0), at: reply.at, ...(reply.note ? { note: reply.note } : {}) });
-    bridge.send(reply);
-    json(response, 201, reply);
+    // A line under an update card changes its revision, so a resend finds the card at the answered one only when its
+    // first try's line did not go in; the check on your lines already there makes that safe twice.
+    if (need && isUpdate(need) && reply.decision === "comment" && !(repair && need.comments?.some((one) => one.from === "owner" && one.at === reply.at))) {
+      addCommentIfThere(need.id, { from: "owner", text: commentText(reply.text, chatImages(reply).length, reply.files?.length ?? 0), at: reply.at, ...(reply.note ? { note: reply.note } : {}) });
+    }
+    return (relay(), reply);
   }
 
   /**
@@ -1089,11 +1146,27 @@ export function createApp(
   }
 
   /**
-   * Keeps as answered each card on the board whose answer is a comment but which was never kept: a comment from when
-   * one left the card open, so kept nothing and took no ask. Such a card now leaves the board once that comment is
-   * handled (withoutHandled), and without this it would be on no Answered list and Answer again would not find it.
-   * Run at each start, before any write can drop a card; a card already kept is left alone. A card that fails is
-   * logged and the rest go on: this never stops the server starting.
+   * Kept as answered, for Cards' Answered list and Reopen, once it leaves the feed, and the ask the card is about takes
+   * it as its card, so Answered shows it under way until that ask closes. Each step is skipped once done, so a resend or
+   * a start finishes one a throw cut short. Such a `repair` links the ask only if it is unchanged since the
+   * answer: one whose card was unlinked on purpose (cardId null) later is never linked again.
+   */
+  function keepAnswer(need: Need, reply: Reply, repair = false): void {
+    const kept = store.keptAnsweredCard(need.id);
+    if (!kept || (kept.replyId !== reply.id && kept.answeredAt <= reply.at)) store.keepAnswered(need, reply.rev, reply.id, reply.at);
+    if (!need.askId || reply.decision === "dismiss") return;
+    if (!repair) return linkAsk(need.askId, need.id);
+    const ask = store.getAsk(need.askId);
+    if (ask && ask.updatedAt <= reply.at) linkAsk(ask.id, need.id);
+  }
+
+  /**
+   * Keeps as answered each card on the board whose answer was never kept: a comment from when one left the card open, so
+   * kept nothing and took no ask, or an answer whose keeping threw after it went in, from an app that never sent it
+   * again. Such a card leaves the board once that answer is handled (withoutHandled), and without this it would
+   * be on no Answered list and Answer again would not find it. Run at each start, before any write can drop a card; one
+   * kept at another revision since is left alone, and one kept at this one still takes its ask, which a throw may have
+   * cut off. A card that fails is logged and the rest go on: this never stops the server starting.
    */
   function keepCommented(): void {
     for (const need of store.getBoard()?.board.needs ?? []) {
@@ -1101,10 +1174,14 @@ export function createApp(
         if (need.id.startsWith(SCHEDULE_CARD_PREFIX) || !keepsAnswer(need)) continue;
         const rev = needRev(need);
         const reply = answerOfRecord(need.id, rev);
+        if (!reply) continue;
         const kept = store.keptAnsweredCard(need.id);
-        if (reply?.decision !== "comment" || (kept && (kept.rev === rev || kept.answeredAt >= reply.at))) continue;
-        store.keepAnswered(need, rev, reply.id, reply.at);
-        if (need.askId) linkAsk(need.askId, need.id);
+        if (kept && kept.rev !== rev && kept.answeredAt >= reply.at) continue;
+        if (kept?.rev !== rev) store.keepAnswered(need, rev, reply.id, reply.at);
+        // Its ask is linked only if unchanged since the answer: one whose card was unlinked on purpose (cardId null) later,
+        // or whose kept row was pruned since, is never linked again.
+        const ask = need.askId && reply.decision !== "dismiss" ? store.getAsk(need.askId) : null;
+        if (ask && ask.updatedAt <= reply.at) linkAsk(ask.id, need.id);
       } catch (error) {
         logger.error(`[board] card ${need.id} not kept as answered at start: ${error instanceof Error ? error.message : "error"}`);
       }
@@ -1353,7 +1430,7 @@ export function updatesAsGotIt(stored: Board | null, board: unknown, at: string)
       if (row?.kind !== UPDATE || kept.has(row.id as string)) return row;
       const { thread: _thread, tag, comments: _comments, seen: _seen, ...rest } = row;
       // Redacted again once joined: a tag and a title each clean can make a secret together ("password: …").
-      const title = typeof tag === "string" && tag.trim() && typeof row.title === "string" ? redactText(`${tag.trim()}: ${row.title}`.slice(0, 300)) : row.title;
+      const title = typeof tag === "string" && tag.trim() && typeof row.title === "string" ? redactText(`${tag.trim()}: ${row.title}`.slice(0, 300), BOARD_READS) : row.title;
       return dated({ ...rest, kind: DECISION, title, options: [{ label: GOT_IT }], push: "fyi" });
     }),
   };

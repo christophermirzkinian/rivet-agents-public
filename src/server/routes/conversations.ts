@@ -32,7 +32,7 @@ import { SILENT_FILINGS, type CommandStore } from "../commandstore.js";
 import { rivetPayload } from "../push.js";
 import { cardKey, conversationSummary, idle, isClosed, linkedPrs, listOrder, MIXED_CHATS, prStageKey, uniquePrs, waitsOnYou } from "../conversations.js";
 import { decodeSegment, hasBearer, HttpError, json, readJson, requireSameOrigin } from "../httputil.js";
-import { APP_ONLY_PROJECTS, MAX_THREAD_TITLE, THREAD_MESSAGES_MAX, type ThreadProject } from "../../shared/threads.js";
+import { APP_ONLY_PROJECTS, MAX_THREAD_TITLE, THREAD_MESSAGES_MAX, type ThreadPatch, type ThreadProject } from "../../shared/threads.js";
 import { type CardItem } from "../threads.js";
 import type { Router } from "./router.js";
 import type { ThreadsApi } from "./threads.js";
@@ -52,6 +52,13 @@ const BATCH_BODY_MAX = 16 * 1024;
 
 /** How often the bridge's PR stages are recorded: well inside the 14 days a merge or close stays in its readings. */
 const STAGE_RECORD_MS = 60 * 60_000;
+/** A listener's failed write (a card answer's line, title or filing; a card note) is tried again this often, this many times: about five minutes. */
+export const WRITE_RETRY_MS = 30_000;
+export const WRITE_RETRIES = 10;
+/** A write held for the next start: its kind names the replay, its payload (ids, never closures) what it replays. */
+type Durable = { kind: string; payload: unknown };
+/** A write as one listener first tries it and a start replays it. */
+type HeldWrite = { what: string; run: () => void };
 
 export function registerConversations(
   router: Router,
@@ -302,8 +309,12 @@ export function registerConversations(
       ...(reply.item.chat && !MIXED_CHATS.has(reply.item.chat.toLowerCase()) ? { chat: reply.item.chat } : {}),
     };
     let thread: string;
-    if (existing) thread = existing.threadId ?? existing.id;
-    else {
+    if (existing) {
+      thread = existing.threadId ?? existing.id;
+      // A line left in its own conversation without its title (an older build's, or one whose title threw after it) gets
+      // it now, only while still unfiled (never over later edits).
+      if (thread === reply.id && !commands.threadFiled(reply.id)) commands.patchThread(reply.id, answerTitle(reply.itemTitle), reply.at);
+    } else {
       const { owner } = threads.ownership(card);
       const fits = (id: string | null | undefined) => (id && !ownsNoCard(id) ? id : null);
       // The conversation the card was filed in wins; then as before. An answer from before conversations
@@ -311,25 +322,35 @@ export function registerConversations(
       // PR or chat matches before it starts its own.
       // A card whose replyTo names nothing was filed nowhere on purpose: its answer goes where its Round line says (the
       // owner, at any strength, as for every card), never by a stem, PR or chat guess from other cards' filings.
-      const slip = namesNothing(store.getBoard()?.board.needs.find((one) => one.id === reply.itemId)?.replyTo);
+      // One naming a stored answer with no line of its own goes where placeCard puts it, else is guessed no more.
+      const replyTo = store.getBoard()?.board.needs.find((one) => one.id === reply.itemId)?.replyTo;
+      const answer = linelessAnswer(replyTo);
+      const slip = answer !== null || namesNothing(replyTo);
       thread =
         fits(commands.cardConversation(reply.itemId)?.thread) ??
+        (answer ? answerPlace(answer, fits) : null) ??
         fits(owner(card)?.thread) ??
         fits(commands.cardThread(reply.itemId)) ??
         fits(commands.repliedIn(reply.id)) ??
         (slip ? null : fits(commands.filedLike(matchOf(card))?.thread)) ??
         reply.id;
+      // Where the line lands (as addChatMessage places it): a filing whose own line was never written names no
+      // conversation, so the answer starts its own.
+      if (thread !== reply.id) thread = commands.threadOf(thread) ?? reply.id;
+      // The line, alone: once written it stands whatever fails after it, and the retry or the next start titles a
+      // conversation it started and files the card.
       commands.addChatMessage({ id: reply.id, from: "owner", text: answerText(reply), at: reply.at, images: chatImages(reply), files: reply.files, card: reply.itemId, cardTitle: reply.itemTitle, thread });
-      if (!ownsNoCard(thread)) commands.fileCard({ card: reply.itemId, thread, via: "answer", ...keyOf(card), at: reply.at });
+      if (thread === reply.id) commands.patchThread(reply.id, answerTitle(reply.itemTitle), reply.at);
     }
-    if (thread === reply.id && !(existing && commands.threadFiled(reply.id))) {
-      commands.patchThread(reply.id, { title: reply.itemTitle.slice(0, MAX_THREAD_TITLE) }, reply.at);
-    }
-    // A first try may have written the line and thrown before it filed the card. Filing is once only (fileCard), so a
-    // retry files it only when that try never did.
-    if (existing && !ownsNoCard(thread)) commands.fileCard({ card: reply.itemId, thread, via: "answer", ...keyOf(card), at: reply.at });
+    // The card is filed once only (fileCard), so a retry files it only when an earlier try threw first.
+    if (!ownsNoCard(thread)) commands.fileCard({ card: reply.itemId, thread, via: "answer", ...keyOf(card), at: reply.at });
     // Again on a retry: a first try that threw after the line never sent it, and the app takes a line it has by its id.
     out.broadcast(commands.getChatMessage(reply.id)!);
+  }
+
+  /** The title of a conversation a card answer starts: the card's title. */
+  function answerTitle(title: string): ThreadPatch {
+    return { title: title.slice(0, MAX_THREAD_TITLE) };
   }
 
   /** What a card is matched on when its writer names no conversation: its id's stem and PR, its PR, its chat. */
@@ -347,14 +368,43 @@ export function registerConversations(
     return !(store.getBoard()?.board.needs ?? []).some((one) => one.id === replyTo);
   }
 
+  /**
+   * A replyTo naming a stored answer with no chat line of its own (one from before conversations, a Seen reply, or one
+   * whose line never landed): that answer, else null.
+   */
+  function linelessAnswer(replyTo: unknown): Reply | null {
+    return typeof replyTo === "string" && !commands.threadOf(replyTo) ? store.getReply(replyTo) : null;
+  }
+
+  /**
+   * Where a lineless answer is: its card's conversation (the one answered() tries first, and a merge's card
+   * line, cardLine, joins), then the one the latest reply to it is in. Its card's owner and chat, which answered() tries
+   * next, are not read: they are a guess for a card that only names the answer. A filing whose conversation has no line
+   * left names none. Null: none fits, and nothing is guessed.
+   */
+  function answerPlace(answer: Reply, fits: (id: string | null | undefined) => string | null): string | null {
+    const filed = commands.cardConversation(answer.itemId)?.thread;
+    return fits(filed ? commands.threadOf(filed) : null) ?? fits(commands.repliedIn(answer.id));
+  }
+
+  /** A Done card (`ask-<id>-done`) with its ask's id and latest PR to place it by, else null. */
+  function doneNeed(need: Need): Need | null {
+    if (!DONE_CARD.test(need.id)) return null;
+    const ask = store.getAsk(need.id.slice("ask-".length, -"-done".length));
+    if (!ask) return need;
+    const pr = ask.prs.at(-1);
+    return { ...need, askId: ask.id, ...(pr !== undefined ? { pr } : {}) };
+  }
+
   function matchOf(card: CardItem & { id: string }): { stem: string | null; repo: string; pr: number | null; chat: string | null } {
     const key = keyOf(card);
     return { ...key, repo: key.repo ?? NO_REPO };
   }
 
   /**
-   * The conversation a new card belongs in: the message or card its writer names (`replyTo`; one naming neither is
-   * placed only by its ask), else the conversation whose ask names it, else
+   * The conversation a new card belongs in: the message, card or stored answer its writer names (`replyTo`; one naming
+   * none is placed only by its ask; one naming a stored answer with no line goes to its ask's conversation first, and in
+   * none that fits is guessed no more), else the conversation whose ask names it, else
    * the newest card filed with the same stem, PR or chat, else one whose ask or steps link its PR or chat. Null: none fits,
    * and its answer starts one (the writer is told, so it never happens silently). A private repo's card joins only an
    * app-only conversation, as its answer would.
@@ -370,19 +420,31 @@ export function registerConversations(
     const fits = (id: string | null | undefined) => (id && !ownsNoCard(id) ? id : null);
     const replyTo = typeof need.replyTo === "string" ? need.replyTo : null;
     let unknownReply = false;
+    let answer: Reply | null = null;
+    let owned: ReturnType<typeof owner> | undefined;
     if (replyTo) {
-      // A stored reply with no line of its own is in the conversation the app's replies to it are in, as a say line's is.
-      const named = fits(commands.threadOf(replyTo)) ?? fits(commands.cardConversation(replyTo)?.thread) ?? (store.getReply(replyTo) ? fits(commands.repliedIn(replyTo)) : null);
+      const named = fits(commands.threadOf(replyTo)) ?? fits(commands.cardConversation(replyTo)?.thread);
       if (named) return { thread: named, via: "reply-to" };
+      answer = linelessAnswer(replyTo);
+      if (answer) {
+        // A stored reply with no line of its own only names the card it answered: the card's ask (one naming it, or that
+        // it names) outranks it, as the ask's work is in the ask's conversation. Else it is in its card's conversation,
+        // then the one the latest reply to it is in (answerPlace).
+        owned = owner(card);
+        const asked = owned && owned.strength === 5 ? fits(owned.thread) : null;
+        const there = asked ?? answerPlace(answer, fits);
+        if (there) return { thread: there, via: asked ? "ask" : "reply-to" };
+      }
       unknownReply = namesNothing(replyTo);
       if (unknownReply) logger.error(`[conversations] card ${need.id} names ${replyTo}, which is no message or card: placed by its ask only`);
     }
-    const owned = owner(card);
+    if (owned === undefined) owned = owner(card);
     if (owned && owned.strength === 5 && fits(owned.thread)) return { thread: owned.thread, via: "ask" };
     // A replyTo naming nothing is a slip (a short id): a stem, PR or chat guess would put the card in a conversation
     // its writer never named, so it is filed nowhere and the CLI asks for the full id. An answer before then follows
-    // the card's Round line (its owner, answered()), else starts a conversation of its own.
-    if (unknownReply) return null;
+    // the card's Round line (its owner, answered()), else starts a conversation of its own. A stored answer in no
+    // conversation that fits is named, not slipped, and is guessed no more than a slip.
+    if (unknownReply || answer) return null;
     const like = commands.filedLike(matchOf(card));
     if (like && fits(like.thread)) return like;
     // Its ask's or Rivet's steps' PR or chat; a PR or chat a conversation only mentions is too weak a sign to post into it.
@@ -429,7 +491,11 @@ export function registerConversations(
       const written = commands.postedLine(need.id);
       if (written || !fresh) return finishPost(need, filing, at, written, id);
     }
-    const place = placeCard(need);
+    // A Done card is placed as its ask's close is: by its ask and the ask's latest PR, which it does not carry. Its replyTo
+    // is the ask's replyId, copied by the server rather than named by a writer: one naming nothing, or a stored answer in
+    // no conversation that fits, falls back to the ask's PR and chat matching.
+    const done = doneNeed(need);
+    const place = placeCard(done ?? need) ?? (done && (linelessAnswer(done.replyTo) || namesNothing(done.replyTo)) ? placeCard({ ...done, replyTo: undefined }) : null);
     if (!place || (before && place.thread === before.thread)) return before ? relink(need) : undefined;
     const card = { id: need.id, ...(need.repo ? { repo: need.repo } : {}), ...(need.pr !== undefined ? { pr: need.pr } : {}), ...(need.chat ? { chat: need.chat } : {}) };
     if (!commands.fileCard({ card: need.id, thread: place.thread, via: place.via, ...keyOf(card), at, ...(filing ? { again: true } : {}) })) return;
@@ -468,17 +534,95 @@ export function registerConversations(
     commands.setCardPosted(need.id, message.id);
   }
 
+  /**
+   * Writes made after their request was answered (a card answer's 201, a card note), which nothing else would try again
+   * when one fails, and the start's repairs below, which must not stop the server starting. A failed one waits
+   * here, newest under its key, while the server runs: a tick tries them in order and stops at its first failure (the
+   * rest would most likely wait on the same lock), which goes to the back, so the next tick starts with the one after
+   * it, and one is given up after WRITE_RETRIES failed retries. A durable one (a card answer's line, a card note) is also
+   * held in the command store from before its first try until it goes in, so the next start does it again after a
+   * restart or a give-up; each must be safe to run twice.
+   */
+  const failedWrites = new Map<string, { run: () => void; what: string; tries: number; durable?: Durable; held: boolean }>();
+  /** Holds a durable write for the next start; false, logged, when that throws, and the retry tries holding it again. */
+  const hold = (key: string, durable: Durable): boolean => {
+    try {
+      commands.holdWrite(key, durable.kind, JSON.stringify(durable.payload), now().toISOString());
+      return true;
+    } catch (error) {
+      logger.error(`[conversations] ${key} not held for a restart: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  };
+  /** A write that went in: a held one left behind only runs again at the next start, which does nothing twice. */
+  const wrote = (key: string, durable: Durable | undefined): void => {
+    failedWrites.delete(key);
+    if (!durable) return;
+    try {
+      commands.dropWrite(key);
+    } catch (error) {
+      logger.error(`[conversations] ${key} done, still held: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const attempt = (key: string, what: string, run: () => void, durable: Durable | undefined, held: boolean): void => {
+    try {
+      run();
+      wrote(key, durable);
+    } catch (error) {
+      logger.error(`[conversations] ${what}: ${error instanceof Error ? error.message : String(error)}`);
+      failedWrites.delete(key);
+      failedWrites.set(key, { run, what, tries: 0, durable, held });
+    }
+  };
+  /** Runs `run`; on a throw, logs `what` and keeps `run` under `key` for the retry, in place of any held there. */
+  const write = (key: string, what: string, run: () => void, durable?: Durable): void => attempt(key, what, run, durable, durable ? hold(key, durable) : false);
+  const retryTimer = setInterval(() => {
+    for (const [key, held] of failedWrites) {
+      failedWrites.delete(key);
+      if (held.durable && !held.held) held.held = hold(key, held.durable);
+      try {
+        held.run();
+        wrote(key, held.durable);
+      } catch (error) {
+        logger.error(`[conversations] ${held.what}: ${error instanceof Error ? error.message : String(error)}`);
+        if (++held.tries < WRITE_RETRIES) failedWrites.set(key, held);
+        else logger.error(`[conversations] ${held.what} after ${WRITE_RETRIES} retries; given up${held.held ? " until the next start" : ""}`);
+        return;
+      }
+    }
+  }, WRITE_RETRY_MS);
+  retryTimer.unref();
+  router.onClose(() => clearInterval(retryTimer));
+
   // An answer from before cards were filed files its card where it is, once (the newest answer wins), so a card made
-  // from that card later finds its conversation by stem, PR or chat.
-  for (const answer of commands.unfiledAnswers()) {
-    const home = commands.threadOf(answer.id) ?? answer.id;
-    if (ownsNoCard(home)) continue;
-    const item = store.getReply(answer.id)?.item;
-    const card: CardItem & { id: string } = { id: answer.card, ...(item?.repo ? { repo: item.repo } : {}), ...(item?.pr !== undefined ? { pr: item.pr } : {}), ...(item?.chat ? { chat: item.chat } : {}) };
-    commands.fileCard({ card: answer.card, thread: home, via: "answer", ...keyOf(card), at: answer.at });
+  // from that card later finds its conversation by stem, PR or chat. One an older build left in its own conversation
+  // without its title gets it first, as a retried answer does. A card's answers are one job, so an older one never
+  // files it while the newest waits for the retry.
+  const unfiled = new Map<string, { id: string; at: string }[]>();
+  for (const answer of commands.unfiledAnswers()) unfiled.set(answer.card, [...(unfiled.get(answer.card) ?? []), answer]);
+  for (const [cardId, answers] of unfiled) {
+    write(`card:${cardId}`, `card ${cardId} not filed at start`, () => {
+      for (const answer of answers) {
+        const home = commands.threadOf(answer.id) ?? answer.id;
+        if (ownsNoCard(home)) continue;
+        const reply = store.getReply(answer.id);
+        const item = reply?.item;
+        const title = commands.getChatMessage(answer.id)?.cardTitle ?? reply?.itemTitle;
+        if (home === answer.id && title && !commands.threadFiled(home)) commands.patchThread(home, answerTitle(title), answer.at);
+        const card: CardItem & { id: string } = { id: cardId, ...(item?.repo ? { repo: item.repo } : {}), ...(item?.pr !== undefined ? { pr: item.pr } : {}), ...(item?.chat ? { chat: item.chat } : {}) };
+        commands.fileCard({ card: cardId, thread: home, via: "answer", ...keyOf(card), at: answer.at });
+        return;
+      }
+    });
   }
 
-  for (const need of store.getBoard()?.board.needs ?? []) relink(need);
+  // The retry relinks the card as the board has it then.
+  for (const need of store.getBoard()?.board.needs ?? []) {
+    write(`relink:${need.id}`, `card ${need.id}'s line not relinked at start`, () => {
+      const current = store.getBoard()?.board.needs.find((one) => one.id === need.id);
+      if (current) relink(current);
+    });
+  }
 
   // Each card new to the board, or newly naming its conversation, is filed as it is written. The cards on the board
   // when the server starts are known already, but for those still to be filed: a restart never posts the board again.
@@ -533,7 +677,7 @@ export function registerConversations(
   // The cards the board write in hand has filed so far: one that throws after its filing is finished from it.
   const filedThisWrite = new Set<string>();
   // An answer from before card titles were kept takes its reply's title once; later answers carry it.
-  commands.backfillCardTitles((id) => store.getReply(id)?.itemTitle);
+  write("card-titles", "answers' card titles not kept at start", () => commands.backfillCardTitles((id) => store.getReply(id)?.itemTitle));
   router.onClose(
     store.onBoard((board) => {
       const at = now().toISOString();
@@ -626,15 +770,12 @@ export function registerConversations(
     // Read before the merge moves anything: its folders, not every thread's status.
     const before = threads.places();
     if (before.appOnly.includes(from) !== before.appOnly.includes(into)) throw new HttpError(409, "one of them stays in the app and the other can be shared");
-    const moved = commands.mergeConversation(from, into);
     // Two app-only conversations stay app-only as one, whatever you move it to or whichever ask leads later: `from`'s
     // settings go, so the project that kept them private is filed (Rivet's filing, which no Move or ask overrides) on the
-    // one that stays.
-    if (before.appOnly.includes(into)) {
-      const kept = [into, from].map((id) => before.places.get(id)).flatMap((place) => [place?.filed, place?.project]);
-      const project = kept.find((one): one is ThreadProject => typeof one === "string" && APP_ONLY_PROJECTS.has(one as ThreadProject));
-      if (project) commands.patchThread(into, { project }, now().toISOString());
-    }
+    // one that stays, in the merge's own transaction.
+    const kept = before.appOnly.includes(into) ? [into, from].map((id) => before.places.get(id)).flatMap((place) => [place?.filed, place?.project]) : [];
+    const project = kept.find((one): one is ThreadProject => typeof one === "string" && APP_ONLY_PROJECTS.has(one as ThreadProject));
+    const moved = commands.mergeConversation(from, into, project ? { project, at: now().toISOString() } : undefined);
     out.announce({ id: from });
     out.announce({ id: into });
     json(response, 200, { moved, conversation: detail(into) } satisfies MergeResponse);
@@ -695,40 +836,111 @@ export function registerConversations(
     // A retried tap (same clientId) comes after the card left the board, or after its id went to another card: its reply
     // was handled as it landed, which a bare Got it on any other decision card never is.
     if (bareGotIt(reply) && (gotIt(reply.itemId) || (reply.handled && reply.item.kind === DECISION))) return;
-    try {
-      answered(reply);
-    } catch (error) {
-      // The answer stands without its message: the card, GitHub and Rivet's line still have it.
-      logger.error(`[conversations] card answer ${reply.id} not added to a conversation: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    // A failed step leaves the answer standing (the card, GitHub and Rivet's line still have it), and its 201 goes out.
+    const { what, run } = answerLine(reply.id, reply);
+    write(`answer:${reply.id}`, what, run, { kind: "answer", payload: { reply: reply.id } });
   };
+  /** A card answer's line; a replay reads the reply, and one gone since has nothing to add. */
+  function answerLine(id: string, given?: Reply): HeldWrite {
+    return {
+      what: `card answer ${id} not added to a conversation`,
+      run: () => {
+        const reply = given ?? store.getReply(id);
+        if (reply) answered(reply);
+      },
+    };
+  }
 
   router.onClose(store.onReply(onAnswer));
 
   // Rivet's note under a card you answered is a reply to your answer in its conversation, and your answer shows it
   // was read.
+  let notes = 0;
+  const started = now().getTime();
   router.onClose(
-    store.onCardNote(({ card, text, at }) => {
-      const answer = commands.cardAnswer(card);
-      if (!answer) return;
+    store.onCardNote((note) => {
+      // Its time and a count, never a random draw, past any id a line or a held write already has: the count starts again
+      // at each start, and the wall clock can step back across one.
+      // A read that throws gives the id this start's time too, which no earlier start's note has, so the note is still
+      // held and tried, never taken as one already in.
+      let id = `note-${Date.parse(note.at)}-${(notes += 1)}`;
       try {
-        const quote = commands.quoteOf(answer.id) ?? undefined;
-        // The reply is written before your answer reads "replied below", so a write that fails leaves no such mark over
-        // nothing. Your answer is still broadcast first: the list's row then ends on the reply.
-        const message = commands.addChatMessage({ id: randomUUID(), from: "rivet", text, at, replyTo: answer.id, quote });
-        try {
-          if (commands.setAck(answer.id, "replied below", at)) out.broadcast(commands.getChatMessage(answer.id)!);
-        } catch (error) {
-          // The reply is in: it is still broadcast and pushed without the mark.
-          logger.error(`[conversations] answer ${answer.id} not marked replied: ${error instanceof Error ? error.message : String(error)}`);
-        }
-        out.broadcast(message);
-        // A reply pushes as say.mjs's does; only an ack is silent.
-        const conversation = message.threadId ?? message.id;
-        if (conversation !== TEAM_ROOM_ID) void push.notify(rivetPayload(text, { id: conversation, title: commands.conversationTitle(conversation) }, message.id), "card", `rivet:${message.id}`).catch(() => {});
+        const held = new Set(commands.heldWrites().map((row) => row.key));
+        while (commands.getChatMessage(id) || held.has(`note:${id}`) || failedWrites.has(`note:${id}`)) id = `note-${Date.parse(note.at)}-${(notes += 1)}`;
       } catch (error) {
-        logger.error(`[conversations] card note on ${card} not added to its conversation: ${error instanceof Error ? error.message : String(error)}`);
+        id = `note-${Date.parse(note.at)}-${notes}-${started}`;
+        logger.error(`[conversations] card note ${id} not checked as unused: ${error instanceof Error ? error.message : String(error)}`);
       }
+      const { what, run } = cardNote({ ...note, id });
+      write(`note:${id}`, what, run, { kind: "card-note", payload: { ...note, id } });
     }),
   );
+
+  /**
+   * Whether an answer to `card` is still to go in, to the retry or held for a start: a note on the card waits for it.
+   * One whose line is in already (its row left held by a failed drop) keeps no note waiting.
+   */
+  const answerPending = (card: string): boolean =>
+    [...new Set([...failedWrites.keys(), ...commands.heldWrites().map((row) => row.key)])].some((key) => {
+      if (!key.startsWith("answer:")) return false;
+      const id = key.slice("answer:".length);
+      return store.getReply(id)?.itemId === card && !commands.getChatMessage(id);
+    });
+
+  /**
+   * Rivet's note as its line `id`, which a retry or a replay after a restart never adds twice. It waits (throws,
+   * to the retry) while an answer to the card is still to go in, so it is neither dropped nor put under an older answer;
+   * a line already written stays under the answer it went under.
+   */
+  function cardNote({ card, text, at, id }: { card: string; text: string; at: string; id: string }): HeldWrite {
+    return {
+      what: `card note on ${card} not added to its conversation`,
+      run: () => {
+        let message = commands.getChatMessage(id);
+        if (!message && answerPending(card)) throw new Error("its card's answer is not in yet");
+        const answer = message ? (message.replyTo ? commands.getChatMessage(message.replyTo) : null) : commands.cardAnswer(card);
+        if (!answer) return;
+        if (!message) {
+          const quote = commands.quoteOf(answer.id) ?? undefined;
+          // The reply is written before your answer reads "replied below", so a write that fails leaves no such mark over
+          // nothing; a mark that fails is made on the retry. It pushes as it goes in, as say.mjs's does (only an ack is
+          // silent), so a mark that fails never loses the push, and a line written already never pushes again.
+          message = commands.addChatMessage({ id, from: "rivet", text, at, replyTo: answer.id, quote });
+          const conversation = message.threadId ?? message.id;
+          if (conversation !== TEAM_ROOM_ID) void push.notify(rivetPayload(text, { id: conversation, title: commands.conversationTitle(conversation) }, message.id), "card", `rivet:${message.id}`).catch(() => {});
+        }
+        // Your answer is broadcast first: the list's row then ends on the reply. A mark done again never replaces a newer one.
+        if (commands.setAck(answer.id, "replied below", at, true)) out.broadcast(commands.getChatMessage(answer.id)!);
+        out.broadcast(message);
+      },
+    };
+  }
+
+  // The writes a restart or a give-up cut off, held in the command store, are done again as the listener first tried them,
+  // each to the retry when it throws. One of a kind this build does not know is kept for one that does.
+  const replays: Record<string, (payload: Record<string, unknown>) => HeldWrite> = {
+    answer: (payload) => answerLine(String(payload.reply)),
+    "card-note": (payload) => cardNote({ card: String(payload.card), text: String(payload.text), at: String(payload.at), id: String(payload.id) }),
+  };
+  let held: ReturnType<CommandStore["heldWrites"]> = [];
+  try {
+    held = commands.heldWrites();
+  } catch (error) {
+    logger.error(`[conversations] held writes not read at start: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  for (const row of held) {
+    const replay = replays[row.kind];
+    let payload: unknown = null;
+    try {
+      payload = JSON.parse(row.payload);
+    } catch {
+      // Unreadable: kept, as an unknown kind is.
+    }
+    if (!replay || typeof payload !== "object" || payload === null) {
+      logger.error(`[conversations] held write ${row.key} (${row.kind}) not replayed: kept`);
+      continue;
+    }
+    const { what, run } = replay(payload as Record<string, unknown>);
+    attempt(row.key, what, run, { kind: row.kind, payload }, true);
+  }
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,26 @@ import { test } from "node:test";
 
 import { PAD_GREY, SIDE } from "../lib/clip-check.mjs";
 import { makeExec, resolveBin } from "../lib/config.mjs";
-import { blankFrame, blankImage, composite, countStretch, displayedSize, EDGE_WIDTH, edgeStripe, frameSpread, parseRate, parseStretch, parseViewport, preflight, steadyReport, stretchWarning } from "../lib/media-preflight.mjs";
+import {
+  blankFrame,
+  blankImage,
+  composite,
+  countStretch,
+  displayedSize,
+  EDGE_WIDTH,
+  edgeStripe,
+  frameSpread,
+  MOTION_FILTER,
+  motionRate,
+  parseMotion,
+  parseRate,
+  parseStretch,
+  parseViewport,
+  preflight,
+  preflightDroppingChoppy,
+  steadyReport,
+  stretchWarning,
+} from "../lib/media-preflight.mjs";
 import { run } from "../../scripts/rivet.mjs";
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "rivet-preflight-test-"));
@@ -46,8 +66,9 @@ function opaque(rgb) {
  * @param {Record<string, { codec?: string, width?: number, height?: number, pix?: string, duration?: string, format?: string,
  *   rotation?: number, rotate?: string, fps?: string }>} probe
  * @param {Record<string, Buffer>} [frames]
+ * @param {Record<string, string>} [motion] the motion pass's stderr per file name (none: nothing moves)
  */
-function fakeExec(probe, frames = {}) {
+function fakeExec(probe, frames = {}, motion = {}) {
   /** @type {string[][]} */
   const calls = [];
   /** @type {import("../lib/config.mjs").Exec} */
@@ -77,6 +98,7 @@ function fakeExec(probe, frames = {}) {
       };
     }
     const input = path.basename(args[args.indexOf("-i") + 1]);
+    if (args.includes(MOTION_FILTER)) return { stdout: "", stderr: motion[input] ?? motionLog(30, 2, () => 0.05) };
     const decoded = frames[input] ?? CONTENT;
     fs.writeFileSync(/** @type {string} */ (args.at(-1)), decoded.length === SIDE * SIDE * 3 ? opaque(decoded) : decoded);
     return { stdout: "", stderr: "" };
@@ -104,7 +126,7 @@ test("an H.264 mp4 and a png pass", async () => {
   assert.deepEqual(r, { ok: true, problems: [], warnings: [] });
   assert.ok(fake.calls.some((c) => c.includes("stream=codec_name,width,height,pix_fmt,avg_frame_rate:stream_side_data=rotation:stream_tags=rotate:format=duration,format_name")));
   const decodes = fake.calls.filter((c) => c[0] === "/fake/ffmpeg");
-  assert.equal(decodes.length, 4, "each file decoded once for the checks and once for the edge");
+  assert.equal(decodes.length, 5, "each file decoded once for the checks and once for the edge, and the video once more for its motion");
   for (const c of decodes) assert.equal(c[c.indexOf("-map") + 1], "0:v:0", "decodes the stream ffprobe probed");
 });
 
@@ -324,6 +346,54 @@ test("card add with refused media exits 5 and calls no server", async () => {
   assert.match(edit.stderr, /ffprobe not found on PATH/);
 });
 
+test("a clip refused for its frame rate alone is left out, logged, and the card goes on without it", async () => {
+  const fake = fakeExec(
+    { "choppy.mp4": { fps: "25/1" }, "slow.mp4": { fps: "15/1" }, "b.mp4": {}, "s.png": { width: 390, height: 844 }, "hevc.mp4": { codec: "hevc", fps: "15/1" } },
+    {},
+    { "choppy.mp4": repeating(25, 2) },
+  );
+  const opts = { exec: fake.exec, ffprobe: "/fake/ffprobe", ffmpeg: "/fake/ffmpeg", tmpdir: TMP };
+  const still = { role: /** @type {const} */ ("still"), file: file("s.png") };
+  const r = await preflightDroppingChoppy([still, { role: "after", file: file("choppy.mp4") }, { role: "before", file: file("b.mp4") }], opts);
+  assert.equal(r.ok, true, r.problems.join("\n"));
+  assert.deepEqual(r.files, [still], "the choppy after takes its before with it");
+  assert.equal(r.dropped.length, 2);
+  assert.match(r.dropped[0], /^left out: choppy\.mp4: 12\.5 new frames a second .* under 24/);
+  assert.equal(r.dropped[1], "left out: b.mp4, as its after was");
+  const alone = await preflightDroppingChoppy([{ role: "video", file: file("slow.mp4") }], opts);
+  assert.deepEqual([alone.ok, alone.files, alone.problems], [true, [], []], "nothing left is still no refusal");
+  assert.match(alone.dropped[0], /^left out: slow\.mp4: the file runs at 15\.00 fps/);
+  // Any other problem refuses the whole, the choppy clip with it, as before.
+  const mixed = await preflightDroppingChoppy([{ role: "video", file: file("choppy.mp4") }, { role: "video", file: file("hevc.mp4") }], opts);
+  assert.equal(mixed.ok, false);
+  assert.deepEqual(mixed.dropped, []);
+  assert.equal(mixed.problems.length, 3, mixed.problems.join("\n"));
+
+  const card = await cli(["card", "add", "cam-pick", "--ask", "Which?", "--still", file("s.png"), "--after", file("choppy.mp4")], { exec: fake.exec });
+  assert.match(card.stderr, /rivet: left out: choppy\.mp4: 12\.5 new frames a second .*; the card goes on without it/);
+  assert.doesNotMatch(card.stderr, /media refused/);
+  assert.ok(card.fetches > 0, "the card goes on to the server");
+  const check = await cli(["media", "check", file("choppy.mp4")], { exec: fake.exec });
+  assert.equal(check.code, 5, "media check itself still refuses");
+
+  // An ask's close whose only clip is left out closes with no media, its poster with it, never a refused write.
+  /** @type {{ method: string, body: unknown }[]} */
+  const writes = [];
+  const close = await cli(["ask", "close", "a-1", "done", "--note", "The new bull ride is out on the Lab", "--media", file("choppy.mp4"), "--poster", file("s.png")], {
+    exec: fake.exec,
+    fetch: async (/** @type {string} */ url, /** @type {RequestInit} */ init = {}) => {
+      writes.push({ method: init.method ?? "GET", body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify({ id: "a-1", version: 2, stage: "done", title: "Ride" }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  assert.equal(close.code, 0, close.stderr);
+  assert.match(close.stderr, /rivet: left out: choppy\.mp4: 12\.5 new frames a second/);
+  const patch = writes.find((w) => w.method === "PATCH");
+  assert.ok(patch, JSON.stringify(writes.map((w) => w.method)));
+  assert.equal(/** @type {Record<string, unknown>} */ (patch.body).doneMedia, undefined, "no media, not an empty or poster-only set");
+  assert.ok(!writes.some((w) => w.method === "PUT" || (w.method === "POST" && w.body === undefined)), "nothing was uploaded");
+});
+
 test("--skip-preflight warns and goes on to the server", async () => {
   const fake = fakeExec({});
   const r = await cli(["card", "add", "cam-pick", "--ask", "Which?", "--still", file("s.png"), "--after", file("junk.mp4"), "--skip-preflight"], { exec: fake.exec });
@@ -448,11 +518,88 @@ test("steadyReport counts showinfo's frame lines only, over the video stream's l
   assert.deepEqual(failed, { lines: [], warnings: ["v.mp4 0+1 s: ffmpeg could not count it (ffmpeg exited 1)"] });
 });
 
-test("a file under 24 fps is a warning, never a refusal", async () => {
-  const fake = fakeExec({ "slow.mp4": { fps: "15/1" }, "ntsc.mp4": { fps: "30000/1001" } });
+/**
+ * What MOTION_FILTER prints for a clip at `fps` lasting `secs`: `changed(i)` gives frame i's share of changed pixels.
+ * @param {number} fps @param {number} secs @param {(i: number) => number} changed
+ */
+function motionLog(fps, secs, changed) {
+  let out = "  Metadata:\n    comment: [Parsed_metadata_6 @ 0x1] frame:9 pts:9 pts_time:0.5\n";
+  for (let i = 1; i < fps * secs; i++)
+    out += `[Parsed_metadata_6 @ 0x6000] frame:${i - 1}    pts:${i}     pts_time:${(i / fps).toFixed(6)}\n[Parsed_metadata_6 @ 0x6000] lavfi.signalstats.YAVG=${(changed(i) * 255).toFixed(4)}\n`;
+  return out;
+}
+/** A capture at `fps` that shows a new picture every `every`th frame. @param {number} fps @param {number} every */
+const repeating = (fps, every) => motionLog(fps, 4, (i) => (i % every === 0 ? 0.3 : 0.00004));
+
+test("a file under 24 fps is refused, with the fix; 23.976 passes", async () => {
+  const fake = fakeExec({ "slow.mp4": { fps: "15/1" }, "ntsc.mp4": { fps: "24000/1001" } });
   const r = await check([{ role: "video", file: file("slow.mp4") }, { role: "video", file: file("ntsc.mp4") }], fake);
-  assert.equal(r.ok, true);
-  assert.deepEqual(r.warnings, ["slow.mp4: the file runs at 15.00 fps, under 24; it will play choppy (record at 25 fps or more)"]);
+  assert.equal(r.ok, false);
+  assert.equal(r.problems.length, 1);
+  assert.match(r.problems[0], /^slow\.mp4: the file runs at 15\.00 fps, under 24, so it plays choppy; record fixed-timestep frames .* or a CDP screencast, then encode with ffmpeg at 30 to 60 fps/);
+  assert.equal(fake.calls.filter((c) => c.includes(MOTION_FILTER)).length, 1, "a file refused for its rate is not decoded again for its motion");
+});
+
+test("motion: repeated frames at 25 fps are refused; a still clip and a smooth one pass", async () => {
+  // parseMotion reads the metadata filter's own lines only, not a tag in the input dump.
+  assert.deepEqual(parseMotion(motionLog(25, 0.12, () => 0.5)), [
+    { t: 0.04, changed: 0.5 },
+    { t: 0.08, changed: 0.5 },
+  ]);
+  assert.equal(motionRate(parseMotion(motionLog(30, 4, () => 0))), null, "nothing moves");
+  assert.equal(motionRate(parseMotion(motionLog(30, 4, (i) => (i % 15 === 0 ? 0.2 : 0)))), null, "a blink twice a second is not motion");
+  const smooth = motionRate(parseMotion(motionLog(60, 4, () => 0.02)));
+  assert.ok(smooth && Math.abs(smooth.rate - 60) < 0.01, JSON.stringify(smooth));
+  const held = motionRate(parseMotion(motionLog(30, 6, (i) => (i < 60 || i >= 120 ? 0.05 : 0))));
+  assert.ok(held && Math.abs(held.rate - 30) < 0.01 && Math.abs(held.seconds - 3.9) < 0.05, `a 2 s hold in the middle does not count: ${JSON.stringify(held)}`);
+  const paused = motionRate(parseMotion(motionLog(30, 4, (i) => (i % 37 < 30 ? 0.05 : 0))));
+  assert.ok(paused && Math.abs(paused.rate - 30) < 0.01, `a 0.27 s pause after each second of motion does not count: ${JSON.stringify(paused)}`);
+  // A capture that freezes again and again is not pausing: 14 frames, then 0.33 s frozen; 3 frames, then 0.23 s.
+  const stutter = motionRate(parseMotion(motionLog(30, 4, (i) => (i % 23 < 14 ? 0.05 : 0))));
+  assert.ok(stutter && stutter.rate < 19 && stutter.rate > 18, `a freeze every half second counts: ${JSON.stringify(stutter)}`);
+  const bursts = motionRate(parseMotion(motionLog(30, 4, (i) => (i % 9 < 3 ? 0.05 : 0))));
+  assert.ok(bursts && bursts.rate > 9.5 && bursts.rate < 11, `bursts of 3 frames count whole: ${JSON.stringify(bursts)}`);
+  const slideshow = motionRate(parseMotion(motionLog(30, 4, (i) => (i % 8 === 0 ? 0.3 : 0))));
+  assert.ok(slideshow && Math.abs(slideshow.rate - 3.75) < 0.01, `a new picture every 0.27 s counts whole: ${JSON.stringify(slideshow)}`);
+  // pts_time prints rounded: an exact 23.976 reads a hair under 24/1.001 and still passes.
+  const film = Array.from({ length: 72 }, (_, i) => ({ t: Number(((i + 1) * 1.001 / 24).toFixed(6)) + (i === 71 ? 2e-6 : 0), changed: 0.05 }));
+  const filmRate = /** @type {{ rate: number }} */ (motionRate(film)).rate;
+  assert.ok(filmRate < 24 / 1.001 - 1e-9 && filmRate > 24 / 1.001 - 1e-3, String(filmRate));
+  assert.deepEqual(
+    parseMotion(
+      "[Parsed_metadata_6 @ 0x1] frame:0 pts:NOPTS pts_time:NOPTS\n[Parsed_metadata_6 @ 0x1] lavfi.signalstats.YAVG=9\n" +
+        "\x1b[0;36m[Parsed_metadata_6 @ 0x1] \x1b[0mframe:1 pts:2 pts_time:0.066667\n\x1b[0;36m[Parsed_metadata_6 @ 0x1] \x1b[0mlavfi.signalstats.YAVG=25.5\n",
+    ),
+    [{ t: 0.066667, changed: 0.1 }],
+    "a frame with no time gives no row; colour codes are read past",
+  );
+
+  const fake = fakeExec(
+    { "choppy.mp4": { fps: "25/1" }, "still.mp4": { fps: "30/1" }, "smooth.mp4": { fps: "60/1" }, "edge.mp4": { fps: "30/1" }, "stall.mp4": { fps: "30/1" } },
+    {},
+    {
+      "choppy.mp4": repeating(25, 2),
+      "still.mp4": motionLog(30, 4, () => 0.00001),
+      "smooth.mp4": motionLog(60, 4, () => 0.01),
+      "edge.mp4": repeating(30, 1),
+      "stall.mp4": repeating(30, 8),
+    },
+  );
+  const r = await check(["choppy.mp4", "still.mp4", "smooth.mp4", "edge.mp4", "stall.mp4"].map((n) => ({ role: /** @type {const} */ ("video"), file: file(n) })), fake);
+  assert.deepEqual(r.problems.length, 2, r.problems.join("\n"));
+  assert.match(
+    r.problems[0],
+    /^choppy\.mp4: 12\.5 new frames a second over the 3\.8 s where it moves, under 24: the capture repeats frames, so it plays choppy; record fixed-timestep frames .*; Playwright recordVideo alone is not enough$/,
+  );
+  assert.match(r.problems[1], /^stall\.mp4: 3\.\d new frames a second over the 3\.5 s where it moves, under 24/, "a capture of a few frames a second is no still clip");
+  const empty = fakeExec({ "quiet.mp4": {} }, {}, { "quiet.mp4": "  Metadata:\n    encoder: Lavf\n" });
+  assert.deepEqual((await check([{ role: "video", file: file("quiet.mp4") }], empty)).problems, ["quiet.mp4: ffmpeg cannot count its new frames (it printed no frame lines to count)"], "nothing read fails closed");
+
+  const failing = async (/** @type {string} */ bin, /** @type {string[]} */ args) => {
+    if (args.includes(MOTION_FILTER)) throw Object.assign(new Error("ffmpeg exit 1"), { stderrFirstLine: "Conversion failed!" });
+    return fake.exec(bin, args);
+  };
+  assert.deepEqual((await check([{ role: "video", file: file("smooth.mp4") }], { exec: failing, calls: [] })).problems, ["smooth.mp4: ffmpeg cannot count its new frames (Conversion failed!)"], "fails closed");
 });
 
 test("media check --steady takes START+SECS with exactly one video", async () => {
@@ -462,27 +609,50 @@ test("media check --steady takes START+SECS with exactly one video", async () =>
   assert.equal((await cli(["media", "check", file("s.png"), "--steady", "0+1"], { exec: fake.exec })).code, 2);
 });
 
-test("a real clip of repeated frames warns on its steady stretch; a smooth one does not", { skip: !ffmpeg || !ffprobe ? "ffmpeg not installed" : false }, async () => {
+test("real clips: under 24 and repeated frames are refused; still and smooth pass; --steady still counts", { skip: !ffmpeg || !ffprobe ? "ffmpeg not installed" : false }, async () => {
   const exec = makeExec();
-  /** @param {string} name @param {string} vf */
-  const make = async (name, vf) => {
+  /** @param {string} name @param {string} src @param {string} vf */
+  const make = async (name, src, vf) => {
     const out = path.join(TMP, name);
-    await exec(ffmpeg, ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=decimals=2:size=160x320:rate=30:duration=3", ...vf.split(" "), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", out], { timeout: 60_000 });
+    await exec(ffmpeg, ["-v", "error", "-nostdin", "-f", "lavfi", "-i", src, "-vf", vf, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", out], { timeout: 60_000 });
     return out;
   };
-  const smooth = await make("smooth.mp4", "-vf null");
-  // Every other frame repeated: still 30 fps in the file, 15 a second new, as a capture that skipped frames.
-  const choppy = await make("choppy.mp4", "-vf fps=15,fps=30");
+  // testsrc's gradient scrolls every frame; testsrc2's picture is one held frame looped.
+  const moving = (/** @type {number} */ rate) => `testsrc=decimals=2:size=160x320:rate=${rate}:duration=3`;
+  const smooth = await make("smooth60.mp4", moving(60), "null");
+  const slow = await make("slow20.mp4", moving(20), "null");
+  // Every other frame repeated: 25 fps in the file, 12.5 a second new, as a capture that skipped frames.
+  const choppy = await make("choppy25.mp4", moving(25), "fps=12.5,fps=25");
+  const still = await make("still30.mp4", "testsrc2=size=160x320:rate=30:duration=3", "trim=end_frame=1,loop=loop=-1:size=1,trim=duration=3,setpts=N/30/TB");
+  const opts = { exec, ffprobe, ffmpeg, tmpdir: TMP };
+  for (const ok of [smooth, still]) assert.deepEqual(await preflight([{ role: "video", file: ok }], opts), { ok: true, problems: [], warnings: [] }, path.basename(ok));
+  assert.match((await preflight([{ role: "video", file: slow }], opts)).problems.join("\n"), /^slow20\.mp4: the file runs at 20\.00 fps, under 24, so it plays choppy; /);
+  assert.match((await preflight([{ role: "video", file: choppy }], opts)).problems.join("\n"), /^choppy25\.mp4: 1[23]\.\d new frames a second over the 2\.\d s where it moves, under 24: /);
+
   const deps = { exec, bin: (/** @type {string} */ name) => (name === "ffmpeg" ? ffmpeg : ffprobe) };
   const good = await cli(["media", "check", smooth, "--steady", "0.5+2"], deps);
   assert.equal(good.code, 0, good.stderr);
-  assert.match(good.stdout, /^steady smooth\.mp4 0\.5\+2 s: (5[89]|6[01]) frames \(\d+\.\d{2} fps\), (5[89]|6[01]) new$/m);
+  assert.match(good.stdout, /^steady smooth60\.mp4 0\.5\+2 s: 1(19|20|21) frames \(\d+\.\d{2} fps\), 1(19|20|21) new$/m);
   assert.doesNotMatch(good.stderr, /warning/);
   const bad = await cli(["media", "check", choppy, "--steady", "0.5+2"], deps);
-  assert.equal(bad.code, 0, "a choppy stretch warns, it does not refuse");
-  assert.match(bad.stderr, /rivet: warning: choppy\.mp4 0\.5\+2 s: 3\d of \d+ frames new \(\d+\.\d%\), under 95 in 100/);
+  assert.equal(bad.code, 5, "a choppy clip is refused before any card");
+  assert.match(bad.stderr, /rivet: choppy25\.mp4: 1[23]\.\d new frames a second/);
+  assert.match(bad.stdout, /^steady choppy25\.mp4 0\.5\+2 s: /m, "--steady still counts a refused clip");
+  assert.doesNotMatch(bad.stdout, /media ok/);
   const past = await cli(["media", "check", smooth, "--steady", "2.5+2"], deps);
   assert.match(past.stderr, /runs past the video's end/);
+  const choppyStretch = await steadyReport(choppy, [{ start: 0.5, secs: 2 }], { exec, ffprobe, ffmpeg });
+  assert.match(choppyStretch.warnings.join("\n"), /choppy25\.mp4 0\.5\+2 s: 2\d of \d+ frames new \(\d+\.\d%\), under 95 in 100/);
+
+  // A say --card asks for a yes on its video: with the video refused it is not sent at all (no server is reached).
+  const say = spawnSync(
+    process.execPath,
+    [path.join(import.meta.dirname, "../../scripts/say.mjs"), "--reply-to", "msg-ride-1", "--card", "--text", "New ride, OK?", "--video", choppy],
+    { env: { PATH: `${path.dirname(ffmpeg)}:${path.dirname(ffprobe)}:${process.env.PATH}`, HOME: TMP, RIVET_URL: "http://127.0.0.1:9", RIVET_BRIDGE_DEV: "1", RIVET_BOARD_TOKEN: "0".repeat(64) }, encoding: "utf8", timeout: 60_000 },
+  );
+  assert.equal(say.status, 5, say.stderr);
+  assert.match(say.stderr, /say: choppy25\.mp4: 1[23]\.\d new frames a second/);
+  assert.match(say.stderr, /a --card asks the owner to OK its video, and its video was refused, so he would OK what he cannot see; nothing was sent\. Re-record it at 24 or more new frames a second/);
 });
 
 test.after(() => fs.rmSync(TMP, { recursive: true, force: true }));

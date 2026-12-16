@@ -2,7 +2,7 @@ import { KNOWN_REPOS, NO_REPO } from "../../shared/repos.js";
 import { opsStatusKey } from "../../shared/ops-status-key.js";
 import type { OpsStatus } from "../../shared/ops-status.js";
 import { GITHUB_STALE_MS, isOneOff, isRed, latestMainRuns, partialCi, type ClosedPr, type GithubSnapshot, type MergedPr, type OpsResponse } from "../../shared/ops.js";
-import { newestFinished, type Schedule } from "../../shared/schedules.js";
+import { greenSince, type Schedule } from "../../shared/schedules.js";
 import { statusKeyRepo } from "../../shared/ops-status-key.js";
 
 // Stale records: a record whose item has plainly ended is set fixed by Rivet, so nothing is left saying work is under way
@@ -71,12 +71,14 @@ function ciGreen(status: OpsStatus, { github }: ClearReadings): boolean {
   return pushed !== undefined && !isRed(pushed);
 }
 
-/** Whether the schedule's latest run passed after the record began, read from a source whose last fetch worked. */
+/**
+ * Whether the schedule's latest run passed after the record began, read from a source whose last fetch worked. A job
+ * that notes when it did its work clears only on a run that did it (greenSince), not one with nothing to do.
+ */
 function scheduleGreen(status: OpsStatus, { schedules, scheduleSources }: ClearReadings): boolean {
   const found = schedules?.find((one) => opsStatusKey("schedule", one.id) === status.key);
   if (!found || scheduleSources?.some((one) => one.source === found.source && !one.ok)) return false;
-  const newest = newestFinished(found);
-  return newest?.result === "ok" && !!newest.at && after(newest.at, status.since);
+  return greenSince(found, status.since) === true;
 }
 
 /** The records to set fixed now, each with the note it is set with ("merged", "closed" or "merged or closed", or its own for a green run). */

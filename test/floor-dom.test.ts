@@ -618,7 +618,7 @@ describe("the band's one line", () => {
     expect(shown.map((one) => one.textContent!.trim()).join("")).toBe("Rivet");
   });
 
-  it("says the first of: cards waiting, a job due within the hour, a machine amber or red, Usage near its cap", async () => {
+  it("says the first of: cards waiting, a job due within the hour, a machine amber or red", async () => {
     runnerDown();
     usageNear();
     await serveAsks([job("soon", 30), job("later", 90)]);
@@ -647,12 +647,6 @@ describe("the band's one line", () => {
     expect(say()!.className).toBe("home-line-say t-bad");
 
     show();
-    usageNear();
-    changed();
-    expect(say()!.dataset.use).toBe("floor.line.usage");
-    expect(say()!.querySelector(".home-line-text")!.textContent).toBe("Usage 3.6 of 4 · near the cap");
-
-    show();
     changed();
     expect(on()).toBe(false);
     expect(lineEl().hasAttribute("inert")).toBe(true);
@@ -669,7 +663,7 @@ describe("the band's one line", () => {
     expect(el.parentElement).toBe(document.querySelector(".home-band"));
   });
 
-  it("each tap goes where the thing is: Decide, the job's own row, Machines, Usage", async () => {
+  it("each tap goes where the thing is: Decide, the job's own row, Machines", async () => {
     mount();
     deal([card("d1")]);
     say()!.click();
@@ -689,22 +683,13 @@ describe("the band's one line", () => {
     say()!.click();
     expect(kind()).toBe("page-sheet");
     expect(app.morePage).toBe("machines");
-    closeTallSheet();
-
-    show();
-    usageNear();
-    changed();
-    say()!.click();
-    expect(kind()).toBe("page-sheet");
-    expect(app.morePage).toBe("usage");
   });
 
-  it("names only machines: a phone with notifications off is Settings', so Usage near its cap still shows", () => {
-    usageNear();
+  it("names only machines: a phone with notifications off is Settings', so the line stays folded", () => {
     health.value = { configured: true, publicKey: "k", subscriptions: 0, lastRemoval: null };
     try {
       mount();
-      expect(say()!.dataset.use).toBe("floor.line.usage");
+      expect(on()).toBe(false);
     } finally {
       health.value = null;
     }
@@ -749,11 +734,11 @@ describe("the band's one line", () => {
     expect(say()!.querySelector(".home-line-text")!.textContent).toBe("ci-box-1 needs a look · 4 more");
   });
 
-  it("says near the cap only of a current Usage reading", () => {
+  it("never says Usage near its cap: the line stays folded", () => {
     usageNear();
-    opsData.ops = { ...opsData.ops!, claude: { ...opsData.ops!.claude!, stale: true } } as unknown as OpsResponse;
     mount();
     expect(on()).toBe(false);
+    expect(lineEl().querySelector('[data-use="floor.line.usage"]')).toBeNull();
   });
 
   it("gives a record's current deadline, never the first one of the pick-up ask it stands in for", async () => {

@@ -239,6 +239,13 @@ describe("the card rules", () => {
       media: { kind: "audio", clips: [{ sha256: S1, type: "audio/mpeg", label: lab.slice(0, 40) }] },
     });
     expect(both([elsewhere])[0]).toContain("card pick: 3 private links");
+    // A link on our own domain stays whole on the board, unless the text around it names it a secret.
+    const own = `https://play.example.com/operator/${["Qk7Zr2Wp9Lx4", "Vn8Tb3Hs6Jm1", "Fd5Gc0Ya_Ke-", "Ru2Xo7N"].join("")}`;
+    expect(both([card({ ask: `Forward it: ${own}` })])).toEqual([]);
+    expect(both([card({ ask: `token: ${own}` })])[0]).toContain("card pick: 1 private link");
+    expect(both([card({ ask: `Forward it: ${own} (backup token: ${own})` })])[0]).toContain("card pick: 1 private link");
+    // Inside another link it is on that link's host, so it is cut.
+    expect(both([card({ ask: `Open https://evil.example/r?u=(${own})` })])[0]).toContain("card pick: 1 private link");
   });
 
   it("checks nothing while it is off", () => {

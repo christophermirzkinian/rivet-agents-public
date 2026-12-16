@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { count, keptFromLog, readKnobCap, readRunner, report } from "../lib/chat-count.mjs";
-import { appendLine, closePass, decide, GIT_STUCK_LIMIT, GIT_TIMEOUT_MS, HEARTBEAT_FRESH_MS, parseArgs, readHeartbeat, realIo, stance, takeLock, writeAtomic, writeHeartbeat } from "../lib/chats-close.mjs";
+import { appendLine, closePass, decide, GIT_STUCK_LIMIT, GIT_TIMEOUT_MS, HEARTBEAT_FRESH_MS, parseArgs, parsePs, readHeartbeat, realIo, shellFrom, signInFrom, stance, takeLock, writeAtomic, writeHeartbeat } from "../lib/chats-close.mjs";
 
 const NOW = Date.parse("2026-11-22T10:00:00Z");
 const HOUR = 3600_000;
@@ -56,6 +56,50 @@ test("every earlier keep rule still holds, in its order", () => {
   assert.equal(decide(chat({ git: { ...chat().git, unpushed: true } }), ctx({ merged: new Map([["o/r", new Set(["abc"])]]) })).verdict, "close");
   assert.equal(keep({}, { openPrs: new Map() }), "open-pr-unknown");
   assert.equal(keep({ signIn: "qemu-system" }), "owner-sign-in (qemu-system)");
+});
+
+test("a process is a tree's by its cwd, its program, an interpreter's script or an option's value inside it, never by a path quoted in a prompt or argument", () => {
+  const tree = "/w/ws/fix-1";
+  const run = (/** @type {string} */ ps, /** @type {[number, string][]} */ cwds = []) => [parsePs(ps), new Map(cwds)];
+  const shell = (/** @type {string} */ ps, /** @type {[number, string][]} */ cwds = []) => shellFrom(tree, ...run(ps, cwds));
+  const child = "11 10 /bin/zsh -c pnpm test";
+  const away = /** @type {[number, string][]} */ ([[10, "/w/ws/other"], [11, "/w/ws/other"]]);
+  // Another chat's Claude quoting the tree in its prompt, in any spelling, holds nothing.
+  for (const line of [
+    `claude -p read ${tree}/notes.md and fix it`,
+    `claude --dangerously-skip-permissions --session-id u run git -C ${tree} log and report`,
+    `claude -p review it: git -C ${tree} diff origin/main...HEAD`,
+    `claude -p git -C ${tree} log and report`,
+    `/bin/zsh -c ls ${tree}`,
+    `claude --verbose --session-id u check --cwd ${tree} and --cwd=${tree}/app`,
+    `node /opt/claude/cli.js -p read ${tree}/notes.md`,
+    `tail -f ${tree}/log`,
+    `/w/ws/fix-10/node_modules/.bin/vite --port 5173`,
+    `runner --cwd /w/ws/fix-10 go`,
+    `node /w/ws/fix-10/x.mjs`,
+  ]) assert.equal(shell(`10 1 ${line}\n${child}`, away), "", line);
+  assert.equal(shell(`10 1 claude --resume abc\n${child}`, [[10, "/w/ws/fix-10"]]), "");
+  // The tree's own work counts: by cwd, program, an interpreter's script, or an option's value.
+  assert.equal(shell(`10 1 claude --resume abc\n${child}`, [[10, `${tree}/sub`]]), "pnpm test");
+  assert.equal(shell(`10 1 claude --resume abc\n${child}`, [[10, tree]]), "pnpm test");
+  for (const line of [
+    `${tree}/bin/server --port 5173`,
+    `node ${tree}/node_modules/vite/bin/vite.js --port 5173`,
+    `/bin/sh ${tree}/node_modules/.bin/vite --port 5173`,
+    `node --enable-source-maps --require dotenv/config ${tree}/scripts/migrate.mjs`,
+    `bash ${tree}/x.sh`,
+    `bash -e ${tree}/x.sh`,
+    `python3 -u ${tree}/run.py`,
+    `runner --cwd ${tree} go`,
+    `runner --cwd=${tree}/app go`,
+    `git -C ${tree} status`,
+  ]) assert.equal(shell(`10 1 ${line}\n${child}`, away), "pnpm test", line);
+  assert.equal(shell(`10 1 /bin/sh -c ${tree}/start.sh`, away), `${tree}/start.sh`); // a shell running the tree's script is itself the tree's
+  const signIn = (/** @type {string} */ ps, /** @type {[number, string][]} */ cwds = []) => signInFrom(tree, ...run(ps, cwds));
+  const browser = "11 10 /opt/chromium/chrome --headless";
+  assert.equal(signIn(`10 1 claude -p open ${tree}/page.html\n${browser}`, [[10, "/w/ws/other"]]), "");
+  assert.equal(signIn(`10 1 node x.mjs\n${browser}`, [[10, tree]]), "chrome");
+  assert.equal(signIn(`10 1 /bin/sh ${tree}/node_modules/.bin/playwright test --headed\n${browser}`, away), "sh"); // the shim's own line names playwright
 });
 
 test("the bridge closes only on mode bridge with its switch on; the cron stands aside for a fresh heartbeat", () => {

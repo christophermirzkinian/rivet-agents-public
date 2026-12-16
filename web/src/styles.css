@@ -667,6 +667,12 @@ a {
   pointer-events: none;
 }
 
+/* Over an open sheet too, as with the cards pill: Chat's "Tap to hear" is read, and tapped, where it shows, never on
+   the backdrop that closes Chat. */
+html:has(.sheet-backdrop) .toasts {
+  z-index: 48;
+}
+
 .toast {
   position: relative;
   overflow: hidden;

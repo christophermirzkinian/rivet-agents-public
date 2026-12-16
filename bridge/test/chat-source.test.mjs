@@ -55,6 +55,15 @@ test("submitState: rules that are not the box, or a box half drawn, are never co
   assert.equal(submitState([RULE, "a table in the output", RULE, "more output"], line), "unknown");
 });
 
+test("submitState reads a box whose top rule carries the chat's name (Claude Code 2.1.346) as a plain one", () => {
+  const line = "From the owner: look at the board please";
+  // The top rule as captured from a --name chat; the bottom rule stays plain.
+  const named = (input) => SCREEN(input).map((row, at) => (at === 1 ? `${"─".repeat(102)} capname-2.1.346 ─` : row));
+  for (const input of ["", line, "[Pasted text #1 +3 lines]"]) assert.equal(submitState(named(input), line), submitState(SCREEN(input), line), input);
+  assert.equal(submitState(named(line), line), "in-input");
+  assert.equal(submitState(named(""), line), "submitted");
+});
+
 /**
  * A runner whose CLI answers from `screens` (one per read, the last repeated).
  * @param {{ rows?: object[], screens?: string[][] }} [o]

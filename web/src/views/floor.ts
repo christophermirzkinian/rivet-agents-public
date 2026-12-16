@@ -127,7 +127,7 @@ export function line(): HTMLElement {
 const HOUR_MS = 60 * 60 * 1000;
 
 export interface Said {
-  key: "offline" | "cards" | "due" | "machine" | "usage";
+  key: "offline" | "cards" | "due" | "machine";
   tone: "cards" | "due" | "warn" | "bad";
   /** The part never cut: the time of a job due. */
   lead: string | null;
@@ -150,7 +150,7 @@ export function alerts(): Said[] {
   return [{ key: "offline", tone: "warn", lead: null, text, label: text, open: null }];
 }
 
-/** The one thing the line says, the first of: cards waiting, a job due within the hour, a machine amber or red, Usage near its cap. */
+/** The one thing the line says, the first of: cards waiting, a job due within the hour, a machine amber or red. */
 function said(now: number): Said | null {
   const n = askingCards().length;
   if (n)
@@ -182,11 +182,7 @@ function said(now: number): Said | null {
     const text = `${first.title} needs a look${total > 1 ? ` · ${total - 1} more` : ""}`;
     return { key: "machine", tone: first.tone, lead: null, text, label: `${text}, open Machines`, open: () => goSheet("machines") };
   }
-  // An old reading is the notices' to say: near the cap is said only of a current one.
-  const claude = opsData.ops?.claude ?? null;
-  const week = claude && !ops.usageStale(claude) ? ops.weekTotal(claude.limits) : null;
-  if (week && week.tone !== "ok")
-    return { key: "usage", tone: week.tone, lead: null, text: `Usage ${week.n} ${week.of} · near the cap`, label: `Usage, Claude ${week.text}, open Usage`, open: () => goSheet("usage") };
+  // Usage near its cap is no longer said here: the menu's Usage tile still colours it amber or red, and Usage says it.
   return null;
 }
 

@@ -34,7 +34,7 @@ function json(data: unknown, status = 200): Response {
 class FakeUtterance {
   voice: FakeVoice | null = null;
   lang = "";
-  onerror: (() => void) | null = null;
+  onerror: ((event: { error: string }) => void) | null = null;
   constructor(readonly text: string) {}
 }
 
@@ -354,6 +354,227 @@ describe("Read-aloud", () => {
     };
     expect(() => v.say("One.")).not.toThrow();
     expect(document.body.textContent).toBe("");
+  });
+
+  describe("a line refused before any tap (Android Chrome's not-allowed)", () => {
+    /** Every utterance the phone was handed since `from` fails as Chrome fails one made before a tap. */
+    const refuse = (from = 0) => {
+      for (const utterance of uttered.slice(from)) utterance.onerror?.({ error: "not-allowed" });
+    };
+    const reasons: string[] = [];
+    const listen = (event: Event) => reasons.push((event as CustomEvent<string>).detail);
+    beforeEach(() => {
+      reasons.length = 0;
+    });
+    afterEach(() => {
+      window.removeEventListener("rivet:voice-silent", listen);
+    });
+    const tap = () => document.dispatchEvent(new Event("pointerup"));
+
+    it("is said on the next tap, after the voice is unlocked inside it, and says why once", async () => {
+      const { voice: v } = await load();
+      window.addEventListener(v.SILENT_EVENT, listen);
+      v.say("Merged and on the site.");
+      refuse();
+      expect(reasons).toEqual(["tap"]);
+      uttered = [];
+      tap();
+      expect(uttered.map((utterance) => utterance.text)).toEqual(["", "Merged and on the site."]);
+      tap();
+      expect(uttered).toHaveLength(2);
+    });
+
+    it("keeps only the newest refused line", async () => {
+      const { voice: v } = await load();
+      v.say("First.");
+      refuse();
+      v.say("Second.");
+      refuse(1);
+      uttered = [];
+      tap();
+      expect(said().map((utterance) => utterance.text)).toEqual(["Second."]);
+    });
+
+    it("holds a long line whole, once, however many of its pieces fail", async () => {
+      const { voice: v } = await load();
+      window.addEventListener(v.SILENT_EVENT, listen);
+      const long = `${"A sentence of words. ".repeat(20)}End.`;
+      v.say(long);
+      expect(uttered.length).toBeGreaterThan(1);
+      refuse();
+      expect(reasons).toEqual(["tap"]);
+      uttered = [];
+      tap();
+      expect(said().map((utterance) => utterance.text).join(" ")).toBe(long.trim());
+    });
+
+    it("drops a refused line still unsaid after two minutes", async () => {
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      const { voice: v } = await load();
+      v.say("Stale by then.");
+      refuse();
+      now.mockReturnValue(1_000_000 + v.HELD_MS + 1);
+      uttered = [];
+      tap();
+      expect(said()).toEqual([]);
+    });
+
+    it("says a refused line tapped for at exactly two minutes", async () => {
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      const { voice: v } = await load();
+      v.say("Just in time.");
+      refuse();
+      now.mockReturnValue(1_000_000 + v.HELD_MS);
+      uttered = [];
+      tap();
+      expect(said().map((utterance) => utterance.text)).toEqual(["Just in time."]);
+    });
+
+    it("stop drops a refused line, so a tap after read-aloud goes off says nothing", async () => {
+      const { voice: v } = await load();
+      v.say("Not after Off.");
+      refuse();
+      v.stopVoice();
+      uttered = [];
+      tap();
+      expect(said()).toEqual([]);
+    });
+
+    it("a refusal that lands after stop holds nothing", async () => {
+      const { voice: v } = await load();
+      window.addEventListener(v.SILENT_EVENT, listen);
+      v.say("Private reply.");
+      v.stopVoice();
+      refuse();
+      uttered = [];
+      tap();
+      expect(said()).toEqual([]);
+      expect(reasons).toEqual([]);
+    });
+
+    it("a line refused again on its replay keeps its first two minutes", async () => {
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      const { voice: v } = await load();
+      v.say("Asked at the start.");
+      refuse();
+      now.mockReturnValue(1_000_000 + v.HELD_MS - 1_000);
+      const from = uttered.length;
+      tap();
+      refuse(from);
+      now.mockReturnValue(1_000_000 + v.HELD_MS + 1);
+      uttered = [];
+      tap();
+      expect(said()).toEqual([]);
+    });
+
+    it("keeps the newest line asked for, whichever refusal lands last", async () => {
+      const { voice: v } = await load();
+      v.say("First.");
+      v.say("Second.");
+      uttered[1]!.onerror?.({ error: "not-allowed" });
+      uttered[0]!.onerror?.({ error: "not-allowed" });
+      uttered = [];
+      tap();
+      expect(said().map((utterance) => utterance.text)).toEqual(["Second."]);
+    });
+
+    it("a line that waited for the voice list keeps the time it was asked for", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      voices = [];
+      const { voice: v } = await load();
+      v.say("Asked before the list.");
+      now.mockReturnValue(1_004_000);
+      synth.list([voice("Lee", "en-AU")]);
+      refuse();
+      now.mockReturnValue(1_000_000 + v.HELD_MS + 1);
+      uttered = [];
+      tap();
+      expect(said()).toEqual([]);
+    });
+
+    it("never holds an older line refused after a newer one was said", async () => {
+      const { voice: v } = await load();
+      v.say("Older.");
+      v.say("Newer.");
+      const [older, newer] = uttered;
+      newer!.onerror?.({ error: "not-allowed" });
+      uttered = [];
+      tap();
+      expect(said().map((utterance) => utterance.text)).toEqual(["Newer."]);
+      older!.onerror?.({ error: "not-allowed" });
+      uttered = [];
+      tap();
+      expect(said()).toEqual([]);
+    });
+
+    it("a tap while the voice list is briefly empty says the line once the list is back", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const { voice: v } = await load();
+      v.say("Wait for the list.");
+      refuse();
+      voices = [];
+      uttered = [];
+      tap();
+      expect(said()).toEqual([]);
+      synth.list([voice("Lee", "en-AU")]);
+      expect(said().map((utterance) => utterance.text)).toEqual(["Wait for the list."]);
+    });
+
+    it("any other failure is skipped, never held, and says nothing", async () => {
+      const { voice: v } = await load();
+      window.addEventListener(v.SILENT_EVENT, listen);
+      v.say("Interrupted.");
+      for (const utterance of uttered) utterance.onerror?.({ error: "interrupted" });
+      uttered = [];
+      tap();
+      expect(said()).toEqual([]);
+      expect(reasons).toEqual([]);
+    });
+  });
+
+  it("says why it stayed silent when the phone lists no English voice", async () => {
+    phoneLanguage = "de-DE";
+    voices = [voice("Anna", "de-DE")];
+    const { voice: v } = await load();
+    const reasons: string[] = [];
+    const listen = (event: Event) => reasons.push((event as CustomEvent<string>).detail);
+    window.addEventListener(v.SILENT_EVENT, listen);
+    v.say("Anyone there?");
+    window.removeEventListener(v.SILENT_EVENT, listen);
+    expect(reasons).toEqual(["no-voice"]);
+    expect(uttered).toEqual([]);
+  });
+
+  it("says why it stayed silent when the phone lists no voice at all by the end of the wait", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    voices = [];
+    const { voice: v } = await load();
+    const reasons: string[] = [];
+    const listen = (event: Event) => reasons.push((event as CustomEvent<string>).detail);
+    window.addEventListener(v.SILENT_EVENT, listen);
+    v.say("Is anyone listening?");
+    await vi.advanceTimersByTimeAsync(v.VOICES_WAIT_MS - 1);
+    expect(reasons).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2);
+    window.removeEventListener(v.SILENT_EVENT, listen);
+    expect(reasons).toEqual(["no-voice"]);
+    expect(uttered).toEqual([]);
+  });
+
+  it("a later line does not restart the wait for the voice list", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    voices = [];
+    const { voice: v } = await load();
+    const reasons: string[] = [];
+    const listen = (event: Event) => reasons.push((event as CustomEvent<string>).detail);
+    window.addEventListener(v.SILENT_EVENT, listen);
+    v.say("First while empty.");
+    await vi.advanceTimersByTimeAsync(v.VOICES_WAIT_MS - 1_000);
+    v.say("Second while empty.");
+    await vi.advanceTimersByTimeAsync(1_001);
+    window.removeEventListener(v.SILENT_EVENT, listen);
+    expect(reasons).toEqual(["no-voice"]);
   });
 
   it("unlocks iOS with one empty utterance, once", async () => {

@@ -152,7 +152,7 @@ const CONTROLS: UsageId[] = [
     ["floor.line.cards", "Band line: cards wait", { added: "2026-11-04" }],
     ["floor.line.due", "Band line: a job due within the hour", { added: "2026-11-04" }],
     ["floor.line.machine", "Band line: a machine needs a look", { added: "2026-11-04" }],
-    ["floor.line.usage", "Band line: Usage near its cap", { added: "2026-11-04" }],
+    ["floor.line.usage", "Band line: Usage near its cap", { added: "2026-11-04", removed: "2026-12-14" }],
     ["floor.dock.decide", "Dock: Decide"],
     ["floor.dock.rivet", "Dock: Rivet"],
     ["floor.list.close", "Close a Floor list"],

@@ -1,12 +1,14 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { PushSender } from "../src/server/push.js";
-import { BOARD_MEDIA, redactBody, redactId, redactText, redactUrl, SAY_MEDIA } from "../src/server/redact.js";
+import { BOARD_MEDIA, keepingOwnLinks, redactBody, redactId, redactText, redactUrl, replyForOthers, SAY_MEDIA, withoutOwnLinks } from "../src/server/redact.js";
 import type { PushSubscriptionRow } from "../src/server/store.js";
 import { bearer, BOARD_TOKEN, browser, EXAMPLE_BOARD, putBoard, startServer, type TestServer } from "./helpers.js";
+import { BRIDGE_TOKEN, revOf } from "./helpers.js";
 
 // Made-up secret shapes only, built at run time so no token shape sits in the source.
 const GH = "gh" + "p_" + "Zq9".repeat(12);
@@ -233,5 +235,110 @@ describe("what the board token writes is stored and pushed redacted", () => {
   it("refuses a secret in an id-like field instead of storing it", async () => {
     expect((await post("/api/bridge/say", { text: "hi", replyTo: GH })).status).toBe(400);
     expect(leaked(stored())).toEqual([]);
+  });
+
+  it("keeps a link on our own domain whole in a say the owner reads, and still takes a token out beside it", async () => {
+    // A made-up access token, as an operator's onboarding link carries one.
+    const token = ["Qk7Zr2Wp9Lx4", "Vn8Tb3Hs6Jm1", "Fd5Gc0Ya_Ke-", "Ru2Xo7N"].join("");
+    const link = `https://play.example.com/operator/${token}`;
+    const said = await post("/api/bridge/say", { text: `Forward to the operator: ${link} (old key ${GH})` });
+    expect(said.status).toBe(201);
+    const board = await (await fetch(`${server.base}/api/board`, { headers: { cookie } })).text();
+    expect(board).toContain(link);
+    expect(leaked(board)).toEqual([]);
+    // A later board write reads the stored say again and keeps the link.
+    const now = server.app.store.getBoard()!;
+    expect((await putBoard(server.base, { ...now.board, needs: now.board.needs })).status).toBe(200);
+    expect(await (await fetch(`${server.base}/api/board`, { headers: { cookie } })).text()).toContain(link);
+    expect(leaked(stored())).toEqual([]);
+    // Every other reader keeps taking it out: the memo of the board's reading answers for none of them.
+    expect(redactText(link)).not.toContain(token);
+    expect(redactText(link, { keepOwnLinks: true })).toBe(link);
+    expect(redactText(link)).not.toContain(token);
+    expect(redactBody({ text: link }, BOARD_MEDIA).text).not.toContain(token);
+    // The titlers' models read the board's words too, and get them by default: a say that opens a thread, and a
+    // row's words queued for a short title.
+    expect((await post("/api/bridge/say", { text: `Onboarding: ${link}`, new: true })).status).toBe(201);
+    const db = new DatabaseSync(join(server.dataDir, "rivet.sqlite"));
+    db.prepare("INSERT INTO short_titles (hash, text, queued_at) VALUES (?, ?, ?)").run("f".repeat(64), `Onboarding: ${link}`, new Date().toISOString());
+    db.close();
+    // The owner's line too: an answer copies the card's title, own link and all, into a line of his.
+    const owner = await fetch(`${server.base}/api/chat`, { method: "POST", headers: browser(cookie), body: JSON.stringify({ clientId: "c-own-link", text: `Approved: ${link}` }) });
+    expect(owner.status).toBe(202);
+    for (const path of ["/api/bridge/threads/untitled", "/api/bridge/short-titles"]) {
+      const sent = await (await fetch(`${server.base}${path}`, { headers: bearer(BRIDGE_TOKEN) })).text();
+      expect(sent).toContain("Onboarding: https:[redacted]");
+      expect(sent).not.toContain(token);
+    }
+    // What leaves the board for the bridge (a reply's snapshot) loses the token, a link button's address too, and nothing
+    // else; read the default way whatever scope it runs in.
+    const reply = { id: "r-1", itemTitle: `Onboard ${link}`, item: { title: `Onboard ${link}`, headSha: "a".repeat(40), links: [{ label: "Open", url: link }] }, choice: "Yes" };
+    expect(JSON.stringify(withoutOwnLinks(reply))).not.toContain(token);
+    expect(JSON.stringify(keepingOwnLinks(() => withoutOwnLinks(reply)))).not.toContain(token);
+    expect(withoutOwnLinks(reply)).toMatchObject({ id: "r-1", item: { headSha: "a".repeat(40), links: [{ label: "Open" }] }, choice: "Yes" });
+    expect(withoutOwnLinks(reply).itemTitle).toMatch(/^Onboard https:\[redacted/);
+    expect(withoutOwnLinks({ url: "https://github.com/rivet/x/pull/12" })).toEqual({ url: "https://github.com/rivet/x/pull/12" });
+    const nestedButton = `https://evil.example/r?https://play.example.com/operator/${token}`;
+    expect(keepingOwnLinks(() => withoutOwnLinks({ url: nestedButton }))).toEqual({ url: "https://evil.example/r" });
+    // Our host written another way still opens our page, so its token goes too.
+    for (const written of ["play.example.com/operator/\n", "play.example%2ecom/operator/", `play.example${String.fromCodePoint(0x3002)}com/operator/`, "play.example.com/operator/\t", "play.example.com./operator/\n", `${"play.example.com".toUpperCase()}:443/operator/%0A`]) {
+      expect(JSON.stringify(withoutOwnLinks({ links: [{ label: "Open", url: `https://${written}${token}` }] }))).not.toContain(token.slice(0, 12));
+    }
+    // A token written in escapes, wholly, in part, twice over or split by an escaped space, reads as one word.
+    const escaped = (text: string, every: number) => Array.from(text, (char, at) => (at % every === 0 ? `%${char.charCodeAt(0).toString(16).padStart(2, "0")}` : char)).join("");
+    for (const path of [escaped(token, 1), escaped(token, 10), escaped(token, 1).replaceAll("%", "%25"), `${token.slice(0, 20)}%20${token.slice(20)}`]) {
+      const out = JSON.stringify(withoutOwnLinks({ url: `https://play.example.com/operator/${path}` }));
+      expect(out).not.toContain(path.slice(0, 12));
+      expect(decodeURIComponent(decodeURIComponent(out)).replaceAll(" ", "")).not.toContain(token.slice(0, 12));
+    }
+    expect(withoutOwnLinks({ url: "https://play.example.com/banner" })).toEqual({ url: "https://play.example.com/banner" });
+    expect(withoutOwnLinks({ url: "https://play.example.com/r/racing?tab=1#top" })).toEqual({ url: "https://play.example.com/r/racing?tab=1#top" });
+    // Only plain short words stay: a malformed escape, invisible letters or a token in the query or fragment go too.
+    const filler = "%E3%85%A4";
+    for (const tail of [`${escaped(token, 1).replaceAll("%", "%25")}%25`, `${filler}${token.slice(0, 15)}${filler}${token.slice(15, 30)}${filler}${token.slice(30)}`, `x?k=${token}`, `x#${token}`]) {
+      const out = withoutOwnLinks({ url: `https://play.example.com/operator/${tail}` }).url;
+      expect(out).toMatch(/^https:\/\/play\.example\.com\/(operator\/.*\[redacted\])?/);
+      expect(decodeURIComponent(out.replaceAll("%25", "%"))).not.toContain(token.slice(0, 10));
+    }
+    // The owner's own words in an answer go as he typed them; only what it copied from the card loses the link.
+    const answer = replyForOthers({ ...reply, text: `send it on: ${link}` });
+    expect(answer.text).toBe(`send it on: ${link}`);
+    expect(answer.itemTitle).not.toContain(token);
+  });
+
+  it("serves an answer to the board token as the bridge's reply event carries it, and whole to the owner", async () => {
+    const token = ["Wm4Qz8Rk1Tn6", "Yb3Lp7Xc2Vf9", "Hd0Js5Ga_Ne-", "Ku6Po1M"].join("");
+    const link = `https://play.example.com/operator/${token}`;
+    const card = { id: "onboard-op", kind: "approval", title: `Onboard ${link}`, ask: "Send the operator this link?" };
+    expect((await putBoard(server.base, { ...EXAMPLE_BOARD, needs: [...EXAMPLE_BOARD.needs, card] })).status).toBe(200);
+    const made = await fetch(`${server.base}/api/replies`, {
+      method: "POST",
+      headers: browser(cookie),
+      body: JSON.stringify({ clientId: "client-own-link", itemId: "onboard-op", rev: await revOf(server.base, cookie, "onboard-op"), decision: "approve", text: `done, ${link}` }),
+    });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const { id } = (await made.json()) as { id: string };
+    const asRivet = (await (await fetch(`${server.base}/api/replies/${id}`, { headers: bearer(BOARD_TOKEN) })).json()) as { itemTitle: string; text: string };
+    expect(asRivet.itemTitle).not.toContain(token);
+    expect(asRivet.text).toBe(`done, ${link}`);
+    const listed = await (await fetch(`${server.base}/api/replies?limit=10`, { headers: bearer(BOARD_TOKEN) })).text();
+    expect(listed.split(token).length - 1).toBe(1);
+    const handled = (await (await fetch(`${server.base}/api/replies/${id}/handled`, { method: "POST", headers: bearer(BOARD_TOKEN) })).json()) as { itemTitle: string };
+    expect(handled.itemTitle).toBe(asRivet.itemTitle);
+    const asOwner = (await (await fetch(`${server.base}/api/replies/${id}`, { headers: { cookie } })).json()) as { itemTitle: string };
+    expect(asOwner.itemTitle).toBe(`Onboard ${link}`);
+  });
+
+  it("cuts an own link read out of another link's query, and cuts long runs in linear time", () => {
+    const token = ["Pz3Kq8Wn1Xr6", "Tc9Lm4Vb7Hd2", "Gs5Fj0Ya_Qe-", "Nu8Ro3B"].join("");
+    const nested = `https://evil.example/r?https://play.example.com/operator/${token}`;
+    expect(keepingOwnLinks(() => redactUrl(nested))).toBe("https://evil.example/r");
+    const own = `https://play.example.com/operator/${token}`;
+    expect(keepingOwnLinks(() => redactText(`Open ${own}`))).toBe(`Open ${own}`);
+    const blob = "x".repeat(20000);
+    const started = performance.now();
+    expect(withoutOwnLinks(blob)).toBe(blob);
+    expect(withoutOwnLinks(`${blob} ${own}`)).not.toContain(token);
+    expect(performance.now() - started).toBeLessThan(500);
   });
 });

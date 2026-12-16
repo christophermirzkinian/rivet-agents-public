@@ -63,7 +63,7 @@ export const CANNOT = Object.freeze({
  * @typedef {"mac" | "github"} Source
  * @typedef {{ id: string, source: Source, name: string, what: string, when: string, group: Group, on: boolean,
  *   lastRun: LastRun | null, runs?: RecentRun[], nextRun: string | null, toggle: Toggle, work?: Work,
- *   loaded?: string, firstDue?: string }} Schedule
+ *   loaded?: string, firstDue?: string, worked?: string | null }} Schedule
  * @typedef {{ up: string, seen: string, at?: string, slot?: string }} Work a reader job's passes and last real work (readerWork)
  * @typedef {{ source: Source, ok: boolean, at: string | null, error?: string }} SourceState
  * @typedef {import("../config.mjs").Exec} Exec
@@ -124,7 +124,7 @@ function logWritten(plist) {
   return newest || null;
 }
 
-const READER_LABEL_RE = /^com\.rivet\.reader-(.+)$/;
+const READER_LABEL_RE = /^dev\.rivet-agents\.reader-(.+)$/;
 const WORK_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const WORK_SLOT_RE = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d$/;
 /** A work file is a few hundred bytes: anything bigger, or no plain file (a FIFO would block the read), is none. */
@@ -176,11 +176,39 @@ function readerWork(label, readersDir, works) {
   return work;
 }
 
+const WORKED_LABEL_RE = /^dev\.rivet-agents\.([a-z0-9][a-z0-9-]{0,63})$/;
+
+/** The Mac jobs that note when a run did their work; the server's NOTES_WORK_IDS. */
+export const NOTES_WORK = new Set(["dev.rivet-agents.daily-post"]);
+
+/**
+ * When a Mac job last did its work, from the `<job>.worked.json` (`{ "at": <ISO time> }`) it writes at the end of an ok
+ * run that did it: a job that exits 0 with nothing to do, such as Daily Post between its post times, did not reach
+ * the step a failure was in, so the server clears that failure's record only after a run that did (shared/schedules.ts
+ * greenSince). Null with no file, one that is no small plain file, or no valid time in it: for a job in NOTES_WORK,
+ * no run has done its work yet.
+ * @param {string} label @param {string} readersDir @returns {string | null}
+ */
+export function jobWorked(label, readersDir) {
+  const job = WORKED_LABEL_RE.exec(label)?.[1];
+  if (!job) return null;
+  const file = path.join(readersDir, `${job}.worked.json`);
+  try {
+    const stat = statSync(file);
+    if (!stat.isFile() || stat.size > WORK_MAX_BYTES) return null;
+    const at = JSON.parse(readFileSync(file, "utf8"))?.at;
+    return typeof at === "string" && WORK_AT_RE.test(at) && Number.isFinite(Date.parse(at)) ? iso(at) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * launchd keeps a job's run count since it was loaded and its last exit status. A count that moved since the last one
  * seen is a finished run, timed when it was seen: a log's write time can't stand in, as some jobs never write theirs.
  * - A count more than one up means runs went by unseen: an "unknown" run goes in before it, so no streak spans them.
- * - A count that went down is a reload or a restart, and the run after it is a new one.
+ * - A count that went down is a reload or a restart, and the run after it is a new one; above 1, the runs since the
+ *   reload before it went by unseen, so an "unknown" run goes in before it too.
  * - A job seen for the first time has no known finish time, so that run is "unknown" too.
  * @param {Map<string, MacHistory>} history @param {string} label
  * @param {{ pid: number | null, runs: number | null, exit: number | null, signal: string | null } | null} state @param {number} now
@@ -200,6 +228,7 @@ function macRuns(history, label, state, now) {
   /** @type {RecentRun[]} */
   const added = [{ id: clip(`${count}:${state.exit}@${at}`, 120), at, result }];
   if (seen && count > seen.count + 1) added.push({ id: clip(`missed:${seen.count + 1}-${count - 1}@${at}`, 120), at: /** @type {string} */ (iso(now - 1)), result: "unknown" });
+  else if (seen && count < seen.count && count > 1) added.push({ id: clip(`missed:1-${count - 1}@${at}`, 120), at: /** @type {string} */ (iso(now - 1)), result: "unknown" });
   const runs = [...added, ...(seen?.runs ?? [])].slice(0, MAX_RECENT_RUNS);
   history.set(label, { count, runs });
   return runs;
@@ -313,6 +342,8 @@ export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = proc
     if (on && sched.calendar) nextRun = iso(nextCalendar(sched.calendar, now));
     else if (on && sched.interval && written && written + sched.interval * 1000 > now) nextRun = iso(written + sched.interval * 1000);
     const work = readerWork(label, readersDir, works);
+    // A job that notes its work sends null until a run has done it, so no green run before then clears its record.
+    const worked = NOTES_WORK.has(label) && sched.group !== "always-on" ? jobWorked(label, readersDir) : undefined;
     out.push({
       id: `mac:${label}`,
       source: "mac",
@@ -324,6 +355,7 @@ export async function collectMac({ exec, now, agentsDir = AGENTS_DIR, uid = proc
       lastRun,
       ...(runs ? { runs } : {}),
       ...(work ? { work } : {}),
+      ...(worked !== undefined ? { worked } : {}),
       ...(loaded ? { loaded } : {}),
       ...(firstDue ? { firstDue } : {}),
       nextRun,

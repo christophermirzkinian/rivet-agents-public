@@ -12,7 +12,8 @@
 //                                closed. --no-report leaves it off; a chat named as the main agent never gets it
 //   ls [--json]                  every chat and whether its session is alive, dead (its agent exited) or gone
 //   send <chat> --text <t> | --text-file <f|->
-//                                types the text, then Enter
+//                                types the text, then Enter. A Claude chat started in the last minute that shows a
+//                                menu, prompt or dialog is sent nothing (exit 1)
 //   interrupt <chat>             Escape
 //   read <chat> [--lines N]      the last N lines of its screen
 //   close <chat>                 ends its own process group and session; it is finished, and its report moves to read/.
@@ -70,7 +71,11 @@ const one = (args, what) => {
   return args[0];
 };
 
-export async function main(argv = process.argv.slice(2), { ctx = runner.context(), cwd = process.cwd(), out = (line) => console.log(line) } = {}) {
+// A send to a chat just started: the runner refuses a menu screen (exit 1), and reads the box back this long after the
+// Enter, logging text Claude kept (never keyed).
+const SEND_CHECK_MS = 2_000;
+
+export async function main(argv = process.argv.slice(2), { ctx = runner.context({ sendCheckMs: SEND_CHECK_MS }), cwd = process.cwd(), out = (line) => console.log(line) } = {}) {
   if (argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
     out(HELP);
     return 0;

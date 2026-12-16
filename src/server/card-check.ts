@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { MERGE_READY } from "../shared/answers.js";
 import type { Need } from "../shared/board.js";
 import type { CardChecker } from "../shared/card-check.js";
-import { redactText, redactUrl } from "./redact.js";
+import { BOARD_READS, keepingOwnLinks, redactText, redactUrl } from "./redact.js";
 
 // The card checker (Settings › Behaviours): each card a chat posts through the board token is checked before it is
 // stored. A rule set to block refuses the write, one set to warn lets it through with a warning; the posting chat
@@ -149,10 +149,24 @@ function texts(need: Need): string[] {
   ].filter((value): value is string => typeof value === "string");
 }
 
-/** Links the card cannot carry whole: the redactor would cut them, so the owner would get a broken one. */
+/**
+ * Links the card cannot carry whole: the redactor would cut them, so the owner would get a broken one. Read as the board
+ * reads a card (`BOARD_READS`), so a link on our own domain, which the board keeps whole, is no private link.
+ */
 function links(need: Need): string[] {
-  const inText = texts(need).flatMap((text) => text.match(URL_IN_TEXT) ?? []).filter((url) => redactText(url) !== url).length;
-  const buttons = (need.links ?? []).filter((link) => redactUrl(link.url) !== link.url).length;
+  // Each text read whole, as the board reads it, so a link after a secret's name (`token: <link>`) counts as cut.
+  const inText = texts(need).flatMap((text) => {
+    const read = redactText(text, BOARD_READS);
+    // By count of the links found: one copy cut and another kept is still a cut link.
+    const left: string[] = read.match(URL_IN_TEXT) ?? [];
+    return (text.match(URL_IN_TEXT) ?? []).filter((url) => {
+      const at = left.indexOf(url);
+      if (at === -1) return true;
+      left.splice(at, 1);
+      return false;
+    });
+  }).length;
+  const buttons = (need.links ?? []).filter((link) => keepingOwnLinks(() => redactUrl(link.url)) !== link.url).length;
   const count = inText + buttons;
   if (!count) return [];
   return [

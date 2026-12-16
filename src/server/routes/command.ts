@@ -74,7 +74,7 @@ import type { RouteContext, Router } from "./router.js";
 import { registerThreads } from "./threads.js";
 import { mayActByCode } from "../answer-acts.js";
 import { guardedInterval } from "../timers.js";
-import { parseRedacted, redactFeed, redactLog, redactScreen, SAY_MEDIA } from "../redact.js";
+import { BOARD_READS, parseRedacted, redactFeed, redactLog, redactScreen, SAY_MEDIA, withoutOwnLinks } from "../redact.js";
 import { RIVET_NAME, hisWords, searchNeedles } from "../../shared/names.js";
 
 
@@ -107,6 +107,8 @@ function namesWord(text: string, word: string): boolean {
 /** needSchema's title cap. */
 const MAX_CARD_TITLE = 300;
 type SaySent = { text: string; tag?: string; thread?: string };
+/** A say's card as added; a held one carries addUpdate's `release` and `takeBack`. */
+type SaidCard = { id: string; title: string; warnings?: string[]; release?: () => void; takeBack?: () => boolean };
 /** Your message into the old Updates conversation, read-only: news is update cards. */
 const UPDATES_READ_ONLY = "Updates is read-only now: news comes as update cards (Feed › Updates). Start a new conversation to write.";
 
@@ -392,9 +394,12 @@ export function register(router: Router): void {
     // A chat window names the conversation it was typed in, so Rivet has the context without looking it up.
     const thread = entry.kind === "chat" ? commands.threadOf(id) : null;
     const title = thread ? commands.conversationTitle(thread) : null;
-    const conversation = thread && title !== null ? { id: thread, title } : undefined;
+    // The quote and the conversation's title are board text, own links kept for the owner (a Rivet line, or an answer line
+    // of the owner's that copies a card's title); Rivet's chat gets them the default way. The owner's text goes as typed.
+    const conversation = thread && title !== null ? { id: thread, title: withoutOwnLinks(title) } : undefined;
+    const shownQuote = quote ? { ...quote, text: withoutOwnLinks(quote.text) } : quote;
     return Object.fromEntries(
-      Object.entries({ id, at, repo, chat, pr, headSha, target, schedule, on, text, image, images, files, replyTo, quote, notAnswer, replyStyle, conversation, job, models, base }).filter(
+      Object.entries({ id, at, repo, chat, pr, headSha, target, schedule, on, text, image, images, files, replyTo, quote: shownQuote, notAnswer, replyStyle, conversation, job, models, base }).filter(
         ([, value]) => value !== undefined,
       ),
     );
@@ -804,7 +809,8 @@ export function register(router: Router): void {
   router.on("POST", "/api/bridge/say", async ({ request, response }) => {
     requireBearer(request, config.boardTokenDigest);
     const body = await readJson(request, SMALL_BODY_MAX);
-    const parsed = parseRedacted(saySchema, body, SAY_MEDIA);
+    // The owner reads a say: a link on our own domain (an operator's onboarding link) is kept whole, as say.mjs's check reads it.
+    const parsed = parseRedacted(saySchema, body, SAY_MEDIA, undefined, BOARD_READS);
     // As the chat sent it: the card checker's links rule must see the link the redactor cuts.
     const sent = saySchema.safeParse(body);
     if (!parsed.success || !sent.success)
@@ -881,23 +887,57 @@ export function register(router: Router): void {
     const inRoom = thread === TEAM_ROOM_ID;
     const cardHome = (via === "mention" || replyTo !== undefined) && !inRoom ? thread : null;
     const asSent = { text: (sent.data.text ?? "").trim(), tag: sent.data.tag, thread: sent.data.thread };
-    const card = isSayCard(parsed.data) && !inferred ? sayCard(parsed.data, text, cardHome, { sent: asSent }) : asking ? askCard(parsed.data, text, cardHome, asSent) : null;
+    // A card replying to you is held, unpushed, until what it answers is written: a write that throws takes it back, so
+    // the writer's resend after the 500 makes it once.
+    const held = replyTo !== undefined;
+    const card = isSayCard(parsed.data) && !inferred ? sayCard(parsed.data, text, cardHome, { sent: asSent, held }) : asking ? askCard(parsed.data, text, cardHome, asSent, held) : null;
+    const takeBack = (error: unknown): never => {
+      const taken = card?.takeBack?.();
+      if (taken === false) logger.error(`[command] say: card ${card!.id} is on the board without its line, so a resend adds a second`);
+      if (taken === true) forget(card!.id);
+      throw error;
+    };
+    /** Past the write: a step that throws is logged, never a 500 the writer would answer by sending the say again. */
+    const after = (step: string, run: () => void) => {
+      try {
+        run();
+      } catch (error) {
+        logger.error(`[command] say ${step} failed after its write: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
     if (card && (replyTo === undefined || inRoom)) {
       // A card answering your room line still answers it.
-      if (inRoom && !parsed.data.new) for (const one of commands.markReplied(replyTo, at)) broadcast(commands.getChatMessage(one)!);
+      let replied: string[] = [];
+      if (inRoom && !parsed.data.new) {
+        try {
+          replied = commands.markReplied(replyTo, at);
+        } catch (error) {
+          takeBack(error);
+        }
+      }
+      after("push", () => card.release?.());
+      after("broadcast", () => replied.forEach((one) => broadcast(commands.getChatMessage(one)!)));
       json(response, 201, { id: card.id, card: card.id, ...(card.warnings ? { warnings: card.warnings } : {}) });
       return;
     }
-    if (thread === UPDATES_ID) commands.ensureUpdates(at);
-    const message = card
-      ? commands.addChatMessage({ id, from: "rivet", text: `Card: ${card.title} ›`, at, replyTo, quote, thread, card: card.id })
-      : commands.addChatMessage({ id, from: "rivet", text, at, replyTo, quote, images, video, files, thread });
-    if (title !== undefined) commands.patchThread(id, { title }, at);
-    // A new conversation answers none of your lines, nor does a line only naming one (with no replyTo, markReplied
-    // would mark every line typed to the Mac).
-    if (!parsed.data.new && !inferred) for (const id of commands.markReplied(parsed.data.replyTo, at)) broadcast(commands.getChatMessage(id)!);
-    broadcast(message);
-    // The card pushed as it was added.
+    const line: Parameters<CommandStore["addChatMessage"]>[0] = card
+      ? { id, from: "rivet", text: `Card: ${card.title} ›`, at, replyTo, quote, thread, card: card.id }
+      : { id, from: "rivet", text, at, replyTo, quote, images, video, files, thread };
+    // The line, its new conversation's title and your lines it answers go in as one write, so a 500 leaves none of them
+    // and the resend adds the line once. A new conversation answers none of your lines, nor does a line only
+    // naming one (with no replyTo, markReplied would mark every line typed to the Mac).
+    let written: { message: ChatMessage; replied: string[] };
+    try {
+      if (thread === UPDATES_ID) commands.ensureUpdates(at);
+      written = commands.addSayLine(line, { title, replied: !parsed.data.new && !inferred, replyTo });
+    } catch (error) {
+      return takeBack(error);
+    }
+    const { message, replied } = written;
+    after("push", () => card?.release?.());
+    after("broadcast", () => broadcast(message));
+    after("broadcast", () => replied.forEach((one) => broadcast(commands.getChatMessage(one)!)));
+    // The card pushed as it was released.
     if (card) {
       json(response, 201, card.warnings ? { ...message, warnings: card.warnings } : message);
       return;
@@ -905,9 +945,12 @@ export function register(router: Router): void {
     // Every reply pushes, open streams or not: each phone's service worker drops it when that phone shows the chat.
     // A reply in the Team room never does: nothing there pushes.
     const conversation = message.threadId ?? message.id;
-    if (conversation !== TEAM_ROOM_ID) void push
-      .notify(rivetPayload(text || quoteText(message), { id: conversation, title: commands.conversationTitle(conversation) }, message.id), "card", `rivet:${message.id}`)
-      .catch(() => {});
+    if (conversation !== TEAM_ROOM_ID)
+      after("push", () => {
+        void push
+          .notify(rivetPayload(text || quoteText(message), { id: conversation, title: commands.conversationTitle(conversation) }, message.id), "card", `rivet:${message.id}`)
+          .catch(() => {});
+      });
     json(response, 201, message);
   });
 
@@ -916,14 +959,15 @@ export function register(router: Router): void {
    * You (--card) is something you must confirm: a decision card, Yes, keep it or Change it, in Needs you. One replying to nothing is an update card. Its thread,
    * unless the writer gives one: the server's (the topic of its PR's Coming row, else its chat) when it has a PR or chat,
    * from the one PR its text names or the ask of `conversation`, else that conversation's title, else Rivet. `sent`: its
-   * text, tag and thread as the chat sent them, before redaction, for the card checker.
+   * text, tag and thread as the chat sent them, before redaction, for the card checker. `held`: added unpushed, with
+   * `release` and `takeBack` (addUpdate).
    */
   function sayCard(
     say: z.infer<typeof saySchema>,
     text: string,
     conversation: string | null,
-    { kind, sent }: { kind?: typeof QUESTION; sent?: SaySent } = {},
-  ): { id: string; title: string; warnings?: string[] } {
+    { kind, sent, held = false }: { kind?: typeof QUESTION; sent?: SaySent; held?: boolean } = {},
+  ): SaidCard {
     const headed = (body: string) => {
       const [first = "", ...rest] = body.split("\n");
       const line = first.trim();
@@ -971,7 +1015,7 @@ export function register(router: Router): void {
     const id = `${kind ? "ask" : outcome ? "out" : "upd"}-${randomUUID()}`;
     // A card with a line opening it (a reply) is in its conversation already: filed there first, so it is not posted twice.
     if (home && say.replyTo !== undefined) commands.fileCard({ card: id, thread: home, via: "say", stem: null, repo: repo ?? null, pr: pr ?? null, chat: chat ?? null, at: now().toISOString() });
-    const added = addUpdate(
+    const add = () => addUpdate(
       {
         id,
         ...(kind ? { kind } : outcome ? { kind: DECISION, options: OUTCOME_OPTIONS.map((option) => ({ ...option })) } : {}),
@@ -993,6 +1037,7 @@ export function register(router: Router): void {
       {
         progress: say.replyTo === undefined,
         check: true,
+        held,
         ...(sent
           ? {
               sent: {
@@ -1005,14 +1050,53 @@ export function register(router: Router): void {
           : {}),
       },
     );
-    if (added.status !== 200) throw new HttpError(added.status, `the ${kind ? "question" : outcome ? "outcome" : "update"} card was refused: ${added.error ?? "error"}`);
-    return added.warnings ? { id, title, warnings: added.warnings } : { id, title };
+    let added: ReturnType<typeof add>;
+    try {
+      added = add();
+    } catch (error) {
+      // A board write that threw before it kept the card leaves no filing for it either. A board that cannot be read keeps
+      // the filing (a card it holds is not posted twice) and the say's own error.
+      let kept = true;
+      try {
+        kept = store.getBoard()?.board.needs.some((need) => need.id === id) ?? false;
+      } catch {
+        // The original error is the one the say answers.
+      }
+      if (home && say.replyTo !== undefined && !kept) forget(id);
+      throw error;
+    }
+    if (added.status !== 200) {
+      // Its filing goes with it, so a refused card leaves no filing for a card the board never kept.
+      if (home && say.replyTo !== undefined) forget(id);
+      throw new HttpError(added.status, `the ${kind ? "question" : outcome ? "outcome" : "update"} card was refused: ${added.error ?? "error"}`);
+    }
+    return { id, title, ...(added.warnings ? { warnings: added.warnings } : {}), ...(added.release ? { release: added.release } : {}), ...(added.takeBack ? { takeBack: added.takeBack } : {}) };
+  }
+
+  /** Forgets a card the board never kept or took back (forgetCard); best effort, as the say already answers its error. */
+  function forget(card: string): void {
+    let lines: string[];
+    try {
+      lines = commands.forgetCard(card);
+    } catch (error) {
+      logger.error(`[command] say: card ${card}'s filing and line stay: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    if (!lines.length) return;
+    // The board write broadcast its line already: an open app drops it, as for a cancelled line, and from Saved.
+    const at = now().toISOString();
+    for (const id of lines) broadcast({ id, from: "rivet", text: "", at, status: "cancelled" });
+    try {
+      savedChanged();
+    } catch (error) {
+      logger.error(`[command] say: card ${card}'s line is gone, but Saved was not sent again: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /** A question card for a reply that asks you something, or null when the board refuses it: then the reply stays words. */
-  function askCard(say: z.infer<typeof saySchema>, text: string, conversation: string | null, sent: SaySent): { id: string; title: string; warnings?: string[] } | null {
+  function askCard(say: z.infer<typeof saySchema>, text: string, conversation: string | null, sent: SaySent, held: boolean): SaidCard | null {
     try {
-      return sayCard(say, text, conversation, { kind: QUESTION, sent });
+      return sayCard(say, text, conversation, { kind: QUESTION, sent, held });
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
       logger.error(`[command] a question stays words: ${error.message}`);
@@ -1105,7 +1189,11 @@ export function register(router: Router): void {
     cardLine(reply, entry);
   }
 
-  /** Where a card-born merge got to, as Rivet's line beside your answer in the card's conversation; once per step. */
+  /**
+   * Where a card-born merge got to, as Rivet's line beside your answer in the card's conversation; once per step. An
+   * answer with no line of its own puts it in its card's conversation, the one answered() tries first and a card naming
+   * the answer goes to first, not in one of the line's own.
+   */
   function cardLine(reply: Reply, entry: AuditEntry): void {
     // The Mac's reason only when it is a sentence: one carrying a raw error is left out.
     const reason = macReason(entry.detail?.reason, "") || undefined;
@@ -1115,7 +1203,8 @@ export function register(router: Router): void {
     const id = `${entry.id}-${entry.status}`;
     if (!text || commands.getChatMessage(id)) return;
     const quote = commands.quoteOf(reply.id) ?? undefined;
-    broadcast(commands.addChatMessage({ id, from: "rivet", text: `PR #${entry.pr}: ${text}`, at: now().toISOString(), replyTo: reply.id, quote }));
+    const thread = commands.threadOf(reply.id) ? undefined : commands.cardConversation(reply.itemId)?.thread;
+    broadcast(commands.addChatMessage({ id, from: "rivet", text: `PR #${entry.pr}: ${text}`, at: now().toISOString(), replyTo: reply.id, quote, ...(thread ? { thread } : {}) }));
   }
 
   // The Schedules tab's switch. The server checks the bridge's latest read first; the Mac reads the job again

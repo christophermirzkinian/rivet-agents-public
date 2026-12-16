@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { ExecError } from "../lib/config.mjs";
 import { LAUNCHCTL_BIN } from "../lib/ops/mac.mjs";
-import { BRIDGE_LABEL, CANNOT, collectGithub, collectMac, createCollector, exitWords, parseDisabled, PLUTIL_BIN, runSchedulesLoop, SERVER_LABEL, workflowTriggers } from "../lib/schedules/index.mjs";
+import { BRIDGE_LABEL, CANNOT, collectGithub, collectMac, createCollector, exitWords, NOTES_WORK, parseDisabled, PLUTIL_BIN, runSchedulesLoop, SERVER_LABEL, workflowTriggers } from "../lib/schedules/index.mjs";
 import { SCHEDULE_ID_RE, toggleSchedule } from "../lib/schedules/toggle.mjs";
 
 // A throwaway home, a fixed zone and one repo: the Mac's own settings must not change these tests.
@@ -201,8 +201,84 @@ test("collectMac: a timed job's runs come from launchd's run count, kept across 
     byId = await pass("\truns = 6\n\tlast exit code = 1\n", NOW + 3 * day);
     assert.deepEqual(runs(byId), ["failed", "unknown", "failed", "unknown"]);
     assert.equal(byId["mac:dev.rivet-agents.nightly-collect"].runs[1].id.startsWith("missed:5-5@"), true);
+    // A reload seen only after two runs since it: the first went by unseen.
+    byId = await pass("\truns = 2\n\tlast exit code = 1\n", NOW + 3.5 * day);
+    assert.deepEqual(runs(byId), ["failed", "unknown", "failed", "unknown", "failed"]);
+    assert.equal(byId["mac:dev.rivet-agents.nightly-collect"].runs[1].id.startsWith("missed:1-1@"), true);
     // A reload: the count goes down, and the run after it is new, though its exit is the same.
     assert.deepEqual(runs(await pass("\truns = 1\n\tlast exit code = 1\n", NOW + 4 * day)), ["failed", "failed", "unknown", "failed", "unknown"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collectMac: a timed job loaded with no run since carries when the bridge first saw it so, kept across restarts, gone from its first run", async () => {
+  const plists = {
+    "dev.rivet-agents.reader-ci-triage": { Label: "dev.rivet-agents.reader-ci-triage", StartInterval: 900, StandardOutPath: "/nowhere/ci-triage.log" },
+    "dev.rivet-agents.watcher": { Label: "dev.rivet-agents.watcher", KeepAlive: true },
+  };
+  const dir = agentsDir(plists);
+  const runsFile = path.join(dir, "state", "schedule-runs.json");
+  /** @type {string | null} */
+  let job = null;
+  let at = NOW;
+  // The Mac's boot time as now less its uptime: it moves a little between reads, and a lot at a restart.
+  let boot = NOW - 3_600_000;
+  const { exec } = fakeExec([
+    [(bin, a) => bin === LAUNCHCTL_BIN && a[0] === "print-disabled", "disabled services = {\n}"],
+    [
+      (bin, a) => bin === LAUNCHCTL_BIN && a[0] === "print",
+      (_, a) => {
+        if (a[1].endsWith("watcher")) return "\truns = 0\n\tlast exit code = (never exited)\n";
+        if (job === null) throw Object.assign(new Error("Could not find service"), { code: 113 });
+        return job;
+      },
+    ],
+    [(bin) => bin === PLUTIL_BIN, (_, a) => plists[path.basename(a[4], ".plist")]],
+  ]);
+  const deps = { exec, fetch, ghBin: "/bin/gh", agentsDir: dir, now: () => new Date(at), runsFile, bootAt: () => boot };
+  const pass = async (state, ms) => {
+    job = state;
+    at = ms;
+    const { items } = await createCollector(deps).collect({ only: "mac" });
+    return Object.fromEntries(items.map((item) => [item.id, item]));
+  };
+  const loaded = async (state, ms) => (await pass(state, ms))["mac:dev.rivet-agents.reader-ci-triage"].loaded;
+  const fresh = "\truns = 0\n\tlast exit code = (never exited)\n";
+  const min = 60_000;
+  try {
+    // A job that has run: none.
+    assert.equal(await loaded("\truns = 40\n\tlast exit code = 0\n", NOW), undefined);
+    // Switched off (not loaded): none.
+    assert.equal(await loaded(null, NOW + min), undefined);
+    // Switched on again: a bootstrap resets the count, so it is loaded and not yet run, from the first sighting on,
+    // through a bridge restart (each pass is a new collector reading the file).
+    const first = new Date(NOW + 2 * min).toISOString();
+    assert.equal(await loaded(fresh, NOW + 2 * min), first);
+    boot += 30_000;
+    assert.equal(await loaded(fresh, NOW + 9 * min), first);
+    // Its first pass is due one 15-min interval after that sighting, however late the pass that reads it.
+    assert.equal((await pass(fresh, NOW + 9 * min))["mac:dev.rivet-agents.reader-ci-triage"].firstDue, new Date(NOW + 17 * min).toISOString());
+    // An always-on job never gets one.
+    assert.equal((await pass(fresh, NOW + 10 * min))["mac:dev.rivet-agents.watcher"].loaded, undefined);
+    // Its first run starts: gone while it runs, and after it, whether it exited or a signal stopped it.
+    assert.equal(await loaded("\tpid = 77\n\truns = 1\n\tlast exit code = (never exited)\n", NOW + 17 * min), undefined);
+    assert.equal((await pass("\truns = 1\n\tlast exit code = 0\n", NOW + 18 * min))["mac:dev.rivet-agents.reader-ci-triage"].firstDue, undefined);
+    assert.equal(await loaded("\truns = 1\n\tlast exit code = 0\n\tlast terminating signal = Killed: 9\n", NOW + 18 * min), undefined);
+    // The Mac restarted: the count is back at 0, a new sighting.
+    boot = NOW + 55 * min;
+    const again = new Date(NOW + 60 * min).toISOString();
+    assert.equal(await loaded(fresh, NOW + 60 * min), again);
+    // Shut down again before that first run, and started the next day: 0 on both sides, but a new boot, so a new sighting.
+    boot = NOW + 1440 * min;
+    assert.equal(await loaded(fresh, NOW + 1445 * min), new Date(NOW + 1445 * min).toISOString());
+    // A sighting kept ahead of now (the Mac's clock put back) starts again.
+    assert.equal(await loaded(fresh, NOW + 1430 * min), new Date(NOW + 1430 * min).toISOString());
+    // A never-fired job keeps its first sighting however long in the same boot: the reader bounds it by time.
+    assert.equal(await loaded(fresh, NOW + 1700 * min), new Date(NOW + 1430 * min).toISOString());
+    // What the file keeps: the sighting with its boot.
+    const kept = JSON.parse(fs.readFileSync(runsFile, "utf8"))["dev.rivet-agents.reader-ci-triage"];
+    assert.deepEqual({ loaded: kept.loaded, boot: kept.boot }, { loaded: new Date(NOW + 1430 * min).toISOString(), boot });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -565,3 +641,256 @@ test("the loop logs the fields a refused snapshot broke, not just the status", a
   ]);
 });
 
+test("collectMac: a reader job's passes and last real work ride on its item when its work file reads; malformed or absent, none", async () => {
+  const label = "dev.rivet-agents.reader-ci-triage";
+  const plists = { [label]: { Label: label, StartInterval: 900 }, "dev.rivet-agents.test-writer": { Label: "dev.rivet-agents.test-writer", StartInterval: 900 } };
+  const dir = agentsDir(plists);
+  const readersDir = fs.mkdtempSync(path.join(os.tmpdir(), "schedules-readers-"));
+  const file = path.join(readersDir, "ci-triage.work.json");
+  const works = new Map();
+  const { exec } = macExec(plists, { loaded: { [label]: "\truns = 3\n\tlast exit code = 0\n", "dev.rivet-agents.test-writer": "\truns = 3\n\tlast exit code = 0\n" } });
+  const read = async () => Object.fromEntries((await collectMac({ exec, now: NOW, agentsDir: dir, uid: 501, macZone: "Pacific/Auckland", plists: new Map(), readersDir, works })).map((item) => [item.id, item]));
+  const up = "2026-10-01T10:00:00.000Z";
+  const seen = "2026-10-01T20:45:00.000Z";
+  let stamp = 0;
+  const write = (value) => {
+    fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value));
+    stamp += 10;
+    fs.utimesSync(file, new Date(NOW + stamp * 1000), new Date(NOW + stamp * 1000));
+  };
+  try {
+    assert.equal("work" in (await read())[`mac:${label}`], false);
+    write({ up, seen, slot: "2026-10-02T07:00", at: "2026-10-01T20:05:00.000Z", rows: 12 });
+    const items = await read();
+    // Only what the server takes: a field it does not know is left behind.
+    assert.deepEqual(items[`mac:${label}`].work, { up, seen, at: "2026-10-01T20:05:00.000Z", slot: "2026-10-02T07:00" });
+    // Only a reader job reads one.
+    assert.equal("work" in items["mac:dev.rivet-agents.test-writer"], false);
+    // Passes that never did real work send their passes alone.
+    write({ up: "2026-10-01T10:00:00Z", seen: "2026-10-01T20:45:00Z" });
+    assert.deepEqual((await read())[`mac:${label}`].work, { up, seen });
+    for (const bad of ["{", "null", { seen }, { up }, { up: "yesterday", seen }, { up, seen: "2026-10-01T20:05:00+02:00" }]) {
+      write(bad);
+      assert.equal("work" in (await read())[`mac:${label}`], false, JSON.stringify(bad));
+    }
+    // Last work malformed is sent as none, so its reader goes stale rather than blind.
+    for (const bad of [
+      { at: "2026-10-01T20:05:00Z" },
+      { slot: "2026-10-02T07:00" },
+      { at: "2026-10-01T20:05:00Z", slot: "7am" },
+      { at: "2026-10-01T20:05:00Z", slot: "2026-10-02T24:00" },
+      { at: "2026-10-01T20:05:00Z", slot: "2026-10-02T07:60" },
+      { at: "2026-10-01T20:05:00Z", slot: "2026-10-32T07:00" },
+      { at: "2026-10-01T20:05:00Z", slot: "2026-13-02T07:00" },
+      { at: "2026-10-01", slot: "2026-10-02T07:00" },
+    ]) {
+      write({ up, seen, ...bad });
+      assert.deepEqual((await read())[`mac:${label}`].work, { up, seen }, JSON.stringify(bad));
+    }
+    // Too big to be one, or no plain file: none, and never read.
+    write(JSON.stringify({ up, seen, pad: "x".repeat(5000) }));
+    assert.equal("work" in (await read())[`mac:${label}`], false);
+    fs.rmSync(file);
+    fs.mkdirSync(file);
+    assert.equal("work" in (await read())[`mac:${label}`], false);
+    fs.rmSync(file, { recursive: true });
+    assert.equal("work" in (await read())[`mac:${label}`], false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(readersDir, { recursive: true, force: true });
+  }
+});
+
+test("collectMac: a job that notes its work sends its last note, null with none or a malformed one; other jobs send none", async () => {
+  const label = [...NOTES_WORK][0];
+  const other = "dev.rivet-agents.ci-triage";
+  const plists = { [label]: { Label: label, StartInterval: 600 }, [other]: { Label: other, StartInterval: 600 } };
+  const dir = agentsDir(plists);
+  const readersDir = fs.mkdtempSync(path.join(os.tmpdir(), "schedules-worked-"));
+  const file = path.join(readersDir, `${label.slice("dev.rivet-agents.".length)}.worked.json`);
+  const { exec } = macExec(plists, { loaded: { [label]: "\truns = 3\n\tlast exit code = 0\n", [other]: "\truns = 3\n\tlast exit code = 0\n" } });
+  const items = async () => collectMac({ exec, now: NOW, agentsDir: dir, uid: 501, macZone: "Pacific/Auckland", plists: new Map(), readersDir });
+  const read = async () => (await items()).find((item) => item.id === `mac:${label}`);
+  try {
+    assert.equal((await read()).worked, null);
+    const at = new Date(NOW - 60_000).toISOString();
+    fs.writeFileSync(file, JSON.stringify({ at }));
+    fs.writeFileSync(path.join(readersDir, "ci-triage.worked.json"), JSON.stringify({ at }));
+    assert.equal((await read()).worked, at);
+    assert.equal("worked" in (await items()).find((item) => item.id === `mac:${other}`), false);
+    for (const bad of ["{", "null", JSON.stringify({ at: "yesterday" }), JSON.stringify({ at: "2026-10-02T07:00:00+13:00" }), JSON.stringify({ at: "2026-13-02T07:00:00Z" })]) {
+      fs.writeFileSync(file, bad);
+      assert.equal((await read()).worked, null, bad);
+    }
+    fs.writeFileSync(file, JSON.stringify({ at: "2026-10-02T06:00:00Z", pad: "x".repeat(5000) }));
+    assert.equal((await read()).worked, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(readersDir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A strict server's 400 for the item fields it does not know, named as zod names them.
+ * @param {any} body @param {string[]} fields
+ */
+const refuseKeys = (body, fields) => {
+  const issues = body.items.flatMap((/** @type {any} */ item, /** @type {number} */ i) => {
+    const keys = fields.filter((field) => field in item);
+    return keys.length ? [{ code: "unrecognized_keys", path: ["items", i], keys, message: "Unrecognized key(s) in object" }] : [];
+  });
+  return new Response(JSON.stringify({ error: "invalid schedules snapshot", issues }), { status: 400 });
+};
+/** A 400 for one bad item, which no field left out fixes. */
+const refuseItem = () =>
+  new Response(JSON.stringify({ error: "invalid schedules snapshot", issues: [{ code: "too_big", path: ["items", 0, "what"], message: "Too big" }] }), { status: 400 });
+
+test("the loop sends a snapshot a server from before reader work refuses again without the work, once", async (t) => {
+  const label = "dev.rivet-agents.reader-ci-triage";
+  const plists = { [label]: { Label: label, StartInterval: 900 } };
+  const dir = agentsDir(plists);
+  const readersDir = fs.mkdtempSync(path.join(os.tmpdir(), "schedules-readers-"));
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "rivet-schedule-runs-"));
+  t.after(() => [dir, readersDir, runsDir].forEach((one) => fs.rmSync(one, { recursive: true, force: true })));
+  fs.writeFileSync(path.join(readersDir, "ci-triage.work.json"), JSON.stringify({ up: "2026-10-01T10:00:00Z", seen: "2026-10-01T20:45:00Z" }));
+  const { exec } = macExec(plists, { loaded: { [label]: "\truns = 3\n\tlast exit code = 0\n" } });
+  /** @param {(body: any) => Response} answer */
+  const loop = async (answer) => {
+    const stop = new AbortController();
+    /** @type {any[]} */
+    const bodies = [];
+    /** @type {string[]} */
+    const events = [];
+    await runSchedulesLoop({
+      origin: "https://rivet.example",
+      runsFile: path.join(runsDir, "schedule-runs.json"),
+      token: "t",
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        bodies.push(body);
+        const res = answer(body);
+        if (bodies.length >= 2 || res.ok) stop.abort();
+        return res;
+      },
+      exec,
+      ghBin: "/bin/gh",
+      agentsDir: dir,
+      readersDir,
+      log: (event) => {
+        // The other sources' reads fail here: only the sending is judged.
+        if (event === "schedules-retry" || event === "schedules-failed") events.push(event);
+        if (event === "schedules-failed") stop.abort();
+      },
+      stop: stop.signal,
+    });
+    return { bodies, events };
+  };
+  // An old server: refused with work, naming it, and taken without it.
+  const old = await loop((body) => (body.items.some((item) => item.work) ? refuseKeys(body, ["work"]) : new Response(null, { status: 204 })));
+  assert.equal(old.bodies.length, 2);
+  assert.deepEqual(old.bodies[0].items.find((item) => item.id === `mac:${label}`).work, { up: "2026-10-01T10:00:00.000Z", seen: "2026-10-01T20:45:00.000Z" });
+  assert.equal(old.bodies[1].items.some((item) => "work" in item), false);
+  assert.equal(old.bodies[1].items.length, old.bodies[0].items.length);
+  assert.deepEqual(old.events, ["schedules-retry"]);
+  // A refusal for anything else (one bad item) is a failure, not sent again; a new server takes the first.
+  const bad = await loop(refuseItem);
+  assert.equal(bad.bodies.length, 1);
+  assert.deepEqual(bad.events, ["schedules-failed"]);
+  const fresh = await loop(() => new Response(null, { status: 204 }));
+  assert.equal(fresh.bodies.length, 1);
+  assert.deepEqual(fresh.events, []);
+});
+
+test("the loop sends a snapshot a server from before load sightings refuses again without them, keeping reader work it takes", async (t) => {
+  const nightly = "dev.rivet-agents.nightly-collect";
+  const reader = "dev.rivet-agents.reader-ci-triage";
+  const plists = {
+    [nightly]: { Label: nightly, StartCalendarInterval: [{ Hour: 6, Minute: 45 }] },
+    [reader]: { Label: reader, StartInterval: 900 },
+  };
+  const dir = agentsDir(plists);
+  const readersDir = fs.mkdtempSync(path.join(os.tmpdir(), "schedules-readers-"));
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "rivet-schedule-runs-"));
+  t.after(() => [dir, readersDir, runsDir].forEach((one) => fs.rmSync(one, { recursive: true, force: true })));
+  fs.writeFileSync(path.join(readersDir, "ci-triage.work.json"), JSON.stringify({ up: "2026-10-01T10:00:00Z", seen: "2026-10-01T20:45:00Z" }));
+  // The nightly job is loaded and not yet run: a sighting. The reader has run: its work, no sighting.
+  const { exec } = macExec(plists, {
+    loaded: { [nightly]: "\truns = 0\n\tlast exit code = (never exited)\n", [reader]: "\truns = 3\n\tlast exit code = 0\n" },
+  });
+  /** @param {(body: any) => Response} answer */
+  const loop = async (answer) => {
+    const stop = new AbortController();
+    /** @type {any[]} */
+    const bodies = [];
+    /** @type {string[]} */
+    const events = [];
+    await runSchedulesLoop({
+      origin: "https://rivet.example",
+      runsFile: path.join(runsDir, "schedule-runs.json"),
+      token: "t",
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        bodies.push(body);
+        const res = answer(body);
+        if (bodies.length >= 3 || res.ok) stop.abort();
+        return res;
+      },
+      exec,
+      ghBin: "/bin/gh",
+      agentsDir: dir,
+      readersDir,
+      log: (event) => {
+        if (event === "schedules-retry" || event === "schedules-failed") events.push(event);
+        if (event === "schedules-failed") stop.abort();
+      },
+      stop: stop.signal,
+    });
+    return { bodies, events };
+  };
+  const item = (body, label) => body.items.find((one) => one.id === `mac:${label}`);
+  const work = { up: "2026-10-01T10:00:00.000Z", seen: "2026-10-01T20:45:00.000Z" };
+  const taken = () => new Response(null, { status: 204 });
+  // A server with load sightings and no first due times: sent again without the due times, the sightings kept.
+  const sightings = await loop((body) => (body.items.some((one) => one.firstDue) ? refuseKeys(body, ["firstDue"]) : taken()));
+  assert.equal(sightings.bodies.length, 2);
+  const due = new Date(item(sightings.bodies[0], nightly).firstDue);
+  assert.deepEqual([due.getHours(), due.getMinutes()], [6, 45]);
+  assert.ok(due.getTime() > Date.parse(item(sightings.bodies[0], nightly).loaded));
+  assert.equal(sightings.bodies[1].items.some((one) => "firstDue" in one), false);
+  assert.equal(typeof item(sightings.bodies[1], nightly).loaded, "string");
+  // A server with reader work and no load sightings: sent again without the sightings, the work kept.
+  const older = await loop((body) => (body.items.some((one) => one.loaded) ? refuseKeys(body, ["loaded", "firstDue"]) : taken()));
+  assert.equal(older.bodies.length, 2);
+  assert.equal(typeof item(older.bodies[0], nightly).loaded, "string");
+  assert.equal(older.bodies[1].items.some((one) => "loaded" in one || "firstDue" in one), false);
+  assert.deepEqual(item(older.bodies[1], reader).work, work);
+  assert.equal(older.bodies[1].items.length, older.bodies[0].items.length);
+  assert.deepEqual(older.events, ["schedules-retry"]);
+  // A server from before both names both: sent again without either.
+  const oldest = await loop((body) => (body.items.some((one) => one.loaded || one.work) ? refuseKeys(body, ["loaded", "firstDue", "work"]) : taken()));
+  assert.equal(oldest.bodies.length, 2);
+  assert.equal(oldest.bodies[1].items.some((one) => "loaded" in one || "work" in one), false);
+  assert.equal(oldest.bodies[1].items.length, oldest.bodies[0].items.length);
+  assert.deepEqual(oldest.events, ["schedules-retry"]);
+  // A refusal for one bad item is a failure, not blamed on an old server nor sent again, its issues in the log line.
+  const lines = [];
+  const stop = new AbortController();
+  let sent = 0;
+  await runSchedulesLoop({
+    origin: "https://rivet.example",
+    runsFile: path.join(runsDir, "schedule-runs.json"),
+    token: "t",
+    fetch: async () => (sent++, refuseItem()),
+    exec,
+    ghBin: "/bin/gh",
+    agentsDir: dir,
+    readersDir,
+    log: (event, fields) => {
+      if (event === "schedules-retry" || event === "schedules-failed") lines.push([event, String(fields?.error ?? "")]);
+      if (event === "schedules-failed") stop.abort();
+    },
+    stop: stop.signal,
+  });
+  assert.equal(sent, 1);
+  assert.deepEqual(lines, [["schedules-failed", "/api/bridge/schedules http 400: invalid schedules snapshot (items.0.what: Too big)"]]);
+});

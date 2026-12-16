@@ -2069,6 +2069,32 @@ describe("a merge-ready card", () => {
     expect(fresh.events().some((event) => event.event === "reply" && (event.data as { id: string }).id === reply.id)).toBe(true);
     fresh.abort();
   });
+
+  it("a merge's line for an answer with no line of its own goes in the card's conversation, not one of its own", async () => {
+    await server.close();
+    server = await startServer({ RIVET_MERGE: "on" }, { now: clock.now });
+    cookie = server.cookie();
+    const commands = new CommandStore(server.dataDir);
+    commands.addChatMessage({ id: "touch-guard-ask", from: "owner", text: "Touch guard", at: clock.now().toISOString() });
+    commands.close();
+    const board = { ...MERGE_BOARD, needs: MERGE_BOARD.needs.map((need) => (need.id === "mr-plain" ? { ...need, replyTo: "touch-guard-ask" } : need)) };
+    expect((await putBoard(server.base, board)).status).toBe(200);
+    const stream = await connectBridge(`${FEATURES},card-merge`);
+    const { id: reply } = (await (await answer("mr-plain", { decision: "approve" })).json()) as { id: string };
+    expect((await delivered(reply)).status).toBe(200);
+    await stream.waitFor(2);
+    const row = (await audit()).find((entry) => entry.kind === "merge")!;
+    // Its line gone (or never written: answered() threw first).
+    const store = new CommandStore(server.dataDir);
+    (store as unknown as { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } }).db.prepare("DELETE FROM chat_messages WHERE id = ?").run(reply);
+    store.close();
+    const acked = await fetch(`${server.base}/api/bridge/action-ack`, { method: "POST", headers: bearer(BRIDGE_TOKEN), body: JSON.stringify({ id: row.id, status: "merged", detail: { reason: "Merged." } }) });
+    expect(acked.status).toBe(200);
+    const page = (await (await fetch(`${server.base}/api/chat?limit=100`, { headers: { cookie } })).json()) as ChatPage;
+    const said = page.messages.filter((message) => message.from === "rivet" && !message.posted && message.replyTo === reply);
+    expect(said.map((message) => [message.text, message.threadId])).toEqual([["PR #105: Merged.", "touch-guard-ask"]]);
+    stream.abort();
+  });
 });
 
 describe("the bridge's action acks", () => {

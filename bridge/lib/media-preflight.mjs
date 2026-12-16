@@ -288,6 +288,109 @@ export function stretchWarning(name, { start, secs }, { frames, fresh }) {
   return `${at}: ${short.join("; ")}; looks choppy (or a hold or slow motion mpdecimate cannot see): watch it, re-record once, and if still short send the monitor both counts`;
 }
 
+// Real motion: a video for the owner shows at least 24 new frames a second. A capture that
+// repeats frames (Playwright recordVideo under load) runs at 25-30 fps in the file and far fewer on screen. Each
+// frame is compared with the one before, in grey at MOTION_WIDTH: it is new when at least MOTION_NEW of its pixels
+// moved more than MOTION_LEVEL. Measured at 240 wide on a choppy Bull Rider clip (30 fps, 869 diffs):
+// a repeated frame changed 0 to ~40 pixels (h264 noise), a new one hundreds to all of them; its moving stretches
+// read 12 to 16 new frames a second for every threshold from 0.01% to 0.1% and gaps from 0.2 to 0.34 s. A
+// fixed-timestep 60 fps clip read 60.0.
+/** Frames are compared at this width, in grey. */
+export const MOTION_WIDTH = 240;
+/** A pixel changed when its grey level moved more than this (0-255) from the frame before. */
+export const MOTION_LEVEL = 10;
+/** A frame is new when at least this share of its pixels changed (26 at 240 x 533). */
+export const MOTION_NEW = 0.0002;
+/** New frames at most this many seconds apart belong to one moving stretch; a longer gap is a hold (a blink twice a second is two). */
+export const MOTION_GAP = 0.45;
+/**
+ * Inside a stretch, a gap over this is a pause in the picture (a card lands, then the next slides), left out of the
+ * count while the pauses take up at most MOTION_PAUSE_SHARE of the moving time. Past that they are the capture's own
+ * stalls (a freeze every half second under load, or a slideshow) and every gap counts.
+ */
+export const MOTION_PAUSE = 0.15;
+/** The most of the moving time pauses may take up and still be left out of the count. */
+export const MOTION_PAUSE_SHARE = 0.25;
+
+/** How to make a clip that plays smoothly, in every frame-rate refusal. */
+export const SMOOTH_FIX =
+  "record fixed-timestep frames (step the app clock 1/60 s per screenshot) or a CDP screencast, then encode with ffmpeg at 30 to 60 fps " +
+  "(ffmpeg -framerate 60 -i frame-%05d.png -c:v libx264 -pix_fmt yuv420p clip.mp4); Playwright recordVideo alone is not enough";
+
+/** The ffmpeg filter that prints, per frame after the first, the share of pixels that changed, as signalstats' YAVG (0-255). */
+export const MOTION_FILTER =
+  `scale=${MOTION_WIDTH}:-2:flags=area,format=gray,tblend=all_mode=difference,` +
+  `lutyuv=y='if(gt(val,${MOTION_LEVEL}),255,0)',signalstats,metadata=print:key=lavfi.signalstats.YAVG`;
+
+/** The metadata filter's own lines: `[Parsed_metadata_6 @ 0x…] frame:0 pts:512 pts_time:0.0333` then `… lavfi.signalstats.YAVG=12.5`. */
+// A frame with no timestamp (pts:NOPTS) gives no row; colour codes, if a build forces them, are read past.
+const MOTION_LINE =
+  /^(?:\x1b\[[\d;]*m)*\[Parsed_metadata_\d+ @ [^\]\n]+\] ?(?:\x1b\[[\d;]*m)* ?(?:frame:\s*\d+\s+pts:\s*\S+\s+pts_time:(\S+)|lavfi\.signalstats\.YAVG=([\d.]+))/gm;
+/** Motion rates this close under the home pass: pts_time prints rounded, so an exact 23.976 can read a hair under. */
+const MOTION_SLACK = 1e-3;
+
+/**
+ * The frames MOTION_FILTER printed, each with its time and the share of its pixels that changed.
+ * @param {string} stderr
+ * @returns {{ t: number, changed: number }[]}
+ */
+export function parseMotion(stderr) {
+  const rows = [];
+  let t = NaN;
+  for (const m of String(stderr).matchAll(MOTION_LINE)) {
+    if (m[1] !== undefined) t = Number(m[1]);
+    else if (Number.isFinite(t)) {
+      rows.push({ t, changed: Number(m[2]) / 255 });
+      t = NaN;
+    }
+  }
+  return rows;
+}
+
+/**
+ * New frames a second over the stretches where something moves: runs of new frames no more than MOTION_GAP apart
+ * that last MIN_STRETCH_SECONDS or more. Holds, a lone change and a blink fall outside them; pauses inside a stretch
+ * (gaps over MOTION_PAUSE) do too, unless they take up more than MOTION_PAUSE_SHARE of the stretches' time, as in a
+ * capture that stalls again and again or shows a few frames a second, which counts whole. `seconds` is the time
+ * counted. Null when nothing moves that long (a still clip).
+ * @param {{ t: number, changed: number }[]} rows
+ * @returns {{ rate: number, seconds: number } | null}
+ */
+export function motionRate(rows) {
+  /** @type {number[][]} */
+  const stretches = [];
+  let last = NaN;
+  for (const { t } of rows.filter((r) => r.changed >= MOTION_NEW)) {
+    if (t - last <= MOTION_GAP + 1e-6) stretches.at(-1)?.push(t - last);
+    else stretches.push([]);
+    last = t;
+  }
+  const gaps = stretches.filter((g) => g.reduce((a, b) => a + b, 0) >= MIN_STRETCH_SECONDS - 1e-6).flat();
+  if (!gaps.length) return null;
+  const sum = (/** @type {number[]} */ list) => list.reduce((a, b) => a + b, 0);
+  const moving = gaps.filter((g) => g <= MOTION_PAUSE + 1e-6);
+  const counted = sum(gaps) - sum(moving) > MOTION_PAUSE_SHARE * sum(gaps) ? gaps : moving;
+  const seconds = counted.reduce((a, b) => a + b, 0);
+  return { rate: counted.length / seconds, seconds };
+}
+
+/**
+ * Decodes the whole clip once and measures its real motion rate.
+ * @param {string} file
+ * @param {{ exec: import("./config.mjs").Exec, ffmpeg: string }} opts
+ */
+export async function measureMotion(file, { exec, ffmpeg }) {
+  const { stderr } = await exec(ffmpeg, ["-hide_banner", "-nostats", "-nostdin", "-i", file, "-map", "0:v:0", "-vf", MOTION_FILTER, "-f", "null", "-"], {
+    timeout: 300_000,
+    maxBuffer: 256 * 1024 * 1024,
+    env: { AV_LOG_FORCE_NOCOLOR: "1" },
+  });
+  const rows = parseMotion(stderr);
+  // Nothing read is never a still clip: the check would be off.
+  if (!rows.length) throw Object.assign(new Error("no frame lines"), { stderrFirstLine: "it printed no frame lines to count" });
+  return motionRate(rows);
+}
+
 /** @param {number} w @param {number} h @param {Viewport} v */
 function fitsViewport(w, h, v) {
   const k = w / v.width;
@@ -319,9 +422,50 @@ function why(err) {
  * @param {PreflightOptions} opts
  * @returns {Promise<{ ok: boolean, problems: string[], warnings: string[] }>}
  */
-export async function preflight(files, { exec, ffprobe, ffmpeg, viewport, allowWebm = false, skipCorner = false, tmpdir = os.tmpdir(), maxStill }) {
+export async function preflight(files, opts) {
+  const { ok, problems, warnings } = await checkMedia(files, opts);
+  return { ok, problems, warnings };
+}
+
+/**
+ * Like preflight, for a card or a message: a video refused for its frame rate alone is left out, with its reason in
+ * `dropped`, and the rest is checked again and goes on without it (a choppy clip is never shown
+ * and never holds up a card). A before or after left out takes the other with it: one side alone compares nothing.
+ * Any other problem refuses the whole as preflight does.
+ * @param {MediaFile[]} files
+ * @param {PreflightOptions} opts
+ * @returns {Promise<{ ok: boolean, problems: string[], warnings: string[], files: MediaFile[], dropped: string[] }>}
+ */
+export async function preflightDroppingChoppy(files, opts) {
+  const first = await checkMedia(files, opts);
+  if (first.ok || !first.choppy.length || first.problems.length !== first.choppy.length) {
+    const { ok, problems, warnings } = first;
+    return { ok, problems, warnings, files, dropped: [] };
+  }
+  const gone = new Set(first.choppy.map((c) => c.file));
+  const pair = (/** @type {MediaFile} */ f) => f.role === "before" || f.role === "after";
+  const dropped = first.choppy.map((c) => `left out: ${c.problem}`);
+  if (files.some((f) => pair(f) && gone.has(f.file)))
+    for (const f of files.filter((f) => pair(f) && !gone.has(f.file))) {
+      gone.add(f.file);
+      dropped.push(`left out: ${path.basename(f.file)}, as its ${f.role === "before" ? "after" : "before"} was`);
+    }
+  const kept = files.filter((f) => !gone.has(f.file));
+  const rest = kept.length ? await checkMedia(kept, opts) : { ok: true, problems: [], warnings: [] };
+  return { ok: rest.ok, problems: rest.problems, warnings: rest.warnings, files: kept, dropped };
+}
+
+/**
+ * The checks behind preflight; `choppy` holds each video whose one problem is its frame rate.
+ * @param {MediaFile[]} files
+ * @param {PreflightOptions} opts
+ * @returns {Promise<{ ok: boolean, problems: string[], warnings: string[], choppy: { file: string, problem: string }[] }>}
+ */
+async function checkMedia(files, { exec, ffprobe, ffmpeg, viewport, allowWebm = false, skipCorner = false, tmpdir = os.tmpdir(), maxStill }) {
   const missing = [!ffprobe && "ffprobe", !ffmpeg && "ffmpeg"].filter(Boolean);
-  if (missing.length) return { ok: false, warnings: [], problems: [`${missing.join(" and ")} not found on PATH: media is not sent unchecked (brew install ffmpeg)`] };
+  if (missing.length) return { ok: false, warnings: [], choppy: [], problems: [`${missing.join(" and ")} not found on PATH: media is not sent unchecked (brew install ffmpeg)`] };
+  /** @type {{ file: string, problem: string }[]} */
+  const choppy = [];
   /** @type {string[]} */
   const problems = [];
   /** @type {string[]} */
@@ -332,6 +476,7 @@ export async function preflight(files, { exec, ffprobe, ffmpeg, viewport, allowW
   try {
     for (const [index, { role, file }] of files.entries()) {
       const name = path.basename(file);
+      const start = problems.length;
       const video = VIDEO_RE.test(file);
       if (!video && !STILL_RE.test(file)) {
         problems.push(`${name}: not an mp4 video or a png or jpg still`);
@@ -358,7 +503,7 @@ export async function preflight(files, { exec, ffprobe, ffmpeg, viewport, allowW
         const out = await exec(/** @type {string} */ (ffprobe), ["-v", "error", "-select_streams", "v:0", "-show_entries", entries, ...frames, "-of", "json", file], { timeout: 30_000 });
         probe = JSON.parse(out.stdout);
       } catch (err) {
-        if (notFound(err)) return { ok: false, warnings: [], problems: ["ffprobe could not run: media is not sent unchecked (brew install ffmpeg)"] };
+        if (notFound(err)) return { ok: false, warnings: [], choppy: [], problems: ["ffprobe could not run: media is not sent unchecked (brew install ffmpeg)"] };
         problems.push(`${name}: ffprobe cannot read it (${why(err)})`);
         continue;
       }
@@ -368,6 +513,8 @@ export async function preflight(files, { exec, ffprobe, ffmpeg, viewport, allowW
         problems.push(`${name}: no picture in it`);
         continue;
       }
+      /** Refused for its frame rate, in the file or in real motion. */
+      let slow = false;
       if (video) {
         const webm = /\.webm$/i.test(file);
         const format = String(probe.format?.format_name ?? "");
@@ -379,11 +526,13 @@ export async function preflight(files, { exec, ffprobe, ffmpeg, viewport, allowW
         if (!PIXEL_FORMATS.includes(pix)) problems.push(`${name}: pixel format ${pix}, not yuv420p; phones may not play it (re-encode with -pix_fmt yuv420p)`);
         const seconds = Number(probe.format?.duration);
         if (!(seconds > MIN_SECONDS)) problems.push(`${name}: ${Number.isFinite(seconds) ? `${seconds} s` : "no duration"}; a clip runs longer than ${MIN_SECONDS} s`);
-        // A warning: the file's own rate says nothing of skipped captures (count a steady stretch for that).
+        // The file's own rate says nothing of repeated captures: the real motion count below does.
         const rate = parseRate(stream.avg_frame_rate);
         // 24000/1001 (23.976) is film's "24p" and passes.
-        if (rate !== null && rate < MIN_FPS / 1.001 - 1e-9)
-          warnings.push(`${name}: the file runs at ${rate.toFixed(2)} fps, under ${MIN_FPS}; it will play choppy (record at 25 fps or more)`);
+        if (rate !== null && rate < MIN_FPS / 1.001 - 1e-9) {
+          problems.push(`${name}: the file runs at ${rate.toFixed(2)} fps, under ${MIN_FPS}, so it plays choppy; ${SMOOTH_FIX}`);
+          slow = true;
+        }
       } else {
         const want = /\.png$/i.test(file) ? "png" : "mjpeg";
         const codec = String(stream.codec_name ?? "unknown");
@@ -412,7 +561,7 @@ export async function preflight(files, { exec, ffprobe, ffmpeg, viewport, allowW
           { timeout: 60_000 },
         );
       } catch (err) {
-        if (notFound(err)) return { ok: false, warnings: [], problems: ["ffmpeg could not run: media is not sent unchecked (brew install ffmpeg)"] };
+        if (notFound(err)) return { ok: false, warnings: [], choppy: [], problems: ["ffmpeg could not run: media is not sent unchecked (brew install ffmpeg)"] };
       }
       const frame = fs.existsSync(raw) ? fs.readFileSync(raw) : null;
       if (!frame || frame.length !== SIDE * SIDE * 4) {
@@ -441,11 +590,29 @@ export async function preflight(files, { exec, ffprobe, ffmpeg, viewport, allowW
         if (Number.isInteger(rows) && rows > 0 && edgeStripe(rgb, EDGE_WIDTH, rows))
           warnings.push(`${name}: looks like a thick coloured line on one edge of a box; check the still`);
       } catch {}
+
+      // Already refused for its file rate: no second decode.
+      if (video && !slow) {
+        try {
+          const motion = await measureMotion(file, { exec, ffmpeg: /** @type {string} */ (ffmpeg) });
+          if (motion && motion.rate < MIN_FPS / 1.001 - MOTION_SLACK) {
+            problems.push(
+              `${name}: ${motion.rate.toFixed(1)} new frames a second over the ${motion.seconds.toFixed(1)} s where it moves, under ${MIN_FPS}: ` +
+                `the capture repeats frames, so it plays choppy; ${SMOOTH_FIX}`,
+            );
+            slow = true;
+          }
+        } catch (err) {
+          if (notFound(err)) return { ok: false, warnings: [], choppy: [], problems: ["ffmpeg could not run: media is not sent unchecked (brew install ffmpeg)"] };
+          problems.push(`${name}: ffmpeg cannot count its new frames (${why(err)})`);
+        }
+      }
+      if (slow && problems.length === start + 1) choppy.push({ file, problem: /** @type {string} */ (problems[start]) });
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
   if (sides.before && sides.after && sides.before.size !== sides.after.size)
     problems.push(`before ${sides.before.name} is ${sides.before.size} but after ${sides.after.name} is ${sides.after.size}; record both at the same size`);
-  return { ok: problems.length === 0, problems, warnings };
+  return { ok: problems.length === 0, problems, warnings, choppy };
 }

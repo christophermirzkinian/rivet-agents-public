@@ -92,6 +92,10 @@ const RULES = [
   [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, "[redacted github token]"],
   [/\bsk-ant-[A-Za-z0-9_-]{10,}/g, "[redacted anthropic key]"],
   [/\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}/g, "[redacted api key]"],
+  // Stripe's secret and restricted keys (the CLI sandbox's `rkcs_` too) and its webhook signing secret. A publishable
+  // key (`pk_`) is public by design.
+  [/\b(?:sk|rk|rkcs)_(?:live|test)_[A-Za-z0-9]{16,}/g, "[redacted api key]"],
+  [/\bwhsec_[A-Za-z0-9+/=]{20,}/g, "[redacted api key]"],
   [/\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[A-Z0-9]{16}\b/g, "[redacted aws key]"],
   [/\bxox[abpors]-[A-Za-z0-9-]{10,}/g, "[redacted slack token]"],
   [/\bAIza[A-Za-z0-9_-]{30,}/g, "[redacted google key]"],
@@ -148,6 +152,8 @@ const SHAPE_CORES = NAMED_SHAPES.filter((shape) => shape.source.startsWith(SHAPE
   // `lead`: the letters a dotted shape opens with (`eyJ`), written before its first character class.
   return { core: new RegExp(source, `${shape.flags}y`), ends, dotted: source.includes("\\."), lead: source.slice(0, source.indexOf("[")) };
 });
+/** Each named shape's core read anywhere, glued or not: what an own-domain link kept whole must not hold. */
+const SHAPE_ANYWHERE = SHAPE_CORES.map(({ core }) => new RegExp(core.source, core.flags.replace("y", "")));
 /** The characters of one part of a dotted shape, read from one place to the part's end. */
 const SHAPE_PART = /[A-Za-z0-9_-]*/y;
 const SHAPE_CHAR = /[A-Za-z0-9]/;
@@ -354,16 +360,89 @@ const ID = /\/[A-Za-z0-9_-]{8,12}\/?\.?$/;
 const LINK_END = /^(?:[?#]|[)\]}>"'`*,;:!.\u2019\u201d\u00bb]*(?:\s|$))/;
 
 /**
+ * A link on our own domain up to its query: example.com or a lower-case subdomain of it, then its path. Its path
+ * may hold an access token by design (an operator's onboarding link), which the long-token guess reads as a key. Kept
+ * whole only inside `keepingOwnLinks`, only when the link ends the run (`LINK_END`), and only when each subdomain label
+ * reads as a name (`nameLike`), so a key written as a host is still read as one. The rules for a known credential's
+ * shape, a secret's name and a URL's password run before the guess, so those still go.
+ */
+const OWN_LINK = /^(?:\/\/)?((?:[a-z0-9-]{1,63}\.)*)example\.com(?:\/|$)/;
+/**
+ * What may stand before an own link's run: the text's start or a space, then only opening marks or a Markdown label
+ * (`[Onboarding](`), with `http:` or `https:` only when the run opens on `//`. Anything else there means the run is
+ * read inside another link (`…?u=https://…`, `…/x*https://…`, `…#…`), which the board shows on that link's host.
+ * The board renders no Markdown, so a label holds no `:` or `/` (no link of its own for ours to run on from) and no
+ * bracket, which also leaves each `[` one way to be read, so the pattern cannot backtrack on a run of them.
+ */
+// The typographic openers (left double and single quote, left guillemet) by code point.
+const CURLY_OPENERS = String.fromCodePoint(0x201c, 0x2018, 0xab);
+const OWN_START = new RegExp(`(?:^|\\s)(?:[([<{"'\`*${CURLY_OPENERS}]|\\[[^\\][()<>:/\\\\\\n]{0,200}\\]\\()*(https?:)?$`, "i");
+/** How much of the text before a run `OWN_START` reads: a widest Markdown label and its marks. */
+const OWN_START_READ = 300;
+/** Whether `looksSecret` keeps an own-domain link (`OWN_LINK`): set only while `keepingOwnLinks` runs. */
+let ownLinksKept = false;
+
+/**
+ * `read()`'s result with links on our own domain kept whole by the long-token guess (`OWN_LINK`). Opt-in, for text
+ * the owner reads on the board (a say, a card) and the CLI check that matches it; a log, a chat bridge and every other
+ * reader keep the default and take such a link's token out. `read` must be synchronous: the flag is cleared when it returns.
+ * @template T @param {() => T} read @returns {T}
+ */
+export function keepingOwnLinks(read) {
+  const before = ownLinksKept;
+  ownLinksKept = true;
+  try {
+    const out = read();
+    if (out instanceof Promise) throw new TypeError("keepingOwnLinks reads synchronously only");
+    return out;
+  } finally {
+    ownLinksKept = before;
+  }
+}
+
+/**
+ * `read()`'s result with the default reading even inside `keepingOwnLinks`: for a piece of text read out of its place
+ * (a link's query, one parameter per line), where an own link at a line's start is still inside another link.
+ * @template T @param {() => T} read @returns {T}
+ */
+export function readingByDefault(read) {
+  const before = ownLinksKept;
+  ownLinksKept = false;
+  try {
+    const out = read();
+    if (out instanceof Promise) throw new TypeError("readingByDefault reads synchronously only");
+    return out;
+  } finally {
+    ownLinksKept = before;
+  }
+}
+
+/** Whether a read inside `keepingOwnLinks` is running: a cache of the redactor's answers keys on it. */
+export const ownLinksKeptNow = () => ownLinksKept;
+
+/**
  * A token is safe only when every `/` segment reads as a name, no part is a
  * secret candidate, and its mixed-case parts joined are not one either.
  * Otherwise the whole token goes, so neither a leading `/` or `./` nor slashes
  * that cut a secret into name-sized pieces can clear it. pnpm shortens a long
  * store folder name with `_` and a 26-character base32 hash, which is dropped
- * before the check. A public post's id is spared when its link ends the run (`PUBLIC_POST`, `LINK_END`).
+ * before the check. A public post's id is spared when its link ends the run (`PUBLIC_POST`, `LINK_END`), and inside
+ * `keepingOwnLinks` a link on our own domain is too (`OWN_LINK`).
  * @param {string} token @param {string} [after] what follows the run
+ * @param {string | null} [before] what stands before it, so an own link is kept only standing alone (`OWN_START`)
  */
-function looksSecret(token, after = "") {
+function looksSecret(token, after = "", before = null) {
   if (token.includes("[redacted")) return false;
+  // Past the window, a leading NUL stands for the text cut off, which is no start.
+  const start =
+    !ownLinksKept || before === null ? null : OWN_START.exec(before.length > OWN_START_READ ? `\0${before.slice(-OWN_START_READ)}` : before);
+  if (ownLinksKept && start && (!start[1] || token.startsWith("//")) && LINK_END.test(after)) {
+    const own = OWN_LINK.exec(token);
+    // A subdomain label reads as a name and holds no secret part (a hex key reads as a name); a named shape glued to a
+    // letter anywhere in the link still goes, since its own rule only reads it standing alone.
+    const labels = own?.[1].split(".").filter(Boolean);
+    if (labels?.every((label) => nameLike(label) && !partsOf(label).some(candidate)) && !SHAPE_ANYWHERE.some((shape) => shape.test(token))) return false;
+  }
   if (PUBLIC_POST.test(token) && LINK_END.test(after)) token = token.replace(ID, "");
   const segments = token.split("/").map((segment, i, all) => (all[i - 1] === ".pnpm" ? segment.replace(/_[a-z2-7]{26}$/, "") : segment)).filter(Boolean);
   if (segments.flatMap(partsOf).some(candidate)) return true;
@@ -397,7 +476,7 @@ const STRUCTURAL_ESCAPE_ANCHORS = [
   "private key", "mysql", "mariadb", "sshpass", "mongo", "redis-cli", "ldap", "sqlcmd", "-u", "--user", "--proxy-user", "zip", "7z",
 ];
 const ESCAPE_ANCHORS = [
-  "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-", "akia", "asia", "agpa", "aida", "aroa", "anpa",
+  "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-", "sk_live", "sk_test", "rk_live", "rk_test", "rkcs_", "whsec_", "akia", "asia", "agpa", "aida", "aroa", "anpa",
   "xox", "aiza", "eyj", "bearer", "basic", "token", "://", "key", "sig", ...STRUCTURAL_ESCAPE_ANCHORS,
 ];
 
@@ -848,7 +927,7 @@ function inspectEscapes(line, context = null, home = "", options = {}) {
             [...visible.matchAll(SPLIT_RUN)].some((match) =>
               splitShape(match[0]) && display.exposed.slice(match.index, match.index + match[0].length).some(Boolean)) ||
             [...visible.matchAll(/[A-Za-z0-9+/_.@-]{16,}={0,2}/g)].some((match) =>
-              looksSecret(match[0], visible.slice(match.index + match[0].length)) && display.exposed.slice(match.index, match.index + match[0].length).some(Boolean))) result = Math.max(result, 1);
+              looksSecret(match[0], visible.slice(match.index + match[0].length), visible.slice(0, match.index)) && display.exposed.slice(match.index, match.index + match[0].length).some(Boolean))) result = Math.max(result, 1);
         // An address the decoded reading shows and the line as written does not, published in part.
         // Counted, not only named: the same address written plainly elsewhere on the line shows no more of this one.
         const extra = new Map();
@@ -1048,7 +1127,7 @@ function display(line, home, max) {
 function scrub(out, max) {
   for (const [pattern, replacement] of RULES) out = out.replace(pattern, /** @type {any} */ (replacement));
   out = out.replace(SPLIT_RUN, (run) => (splitShape(run) ? "[redacted]" : run));
-  out = out.replace(/[A-Za-z0-9+/_.@-]{16,}={0,2}/g, (token, at, all) => (looksSecret(token, all.slice(at + token.length)) ? "[redacted]" : token));
+  out = out.replace(/[A-Za-z0-9+/_.@-]{16,}={0,2}/g, (token, at, all) => (looksSecret(token, all.slice(at + token.length), all.slice(0, at)) ? "[redacted]" : token));
   return clipUnits(out, max);
 }
 

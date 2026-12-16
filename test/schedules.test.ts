@@ -17,7 +17,7 @@ import type { OpsResponse } from "../src/shared/ops.js";
 import { opsStatusKey } from "../src/shared/ops-status-key.js";
 import type { OpsStatus } from "../src/shared/ops-status.js";
 import { RIVET_NAME } from "../src/shared/names.js";
-import { scheduleSchema, SCHEDULES_STALE_MS, type BridgeSchedule, type RecentRun, type SchedulesResponse, type SchedulesSnapshot } from "../src/shared/schedules.js";
+import { NOTES_WORK_IDS, scheduleSchema, SCHEDULES_STALE_MS, type BridgeSchedule, type RecentRun, type SchedulesResponse, type SchedulesSnapshot } from "../src/shared/schedules.js";
 import { bearer, BOARD_TOKEN, BRIDGE_TOKEN, browser, fakeClock, putBoard, startServer, type TestServer } from "./helpers.js";
 
 const NIGHTLY = "mac:dev.rivet-agents.nightly-sweep";
@@ -111,6 +111,12 @@ describe("the bridge's schedules snapshot", () => {
     expect((await putSnapshot(snapshot(clock.now(), [item({ runs: [{ id: "1", at: clock.now().toISOString(), result: "running" as never }] })]))).status).toBe(400);
     expect((await putSnapshot(snapshot(clock.now(), [item({ lastRun: { at: null, result: "failed", url: "https://evil.example/x" } })]))).status).toBe(400);
     expect((await putSnapshot(snapshot(clock.now()))).status).toBe(200);
+  });
+
+  it("knows the same jobs that note their work as the bridge that sends the notes", async () => {
+    const libPath = "../bridge/lib/schedules/index.mjs";
+    const lib = (await import(libPath)) as { NOTES_WORK: Set<string> };
+    expect([...NOTES_WORK_IDS].sort()).toEqual([...lib.NOTES_WORK].map((label) => `mac:${label}`).sort());
   });
 
   it("takes every name and description the bridge gives a job, unclipped, and its clip at the limits", async () => {
